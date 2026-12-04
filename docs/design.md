@@ -18,12 +18,12 @@
 - **接受的代价**：相比标准库全包的 Go，Rust 需引入少量基础 crate（如序列化、CLI、时区），且编译耗时略高。
 - **重估条件**：若某个核心功能必须依赖重型 C 库导致 `musl` 静态交叉编译不可维护，需单独评估静态链接方案或替代实现。
 
-## ADR-3 Phase 1 采用 `systemd timer`（60s）周期单次采样，保持 0 常驻内存
+## ADR-3 周期采样由单一 `netledger.service` 常驻执行
 
-- **决策**：Phase 1 默认通过 `systemd timer` 每 60 秒触发一次 `netledger sample`，并配合 `systemd` 关机前补采服务，在正常关机前刷新最后一段增量；采样核心（`sample_once`）与调度外壳完全解耦。
-- **原因与取舍**：单次采样常驻内存为 0 MiB（优于 `vnstatd` 的 ~0.9 MiB），复用了 systemd 的调度、日志与低权沙盒，无需维护常驻进程的保活与信号处理；60s 间隔兼顾精度与极低磁盘写入。
-- **接受的代价**：仅在非正常硬断电时会丢失最后一个 ≤60s 采样窗口内的增量；不支持亚秒级实时速率（留待 Phase 3 独立命令按需读取）。
-- **重估条件**：进入 Phase 2 需要维护常驻 eBPF 挂载与 systemd cgroup 生命周期监听时，按需引入轻量 collector 进程并复用同一 `sample_once` 落盘引擎。
+- **决策**：周期采样由一直运行的 `netledger.service` 执行。它每 60 秒调用一次 `sample_once`。同一次调用写入网卡和服务的样本，共用一把 `flock` 和一个 `seq`。不再使用 `systemd timer`。也不再使用关机前补采单元。进程收到 `SIGTERM` 时，先把还没写盘的增量写入账本，然后退出。`sample_once` 只负责采样和写账。何时调用它由外部决定。手动命令 `netledger sample` 仍是单次采样，不进入这个常驻循环。
+- **原因与取舍**：Phase 2 需要 eBPF 程序一直挂在内核里。cgroup 创建或销毁时，计数也要跟着更新。用 timer 拉起的进程一旦退出，这些挂载就消失了。因此改成一个常驻服务。这个进程在启动时决定是否统计服务，也在启动时决定要不要放弃能力。采样仍是每 60 秒一次。
+- **接受的代价**：进程不再是采样完就退出。内存软限制是 `MemoryHigh=32M`。内存硬限制是 `MemoryMax=64M`。CPU 限额是 `CPUQuota=10%`。机器硬断电时，最后一段还没写盘的流量会丢掉。进程崩溃时，eBPF map 里的服务累计值也会丢掉。网卡计数在 `/proc/net/dev` 里，下次采样可以接上。仍不做亚秒级实时速率。那留给 Phase 3 的独立命令。
+- **重估条件**：如果这台机器的内存或 CPU 配额不够，只调整这一个单元的限额。不要把周期采样再拆成多个单元。
 
 ## ADR-4 采用纯 Rust 两层 JSON 账本与 POSIX 原子替换，不引入 SQLite
 
@@ -35,17 +35,20 @@
   - 个人 VPS 账本 10 年数据仅数万条日桶（数百 KB），引入 `libsqlite3-sys` 会增加 C 跨平台静态编译负担、二进制体积以及 WAL 模式下只读查询的 `-shm` 权限坑。
   - 写盘开销经量化可控：单次 `current.json` 写入不足 1 个 4 KiB 块，含 ext4 元数据提交约 16–32 KiB，60s 周期折合每日约 25–45 MiB（约 0.8–1.3 GiB/月，IOPS 仅 0.017/s），与 `vnstatd` 及 `journald` 日常写入同量级；CPU 单次执行仅数毫秒（`< 0.01%`）。
 - **接受的代价**：不具备任意复杂 SQL 即席查询能力；跨日查询需读取对应年份 JSON 并在内存聚合（毫秒级）。
-- **重估条件**：若低端云盘对 `fsync` 频率极度敏感，可先通过调整 timer 间隔至 3–5 分钟零代码降频；若 Phase 2 引入常驻 collector，可进一步改为“内存 60s 采样 + 5 分钟/关机落盘”；若未来数据维度扩张到百万级记录，再评估紧凑二进制或嵌入式事务引擎。
+- **重估条件**：如果低端云盘承受不了这么频繁的 `fsync`，把 `netledger collect` 的采样周期调到 3 到 5 分钟即可。现在仍每 60 秒写一次盘。这次不把周期改长。如果以后记录多到百万级，再评估紧凑二进制或嵌入式事务引擎。
 
 ## ADR-5 最小权限与安全边界
 
 - **决策**：
   - Phase 1 全流程（采样与查询）以非 root 低权用户运行，仅读取 `/proc/net/dev`、`/sys/class/net/<iface>/ifindex` 与 `/proc/sys/kernel/random/boot_id`。
   - 默认不开放任何网络监听端口；若 Phase 3 增加 `/metrics`，强制校验仅允许绑定回环地址（`127.0.0.1`、`::1`）且仅暴露固定低基数指标。
-  - Phase 2 的 eBPF 采集权限收口至最小 Linux capabilities（`CAP_BPF` / `CAP_PERFMON`），普通 CLI 查询始终保持零特权只读。
-- **原因与取舍**：账本工具长期在公网 VPS 自动运行，权限最小化与零暴露端口可把潜在攻击面压到最低，并让外部监控脚本无需提权即可安全读取账单状态。
-- **接受的代价**：Phase 2 需将高权限采集面与普通查询 CLI 做明确隔离，部署模板略多一个能力配置项。
-- **重估条件**：仅当部署在无 systemd 能力隔离能力的特殊内核环境时，再评估替代提权收口方式。
+  - `netledger.service` 的 bounding set 只有 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`。bounding set 是这个进程还能持有的能力上限。
+  - `services.enabled = false` 时，进程读完配置就清空自己的能力。被清空的包括 ambient、effective、permitted、inheritable 和 bounding。清空之后它不能再加载 eBPF。
+  - `services.enabled = true` 时，进程保留上面三项能力，用来把计数程序挂进内核。
+  - `status`、`history`、`check-config`、`sample` 不持有这些能力，也不调用 `bpf(2)`。
+- **原因与取舍**：账本会长期在公网 VPS 上自己运行。高权限只给 `netledger.service`。关闭服务统计后，这个进程自己丢掉全部能力。查询命令不需要这些能力。把程序挂到 cgroup 上需要 `CAP_NET_ADMIN`。在网卡出口挂上 clsact 也需要它。clsact 是挂在网卡上的过滤器，用来在出口给包计数。只给 `CAP_BPF` 和 `CAP_PERFMON` 完成不了这些挂载。
+- **接受的代价**：采集单元比只读账本多持有 `CAP_NET_ADMIN`。`services.enabled = false` 之后，常驻进程不再持有任何 capability。
+- **重估条件**：只有目标机器不能用 systemd 限制进程能力时，再另找办法收紧权限。
 
 ## ADR-6 计数器容错模型、单一 IEC 展示口径与离线确定性测试
 
@@ -58,12 +61,15 @@
 - **接受的代价**：不提供十进制（`GB`/`TB`）输出切换选项。
 - **重估条件**：若未来接入强依赖十进制展示的外部系统，可由调用方直接消费 `--json` 中的原始字节字段自行换算，不污染文本展示层。
 
-## ADR-7 Phase 2（cgroup v2 / eBPF）抽象预留与未归属流量核对
+## ADR-7 Phase 2（cgroup v2 / eBPF）归属、差额与查询时核对
 
 - **决策**：
-  - 核心账本从 Phase 1 起统一使用 `EntityKey::Interface(String)` / `EntityKey::Service(String)` 与 `generation_id`（网卡对应 `ifindex`，systemd 服务对应 `cgroup_id`），服务重启导致的 cgroup 计数器归零直接复用 Phase 1 容错逻辑。
-  - 日桶 schema 原生预留 `services` 映射（Phase 1 为空时省略），主机流量总量始终以 `primary` 主网卡为准。
-  - Phase 2 通过 `cgroup_skb`（按主网卡 `ifindex` 过滤排除 `lo` 回环干扰）统计目标 unit 流量，并显式输出 `unattributed = primary_nic - sum(services)` 交叉核对差额。
-- **原因与取舍**：前置抽象避免 Phase 2 重写账本引擎或迁移历史数据；显式展示未归属流量可防止内核协议栈、短生命周期进程或未纳入监控的服务形成账目黑盒。
-- **接受的代价**：Phase 1 数据结构中保留少量面向多实体的泛化字段。
-- **重估条件**：若内核 cgroup v2 统计口径与网卡链路层包头开销差异过大，将在 Phase 2 文档中明确 L3/L2 字节统计偏差说明。
+  - 账本继续使用 `EntityKey::Interface`、`EntityKey::Service` 和 `generation_id`。网卡的 `generation_id` 是 `ifindex`。服务的 `generation_id` 是该 unit 目录自己的 cgroup id。子目录的 cgroup id 不拿来当 `generation_id`。服务重启后，cgroup 计数从 0 开始，沿用 Phase 1 处理计数归零的办法。`schema_version` 保持 1。服务字节写入已有的 `cursors.services` 和日桶 `services`。
+  - 主机总量以主网卡的 `/proc/net/dev` 为准。服务只统计经过这块主网卡的流量。`lo` 上的回环转发不记入服务，也不记入主网卡。主网卡计数里本来就没有这些回环字节。如果把回环也记进服务，同一段流量会在回环的两端各记一次。查询时用主网卡减去各服务，结果就会变成负数。
+  - 内核用 `bpf_skb_cgroup_id` 读取这个包所属套接字的 cgroup。不用 `bpf_get_current_cgroup_id`。后者读的是当前正在运行的任务。收发包时，当前任务经常不是这个套接字所属的服务。用它来记账会记到错误的服务上。用户态用 `name_to_handle_at` 返回的 handle 字节得到同一个 cgroup id。不调用 `open_by_handle_at`。系统 unit 先找 `system.slice/<name>.service`。找不到时，再在 cgroup 根下按 unit 名查找。查找的层数和访问的目录数都有上限。不调用 `systemctl`。写入账本的键仍是配置里的 `*.service` 字符串。
+  - 一个 unit 下面的子 cgroup 都记到这个 unit 的同一笔账上。从 unit 目录向下最多 8 层。每个 unit 最多保留 64 个 cgroup id。最多配置 32 个 unit。一个已配置 unit 的目录位于另一个已配置 unit 里面时，目录更深的那个拥有重叠的 id。同一个包只进入一个服务。unit 目录的 cgroup id 变了，表示这个服务的目录重建过。处理顺序是固定的。先用旧 id 和旧的累计字节调用 `sample_once`，把上次采样之后新增的字节写入账本。然后把这个 unit 的计数清零。之后只把新 id 下面重新从 0 累加的字节入账。
+  - 查询时按方向相减。`unattributed_rx = primary_rx - Σ unit_rx`。`unattributed_tx` 用同样的办法计算。`Σ unit_rx` 是各服务接收字节之和。结果可以是负数。禁止把负数改成 0。`unattributed` 只在查询时计算。它不写入 `services`，也不写入日桶。
+  - 账本不把这些差额补回去。主网卡计数是链路层长度，包含以太网头。eBPF 使用的 `skb->len` 通常是网络层长度，不含这个以太网头。只看同一批包时，主网卡往往更大，`unattributed` 为正。VLAN 标签会多出额外字节。GSO 是内核先按一个大包计长度，再拆成多个小包发出。拆包前后的长度也不一样。没有套接字的内核包留在差额里。没有列入 `services.units` 的进程也留在差额里。eBPF 还没挂上时经过的流量同样留在差额里。服务如果记入了主网卡没有的字节，差额就是负数。把 `lo` 上的回环记进服务就是这种情形。
+- **原因与取舍**：Phase 1 的键和日桶字段已经能放下服务字节，所以 `schema_version` 保持 1。`unattributed` 表示主网卡字节和服务字节对不上的部分。网卡多出来的以太网头通常让差额为正。服务多记了主网卡里没有的字节时，差额为负。两种结果都直接显示。账本里只保存实际读到的计数。
+- **接受的代价**：各服务的字节加起来，不会和主网卡的字节逐字节相等。一个进程只在一个 cgroup 里。不能按 SNI 把一个前端进程拆成多本账。SNI 是 TLS 里的目标主机名。
+- **重估条件**：如果要按 SNI 或按用户拆开同一个进程的流量，去读这个代理自己的计数器。不要放进 cgroup eBPF。

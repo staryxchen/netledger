@@ -171,13 +171,48 @@ pub struct SampleOutcome {
     pub anomalies: AnomalyCounts,
 }
 
-/// Executes a single crash-consistent sampling cycle.
+/// Which entities a sampling cycle treats as expected.
+///
+/// `services.enabled = true` stays rejected by config validation until the collector
+/// lands. The collect path opts in with [`SamplePurpose::Collect`] and then expects
+/// every configured `services.units` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SamplePurpose {
+    /// `netledger sample`: configured interfaces, plus keys this source actually returned.
+    /// Configured units are not added, and service cursors omitted from the source stay as they are.
+    Manual,
+    /// Collector path: configured `services.units` join the expected-entity list. A unit with
+    /// no sample keeps `cursor.missing = true`. `missing_interfaces` stays interface-only.
+    Collect,
+}
+
+/// Executes one crash-consistent manual sample (`netledger sample`).
 pub fn sample_once(
     config: &Config,
     source: &dyn CounterSource,
     clock: &dyn Clock,
     store: &LedgerStore,
 ) -> Result<SampleOutcome, SamplerError> {
+    sample_once_with(config, source, clock, store, SamplePurpose::Manual)
+}
+
+/// Executes one crash-consistent sampling cycle.
+///
+/// [`SamplePurpose::Manual`] does not put configured service units on the expected list, so a
+/// manual sample cannot mark an existing service cursor missing. [`SamplePurpose::Collect`] does.
+pub fn sample_once_with(
+    config: &Config,
+    source: &dyn CounterSource,
+    clock: &dyn Clock,
+    store: &LedgerStore,
+    purpose: SamplePurpose,
+) -> Result<SampleOutcome, SamplerError> {
+    if purpose == SamplePurpose::Collect {
+        if let Err(err) = crate::cgroup::check_unit_limit(config.services.units.len()) {
+            return Err(SamplerError::State(err.to_string()));
+        }
+    }
+
     let lock = store.lock_exclusive()?;
     // Finish any interrupted multi-file commit before reading fresh counters.
     store.recover_pending(&lock)?;
@@ -231,12 +266,21 @@ pub fn sample_once(
         None => DayBucket::new(curr_date),
     };
 
-    // Collect all entities to process: configured interfaces + any extra samples (e.g. Phase 2 services).
+    // Configured interfaces, plus (on the collect path) configured service units that had no
+    // sample this cycle. Keys the source did return are always included.
     let mut expected_entities: Vec<EntityKey> = config
         .interfaces
         .iter()
         .map(|i| EntityKey::Interface(i.name.clone()))
         .collect();
+    if purpose == SamplePurpose::Collect {
+        for unit in &config.services.units {
+            let key = EntityKey::Service(unit.clone());
+            if !expected_entities.contains(&key) {
+                expected_entities.push(key);
+            }
+        }
+    }
     for key in samples_by_key.keys() {
         if !expected_entities.contains(key) {
             expected_entities.push(key.clone());
@@ -837,6 +881,307 @@ mod tests {
         assert_eq!(all[&d3].interfaces["eth0"], TrafficBytes::new(300, 300));
         assert_eq!(all[&d4].interfaces["eth0"], TrafficBytes::new(700, 800));
         assert_eq!(store.read_current().unwrap().unwrap().seq, 3);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn single_iface_config(dir: &Path) -> Config {
+        Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+            dir.display()
+        ))
+        .unwrap()
+    }
+
+    fn service_config(dir: &Path, units: &[&str]) -> Config {
+        let joined = units
+            .iter()
+            .map(|unit| format!("\"{unit}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [services]
+            enabled = false
+            units = [{joined}]
+            "#,
+            dir.display()
+        ))
+        .unwrap()
+    }
+
+    fn service_sample(unit: &str, rx: u64, tx: u64, generation_id: u64) -> RawCounterSample {
+        RawCounterSample {
+            entity: EntityKey::Service(unit.to_string()),
+            rx_bytes: rx,
+            tx_bytes: tx,
+            generation_id,
+        }
+    }
+
+    #[test]
+    fn flush_then_reset_books_old_tail_once_and_then_only_the_new_cumulative() {
+        use crate::cgroup::{UnitSlot, flush_then_reset};
+
+        let dir = temp_dir("flush-reset");
+        let cfg = single_iface_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let clock = MockClock::new("2026-12-04T00:00:00Z", 1_000, "boot-1");
+        let source = MockSource::new(vec![
+            iface_sample("eth0", 1_000, 2_000, 2),
+            service_sample("app.service", 100, 200, 10),
+        ]);
+        sample_once(&cfg, &source, &clock, &store).unwrap();
+
+        clock.set("2026-12-04T00:01:00Z", 1_060, "boot-1");
+        source.set(vec![
+            iface_sample("eth0", 1_500, 2_500, 2),
+            service_sample("app.service", 400, 700, 10),
+        ]);
+        let grown = sample_once(&cfg, &source, &clock, &store).unwrap();
+        assert_eq!(
+            grown.deltas[&EntityKey::Service("app.service".to_string())],
+            TrafficBytes::new(300, 500)
+        );
+
+        let cursor = store.read_current().unwrap().unwrap();
+        let saved = &cursor.cursors.services["app.service"];
+        let planned = flush_then_reset(
+            &[UnitSlot {
+                unit: "app.service".to_string(),
+                generation_id: saved.generation_id,
+                rx_bytes: saved.rx_bytes,
+                tx_bytes: saved.tx_bytes,
+            }],
+            &[UnitSlot {
+                unit: "app.service".to_string(),
+                generation_id: 11,
+                rx_bytes: 450,
+                tx_bytes: 800,
+            }],
+        )
+        .unwrap();
+        assert_eq!(planned.samples[0].generation_id, 10);
+        assert_eq!(planned.slots[0].generation_id, 11);
+        assert_eq!(planned.slots[0].rx_bytes, 0);
+
+        clock.set("2026-12-04T00:02:00Z", 1_120, "boot-1");
+        source.set(vec![iface_sample("eth0", 1_600, 2_700, 2)]);
+        source
+            .samples
+            .borrow_mut()
+            .extend(planned.samples.iter().cloned());
+        let tail = sample_once(&cfg, &source, &clock, &store).unwrap();
+        assert_eq!(tail.anomalies.generation_changes, 0);
+        assert_eq!(
+            tail.deltas[&EntityKey::Service("app.service".to_string())],
+            TrafficBytes::new(50, 100)
+        );
+
+        let next = flush_then_reset(
+            &planned.slots,
+            &[UnitSlot {
+                unit: "app.service".to_string(),
+                generation_id: 11,
+                rx_bytes: 30,
+                tx_bytes: 40,
+            }],
+        )
+        .unwrap();
+        assert_eq!(next.samples[0].generation_id, 11);
+        assert_eq!(next.samples[0].rx_bytes, 30);
+
+        clock.set("2026-12-04T00:03:00Z", 1_180, "boot-1");
+        source.set(vec![iface_sample("eth0", 2_000, 3_000, 2)]);
+        source
+            .samples
+            .borrow_mut()
+            .extend(next.samples.iter().cloned());
+        let restarted = sample_once(&cfg, &source, &clock, &store).unwrap();
+        assert_eq!(restarted.anomalies.generation_changes, 1);
+        assert_eq!(
+            restarted.deltas[&EntityKey::Service("app.service".to_string())],
+            TrafficBytes::new(30, 40)
+        );
+
+        let d = Date::constant(2026, 12, 4);
+        let range = store.read_range(d, d).unwrap();
+        assert_eq!(
+            range[&d].services["app.service"],
+            TrafficBytes::new(380, 640)
+        );
+        assert_eq!(
+            range[&d].interfaces["eth0"],
+            TrafficBytes::new(1_000, 1_000)
+        );
+        let raw = fs::read_to_string(store.current_path()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(value.get("unattributed").is_none());
+        assert!(
+            value["active_day"]["services"]
+                .get("unattributed")
+                .is_none()
+        );
+        assert!(value["cursors"]["services"].get("unattributed").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_marks_absent_units_missing_while_manual_sample_does_not() {
+        let dir = temp_dir("collect-missing");
+        let cfg = service_config(&dir, &["app.service"]);
+        let store = LedgerStore::new(&dir);
+        let clock = MockClock::new("2026-12-04T00:00:00Z", 1_000, "boot-1");
+        let source = MockSource::new(vec![
+            iface_sample("eth0", 1_000, 2_000, 2),
+            iface_sample("wg0", 10, 20, 5),
+        ]);
+
+        let first =
+            sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
+        assert!(
+            first
+                .missing_entities
+                .contains(&EntityKey::Service("app.service".to_string()))
+        );
+        assert!(
+            !first
+                .missing_entities
+                .iter()
+                .any(|entity| matches!(entity, EntityKey::Interface(_)))
+        );
+        let state = store.read_current().unwrap().unwrap();
+        assert!(!state.cursors.services.contains_key("app.service"));
+        assert!(state.missing_interfaces.is_empty());
+
+        clock.set("2026-12-04T00:01:00Z", 1_060, "boot-1");
+        source.set(vec![
+            iface_sample("eth0", 1_500, 2_400, 2),
+            iface_sample("wg0", 10, 20, 5),
+            service_sample("app.service", 100, 200, 10),
+        ]);
+        sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
+        let established = store.read_current().unwrap().unwrap();
+        assert!(!established.cursors.services["app.service"].missing);
+        assert_eq!(established.cursors.services["app.service"].rx_bytes, 100);
+
+        clock.set("2026-12-04T00:02:00Z", 1_120, "boot-1");
+        source.set(vec![iface_sample("eth0", 1_900, 2_900, 2)]);
+        let missing =
+            sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
+        assert!(
+            missing
+                .missing_entities
+                .contains(&EntityKey::Service("app.service".to_string()))
+        );
+        assert!(
+            missing
+                .missing_entities
+                .contains(&EntityKey::Interface("wg0".to_string()))
+        );
+        let state = store.read_current().unwrap().unwrap();
+        assert!(state.cursors.services["app.service"].missing);
+        assert_eq!(state.cursors.services["app.service"].rx_bytes, 100);
+        assert_eq!(state.cursors.services["app.service"].tx_bytes, 200);
+        assert!(state.cursors.interfaces["wg0"].missing);
+        assert_eq!(state.missing_interfaces.len(), 1);
+        assert!(state.missing_interfaces.contains("wg0"));
+        assert!(
+            !state
+                .missing_interfaces
+                .iter()
+                .any(|name| name.contains("service"))
+        );
+
+        let d = Date::constant(2026, 12, 4);
+        let range = store.read_range(d, d).unwrap();
+        assert_eq!(range[&d].interfaces["eth0"], TrafficBytes::new(900, 900));
+
+        clock.set("2026-12-04T00:03:00Z", 1_180, "boot-1");
+        source.set(vec![
+            iface_sample("eth0", 2_200, 3_200, 2),
+            iface_sample("wg0", 40, 50, 5),
+        ]);
+        sample_once(&cfg, &source, &clock, &store).unwrap();
+        let after_manual = store.read_current().unwrap().unwrap();
+        assert!(after_manual.cursors.services["app.service"].missing);
+        assert_eq!(after_manual.cursors.services["app.service"].rx_bytes, 100);
+        assert_eq!(after_manual.cursors.interfaces["eth0"].rx_bytes, 2_200);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_sample_does_not_mark_a_live_service_cursor_missing() {
+        let dir = temp_dir("manual-keeps-service");
+        let cfg = service_config(&dir, &["app.service", "edge-proxy.service"]);
+        let store = LedgerStore::new(&dir);
+        let clock = MockClock::new("2026-12-04T00:00:00Z", 1_000, "boot-1");
+        let source = MockSource::new(vec![
+            iface_sample("eth0", 1_000, 2_000, 2),
+            iface_sample("wg0", 10, 20, 5),
+            service_sample("app.service", 100, 200, 10),
+            service_sample("edge-proxy.service", 5, 6, 12),
+        ]);
+        sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
+
+        clock.set("2026-12-04T00:01:00Z", 1_060, "boot-1");
+        source.set(vec![
+            iface_sample("eth0", 1_800, 2_600, 2),
+            iface_sample("wg0", 15, 25, 5),
+        ]);
+        let outcome = sample_once(&cfg, &source, &clock, &store).unwrap();
+        assert!(
+            !outcome
+                .missing_entities
+                .iter()
+                .any(|entity| matches!(entity, EntityKey::Service(_)))
+        );
+        let state = store.read_current().unwrap().unwrap();
+        assert!(!state.cursors.services["app.service"].missing);
+        assert_eq!(state.cursors.services["app.service"].rx_bytes, 100);
+        assert_eq!(state.cursors.services["app.service"].generation_id, 10);
+        assert!(!state.cursors.services["edge-proxy.service"].missing);
+        assert_eq!(state.cursors.services["edge-proxy.service"].rx_bytes, 5);
+        assert_eq!(state.cursors.interfaces["eth0"].rx_bytes, 1_800);
+        assert!(state.missing_interfaces.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_rejects_more_than_32_configured_units() {
+        let dir = temp_dir("too-many-units");
+        let units: Vec<String> = (0..33).map(|i| format!("unit{i}.service")).collect();
+        let refs: Vec<&str> = units.iter().map(String::as_str).collect();
+        let cfg = service_config(&dir, &refs);
+        let store = LedgerStore::new(&dir);
+        let clock = MockClock::new("2026-12-04T00:00:00Z", 1_000, "boot-1");
+        let source = MockSource::new(vec![iface_sample("eth0", 1, 1, 2)]);
+        let err =
+            sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap_err();
+        assert!(err.to_string().contains("32"));
+        assert!(!store.current_path().exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -350,6 +350,7 @@ where
             let ifaces: Vec<String> = cfg.interfaces.iter().map(|i| i.name.clone()).collect();
             let source = runtime.counter_source(&ifaces);
             let store = LedgerStore::new(&cfg.general.data_dir);
+            // Manual sample reads interfaces only. It must not mark service cursors missing.
             match sample_once(&cfg, source.as_ref(), runtime.clock(), &store) {
                 Ok(outcome) => {
                     if !quiet {
@@ -927,6 +928,89 @@ mod tests {
         );
         let recovered_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(recovered_json["missing"], false);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sample_command_does_not_mark_service_cursors_missing() {
+        use crate::sampler::{SamplePurpose, sample_once_with};
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "netledger-cli-sample-svc-{}-{nanos}",
+            std::process::id()
+        ));
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\nprimary = true\n\n[services]\nenabled = false\nunits = [\"app.service\", \"edge-proxy.service\"]\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+        let store = LedgerStore::new(&data_dir);
+        let rt = MockRuntime::new(
+            "2026-12-04T00:00:00Z",
+            1_000,
+            vec![
+                iface_sample("eth0", 1_000, 2_000),
+                RawCounterSample {
+                    entity: EntityKey::Service("app.service".to_string()),
+                    rx_bytes: 100,
+                    tx_bytes: 200,
+                    generation_id: 10,
+                },
+                RawCounterSample {
+                    entity: EntityKey::Service("edge-proxy.service".to_string()),
+                    rx_bytes: 5,
+                    tx_bytes: 6,
+                    generation_id: 12,
+                },
+            ],
+        );
+        sample_once_with(
+            &cfg,
+            &SharedSource {
+                samples: Rc::clone(&rt.samples),
+            },
+            rt.clock(),
+            &store,
+            SamplePurpose::Collect,
+        )
+        .unwrap();
+
+        rt.advance(
+            "2026-12-04T00:01:00Z",
+            1_060,
+            vec![iface_sample("eth0", 1_800, 2_600)],
+        );
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(["sample", "-c", &cfg_str], &rt, &mut out, &mut err), 0);
+        assert!(err.is_empty());
+
+        let state = store.read_current().unwrap().unwrap();
+        let app = &state.cursors.services["app.service"];
+        assert!(!app.missing);
+        assert_eq!(app.rx_bytes, 100);
+        assert_eq!(app.tx_bytes, 200);
+        assert_eq!(app.generation_id, 10);
+        let proxy = &state.cursors.services["edge-proxy.service"];
+        assert!(!proxy.missing);
+        assert_eq!(proxy.rx_bytes, 5);
+        assert_eq!(state.cursors.interfaces["eth0"].rx_bytes, 1_800);
+        assert!(state.missing_interfaces.is_empty());
+        let text = fs::read_to_string(store.current_path()).unwrap();
+        assert!(!text.contains("unattributed"));
 
         let _ = fs::remove_dir_all(&dir);
     }

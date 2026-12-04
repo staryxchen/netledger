@@ -17,11 +17,13 @@
 ## 硬性约束（修改代码时不可破坏）
 
 1. **零外部服务依赖与克制第三方 crate**：不依赖外部数据库或消息队列；保持纯 Rust 依赖树（避免引入 C 库阻碍 `musl` 静态交叉编译），新增 crate 需有明确理由。
-2. **轻量低耗与禁止用户态抓包**：禁止使用 `libpcap` 或任何用户态逐包拷贝方案。Phase 1 默认通过 `systemd timer`（60s）单次采样保持 0 常驻内存；Phase 2 仅在内核态通过 eBPF 计数。
+2. **轻量低耗与禁止用户态抓包**：禁止 `libpcap`，也禁止在用户态逐包拷贝。周期采样只由一个 `netledger.service` 执行。`services.enabled = false` 时，进程一启动就放弃全部 capabilities，之后只读 `/proc/net/dev`，不加载 eBPF。`services.enabled = true` 时，字节在内核里用 eBPF 累加，用户态不逐包读取。
 3. **最小权限与安全边界**：
    - Phase 1 必须支持非 root 运行，仅读取 `/proc/net/dev` 与 sysfs 计数器。
    - 默认不监听任何网络端口；若 Phase 3 引入 `/metrics`，必须强制校验仅允许回环地址（`127.0.0.1`、`::1`）且仅暴露固定低基数指标。
-   - Phase 2 高权限能力仅收口至最小 Linux capabilities（`CAP_BPF` / `CAP_PERFMON`），普通 CLI 查询始终保持零特权只读。
+   - Phase 2 的高权限只放在 `netledger.service` 上。它的 bounding set 只有 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`。
+   - `services.enabled = false` 时，进程启动后自己丢掉全部 capabilities。
+   - `status`、`history`、`check-config`、`sample` 不持有这些能力，也不调用 `bpf(2)`。
 4. **账本准确性与原子落盘**：
    - 仅面向 64 位 Linux（`u64` 计数器），必须正确处理 64 位计数器回绕/异常归零、主机重启归零、网卡重建/短暂缺失与 NTP 墙上时钟跳变（采样间隔基于 `CLOCK_BOOTTIME`，归档分桶基于显式时区墙上时钟）。
    - 账本落盘必须保证崩溃一致性：`flock` 写互斥 + `tmp -> write -> fsync -> rename -> dir fsync`，查询端保持无锁只读。
