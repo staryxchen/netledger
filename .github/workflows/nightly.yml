@@ -27,11 +27,15 @@ jobs:
           rustup default stable
           rustup component add rustfmt clippy
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-          cargo install --locked cargo-audit
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-audit
+          fallback: none
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - run: cargo audit
+      - run: cargo-audit audit
       - run: for f in scripts/*.sh; do bash -n "$f"; done
       - env:
           NETLEDGER_VERSION: nightly
