@@ -38,13 +38,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Setup Rust
-        run: |
-          rustup update stable --no-self-update
-          rustup default stable
       - name: Install cargo-audit
-        run: cargo install --locked cargo-audit
-      - run: cargo audit
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-audit
+          fallback: none
+      - run: cargo-audit audit
 
   build:
     name: build
@@ -115,12 +114,16 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-      - name: Setup Rust and cargo-llvm-cov
+      - name: Setup Rust
         run: |
           rustup update stable --no-self-update
           rustup default stable
           rustup component add llvm-tools-preview
-          cargo install --locked cargo-llvm-cov
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-llvm-cov
+          fallback: none
       - id: head
         run: |
           set -euo pipefail
