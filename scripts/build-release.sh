@@ -1,19 +1,44 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+: "${EBPF_NIGHTLY:=nightly-2026-11-01}"
+: "${BPF_LINKER_VERSION:=0.13.0}"
+: "${BPF_LINKER_URL:=https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst}"
+: "${BPF_LINKER_SHA256:=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410}"
+
 TARGETS=(
   "linux/amd64:x86_64-unknown-linux-musl"
   "linux/arm64:aarch64-unknown-linux-musl"
 )
 
 smoke=false
-if [[ "${1:-}" == "--smoke" ]]; then
-  smoke=true
-  shift
-fi
+ebpf=false
+while (($# > 0)); do
+  case "$1" in
+    --smoke)
+      smoke=true
+      shift
+      ;;
+    --ebpf)
+      ebpf=true
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "usage: $0 [--smoke] [--ebpf] [OUT_DIR]" >&2
+      exit 1
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
 
 if (( $# > 1 )); then
-  echo "usage: $0 [--smoke] [OUT_DIR]" >&2
+  echo "usage: $0 [--smoke] [--ebpf] [OUT_DIR]" >&2
   exit 1
 fi
 
@@ -24,7 +49,7 @@ else
 fi
 
 if [[ -z "$out_dir" || "$out_dir" == -* ]]; then
-  echo "usage: $0 [--smoke] [OUT_DIR]" >&2
+  echo "usage: $0 [--smoke] [--ebpf] [OUT_DIR]" >&2
   exit 1
 fi
 
@@ -91,6 +116,80 @@ sha256_check() {
   fi
 }
 
+install_bpf_linker() {
+  local dest_dir="$repo_root/target/toolchains/bpf-linker-$BPF_LINKER_VERSION"
+  local bin="$dest_dir/bpf-linker"
+  if [[ -x "$bin" ]]; then
+    BPF_LINKER_BIN="$bin"
+    return
+  fi
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "error: curl is required to download bpf-linker ${BPF_LINKER_VERSION}" >&2
+    exit 1
+  fi
+  if ! command -v zstd >/dev/null 2>&1; then
+    echo "error: zstd is required to unpack bpf-linker ${BPF_LINKER_VERSION}" >&2
+    exit 1
+  fi
+  local tmp
+  tmp="$(mktemp)"
+  curl -fsSL -o "$tmp" "$BPF_LINKER_URL"
+  echo "${BPF_LINKER_SHA256}  ${tmp}" | sha256_check -
+  rm -rf "$dest_dir"
+  mkdir -p "$dest_dir"
+  zstd -d -c "$tmp" | tar -x -C "$dest_dir"
+  rm -f "$tmp"
+  chmod 0755 "$bin"
+  if [[ ! -x "$bin" ]]; then
+    echo "error: bpf-linker archive did not contain an executable bpf-linker" >&2
+    exit 1
+  fi
+  BPF_LINKER_BIN="$bin"
+}
+
+ensure_ebpf_nightly() {
+  if ! rustup toolchain list | grep -Eq "^${EBPF_NIGHTLY}(-|$)"; then
+    rustup toolchain install "$EBPF_NIGHTLY" --profile minimal --component rust-src --no-self-update
+  fi
+  if ! rustup component list --toolchain "$EBPF_NIGHTLY" --installed | grep -qx "rust-src"; then
+    rustup component add rust-src --toolchain "$EBPF_NIGHTLY"
+  fi
+}
+
+build_bpf_elf() {
+  local linker_dir obj
+  install_bpf_linker
+  linker_dir="$(dirname "$BPF_LINKER_BIN")"
+  ensure_ebpf_nightly
+  obj="$repo_root/target/bpfel-unknown-none/release/netledger-ebpf"
+  env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS \
+    PATH="${linker_dir}:${PATH}" \
+    CARGO_TARGET_DIR="$repo_root/target" \
+    cargo +"$EBPF_NIGHTLY" build \
+      --manifest-path "$repo_root/netledger-ebpf/Cargo.toml" \
+      --release \
+      --locked \
+      --target bpfel-unknown-none \
+      -Z build-std=core
+  if [[ ! -f "$obj" ]]; then
+    echo "error: BPF ELF was not produced at ${obj}" >&2
+    exit 1
+  fi
+  if command -v readelf >/dev/null 2>&1; then
+    if ! LC_ALL=C readelf -h "$obj" | grep -Eq "Machine:.*(BPF|Linux BPF)"; then
+      echo "error: ${obj} is not a BPF ELF" >&2
+      exit 1
+    fi
+  fi
+  BPF_ELF_PATH="$obj"
+}
+
+bpf_elf=""
+if [[ "$ebpf" == true ]]; then
+  build_bpf_elf
+  bpf_elf="$BPF_ELF_PATH"
+fi
+
 built_names=()
 for entry in "${TARGETS[@]}"; do
   platform="${entry%%:*}"
@@ -100,11 +199,17 @@ for entry in "${TARGETS[@]}"; do
   bin_name="netledger-${os}-${arch}"
   bin_path="${stage_dir}/${bin_name}"
 
+  cargo_args=(build --release --locked --target "$rust_target")
+  if [[ "$ebpf" == true ]]; then
+    cargo_args+=(--features ebpf)
+  fi
+
   NETLEDGER_VERSION="$version" \
   NETLEDGER_COMMIT="$commit" \
   NETLEDGER_BUILD_TIME="$build_time" \
+  NETLEDGER_BPF_ELF="$bpf_elf" \
   RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes -C linker-flavor=ld.lld -C linker=rust-lld" \
-    cargo build --release --locked --target "$rust_target"
+    cargo "${cargo_args[@]}"
 
   cp "target/${rust_target}/release/netledger" "$bin_path"
   chmod 0755 "$bin_path"

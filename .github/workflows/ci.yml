@@ -69,6 +69,30 @@ jobs:
           retention-days: 1
           overwrite: true
 
+  ebpf:
+    name: ebpf
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup stable musl target
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y zstd binutils
+      - name: Check BPF crate formatting
+        run: cargo fmt --check --manifest-path netledger-ebpf/Cargo.toml
+      - name: Build feature-on musl binaries
+        env:
+          NETLEDGER_VERSION: dev
+          NETLEDGER_COMMIT: ${{ github.sha }}
+        run: ./scripts/build-release.sh --ebpf dist-ebpf
+      - name: Verify static embed and helper calls
+        run: ./scripts/verify-ebpf-embed.sh dist-ebpf target/bpfel-unknown-none/release/netledger-ebpf
+
   e2e:
     name: e2e
     needs: build

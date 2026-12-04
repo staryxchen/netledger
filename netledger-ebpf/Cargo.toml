@@ -1,0 +1,31 @@
+[package]
+name = "netledger-ebpf"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Allow-only BPF programs that count service traffic on the primary NIC"
+
+[workspace]
+
+[dependencies]
+aya-ebpf = "0.3.0"
+netledger-bpf-abi = { path = "../netledger-bpf-abi" }
+
+[[bin]]
+name = "netledger-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+debug = false
+overflow-checks = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+panic = "abort"
+debug = false
+overflow-checks = false
+strip = false

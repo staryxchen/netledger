@@ -1,0 +1,282 @@
+use std::collections::BTreeMap;
+
+use netledger_bpf_abi::{
+    ANCESTOR_LEVELS, CGROUP_MAP_CAP, CGROUP_SKB_ALLOW, HELPER_GET_CURRENT_ANCESTOR_CGROUP_ID,
+    HELPER_GET_CURRENT_CGROUP_ID, HELPER_SKB_ANCESTOR_CGROUP_ID, HELPER_SKB_CGROUP_ID, SLOT_COUNT,
+    SLOT_LEN, SlotCounters, TC_ACT_OK,
+};
+
+pub const FORBIDDEN_CGROUP_HELPERS: [u32; 2] = [
+    HELPER_GET_CURRENT_CGROUP_ID,
+    HELPER_GET_CURRENT_ANCESTOR_CGROUP_ID,
+];
+
+pub fn cgroup_identity_helper_allowed(helper_id: u32) -> bool {
+    helper_id == HELPER_SKB_CGROUP_ID || helper_id == HELPER_SKB_ANCESTOR_CGROUP_ID
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapUpdateError {
+    ZeroCgroupId,
+    SlotOutOfRange { slot: u32, limit: u32 },
+    Full { limit: u32 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Packet {
+    pub len: u32,
+    pub ingress_ifindex: u32,
+    pub cgroup_id: u64,
+    /// Ancestor ids indexed by absolute cgroup level. Level 0 is the root.
+    /// Lookup walks `ANCESTOR_LEVELS` down to 1 so a deeper mapped unit wins.
+    pub ancestor_at_level: [u64; ANCESTOR_LEVELS + 1],
+}
+
+impl Packet {
+    pub fn new(len: u32, ingress_ifindex: u32, cgroup_id: u64) -> Self {
+        Self {
+            len,
+            ingress_ifindex,
+            cgroup_id,
+            ancestor_at_level: [0; ANCESTOR_LEVELS + 1],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceCounters {
+    pub primary_ifindex: u32,
+    slots: BTreeMap<u64, u32>,
+    pub per_cpu: Vec<[SlotCounters; SLOT_LEN]>,
+}
+
+impl ServiceCounters {
+    pub fn new(cpus: usize, primary_ifindex: u32) -> Self {
+        Self {
+            primary_ifindex,
+            slots: BTreeMap::new(),
+            per_cpu: vec![[SlotCounters::default(); SLOT_LEN]; cpus],
+        }
+    }
+
+    pub fn insert_cgroup(&mut self, cgroup_id: u64, slot: u32) -> Result<(), MapUpdateError> {
+        if cgroup_id == 0 {
+            return Err(MapUpdateError::ZeroCgroupId);
+        }
+        if u32::try_from(SLOT_LEN).is_ok_and(|limit| slot >= limit) {
+            return Err(MapUpdateError::SlotOutOfRange {
+                slot,
+                limit: SLOT_COUNT,
+            });
+        }
+        if !self.slots.contains_key(&cgroup_id)
+            && self.slots.len() >= usize::try_from(CGROUP_MAP_CAP).unwrap_or(usize::MAX)
+        {
+            return Err(MapUpdateError::Full {
+                limit: CGROUP_MAP_CAP,
+            });
+        }
+        self.slots.insert(cgroup_id, slot);
+        Ok(())
+    }
+
+    pub fn account_ingress(&mut self, cpu: usize, packet: &Packet) -> i32 {
+        if self.primary_ifindex != 0 && packet.ingress_ifindex == self.primary_ifindex {
+            if let Some(slot) = self.resolve_slot(packet) {
+                self.add(cpu, slot, packet.len, true);
+            }
+        }
+        CGROUP_SKB_ALLOW
+    }
+
+    pub fn account_egress(&mut self, cpu: usize, packet: &Packet) -> i32 {
+        if let Some(slot) = self.resolve_slot(packet) {
+            self.add(cpu, slot, packet.len, false);
+        }
+        TC_ACT_OK
+    }
+
+    pub fn sum(&self) -> [SlotCounters; SLOT_LEN] {
+        let mut total = [SlotCounters::default(); SLOT_LEN];
+        for cpu in &self.per_cpu {
+            for (slot, value) in cpu.iter().enumerate() {
+                total[slot].rx = total[slot].rx.wrapping_add(value.rx);
+                total[slot].tx = total[slot].tx.wrapping_add(value.tx);
+            }
+        }
+        total
+    }
+
+    fn resolve_slot(&self, packet: &Packet) -> Option<usize> {
+        if let Some(slot) = self.slots.get(&packet.cgroup_id).copied() {
+            return slot_index(slot);
+        }
+        for ancestor in packet.ancestor_at_level[1..=ANCESTOR_LEVELS]
+            .iter()
+            .rev()
+            .copied()
+        {
+            if ancestor == 0 {
+                continue;
+            }
+            if let Some(slot) = self.slots.get(&ancestor).copied() {
+                return slot_index(slot);
+            }
+        }
+        None
+    }
+
+    fn add(&mut self, cpu: usize, slot: usize, len: u32, rx: bool) {
+        let Some(cpu_slots) = self.per_cpu.get_mut(cpu) else {
+            return;
+        };
+        let Some(counters) = cpu_slots.get_mut(slot) else {
+            return;
+        };
+        if rx {
+            counters.rx = counters.rx.wrapping_add(u64::from(len));
+        } else {
+            counters.tx = counters.tx.wrapping_add(u64::from(len));
+        }
+    }
+}
+
+fn slot_index(slot: u32) -> Option<usize> {
+    let slot = usize::try_from(slot).ok()?;
+    if slot >= SLOT_LEN { None } else { Some(slot) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cgroup::{MAX_DESCENDANT_DEPTH, MAX_UNITS};
+
+    #[test]
+    fn identity_helpers_allow_skb_cgroup_and_reject_current_task() {
+        assert!(cgroup_identity_helper_allowed(HELPER_SKB_CGROUP_ID));
+        assert!(cgroup_identity_helper_allowed(
+            HELPER_SKB_ANCESTOR_CGROUP_ID
+        ));
+        assert!(!cgroup_identity_helper_allowed(
+            HELPER_GET_CURRENT_CGROUP_ID
+        ));
+        assert!(!cgroup_identity_helper_allowed(
+            HELPER_GET_CURRENT_ANCESTOR_CGROUP_ID
+        ));
+        assert!(!cgroup_identity_helper_allowed(1));
+        assert_eq!(SLOT_LEN, MAX_UNITS);
+        assert_eq!(ANCESTOR_LEVELS, MAX_DESCENDANT_DEPTH);
+        assert_eq!(CGROUP_MAP_CAP, 256);
+    }
+
+    #[test]
+    fn ingress_counts_only_the_primary_ifindex_from_the_config_map() {
+        let mut maps = ServiceCounters::new(1, 2);
+        maps.insert_cgroup(10, 0).unwrap();
+
+        let on_primary = Packet::new(100, 2, 10);
+        assert_eq!(maps.account_ingress(0, &on_primary), CGROUP_SKB_ALLOW);
+        assert_eq!(maps.per_cpu[0][0].rx, 100);
+        assert_eq!(maps.per_cpu[0][0].tx, 0);
+
+        let on_loopback = Packet::new(50, 1, 10);
+        assert_eq!(maps.account_ingress(0, &on_loopback), CGROUP_SKB_ALLOW);
+        assert_eq!(maps.per_cpu[0][0].rx, 100);
+
+        let mut unset = ServiceCounters::new(1, 0);
+        unset.insert_cgroup(10, 0).unwrap();
+        assert_eq!(
+            unset.account_ingress(0, &Packet::new(7, 0, 10)),
+            CGROUP_SKB_ALLOW
+        );
+        assert_eq!(unset.per_cpu[0][0].rx, 0);
+    }
+
+    #[test]
+    fn ingress_uses_direct_cgroup_then_bounded_ancestors() {
+        let mut maps = ServiceCounters::new(1, 2);
+        maps.insert_cgroup(10, 0).unwrap();
+        maps.insert_cgroup(20, 1).unwrap();
+
+        let mut direct = Packet::new(5, 2, 10);
+        direct.ancestor_at_level[0] = 20;
+        maps.account_ingress(0, &direct);
+        assert_eq!(maps.per_cpu[0][0].rx, 5);
+        assert_eq!(maps.per_cpu[0][1].rx, 0);
+
+        let mut nested = Packet::new(9, 2, 99);
+        nested.ancestor_at_level[7] = 20;
+        maps.account_ingress(0, &nested);
+        assert_eq!(maps.per_cpu[0][1].rx, 9);
+
+        let unknown = Packet::new(4, 2, 99);
+        maps.account_ingress(0, &unknown);
+        assert_eq!(maps.sum()[0].rx, 5);
+        assert_eq!(maps.sum()[1].rx, 9);
+    }
+
+    #[test]
+    fn ancestor_walk_charges_the_deeper_mapped_unit() {
+        let mut maps = ServiceCounters::new(1, 2);
+        maps.insert_cgroup(200, 0).unwrap();
+        maps.insert_cgroup(300, 1).unwrap();
+
+        let mut child = Packet::new(11, 2, 999);
+        child.ancestor_at_level[2] = 200;
+        child.ancestor_at_level[3] = 300;
+        assert_eq!(maps.account_ingress(0, &child), CGROUP_SKB_ALLOW);
+        assert_eq!(maps.per_cpu[0][1].rx, 11);
+        assert_eq!(maps.per_cpu[0][0].rx, 0);
+    }
+
+    #[test]
+    fn egress_counts_without_reading_ifindex_and_returns_tc_act_ok() {
+        let mut maps = ServiceCounters::new(1, 2);
+        maps.insert_cgroup(10, 3).unwrap();
+        let loopback = Packet::new(40, 1, 10);
+        assert_eq!(maps.account_egress(0, &loopback), TC_ACT_OK);
+        assert_eq!(maps.per_cpu[0][3].tx, 40);
+        assert_eq!(maps.per_cpu[0][3].rx, 0);
+
+        let missing = Packet::new(8, 2, 77);
+        assert_eq!(maps.account_egress(0, &missing), TC_ACT_OK);
+        assert_eq!(maps.per_cpu[0][3].tx, 40);
+    }
+
+    #[test]
+    fn userspace_sums_per_cpu_values_with_wrapping() {
+        let mut maps = ServiceCounters::new(2, 2);
+        maps.insert_cgroup(10, 0).unwrap();
+        maps.account_ingress(0, &Packet::new(10, 2, 10));
+        maps.account_egress(1, &Packet::new(25, 1, 10));
+        assert_eq!(maps.sum()[0].rx, 10);
+        assert_eq!(maps.sum()[0].tx, 25);
+        maps.per_cpu[0][0].rx = u64::MAX;
+        maps.account_ingress(0, &Packet::new(1, 2, 10));
+        assert_eq!(maps.per_cpu[0][0].rx, 0);
+        assert_eq!(maps.sum()[0].tx, 25);
+    }
+
+    #[test]
+    fn hash_map_rejects_zero_ids_out_of_range_slots_and_the_257th_entry() {
+        let mut maps = ServiceCounters::new(1, 2);
+        assert_eq!(maps.insert_cgroup(0, 0), Err(MapUpdateError::ZeroCgroupId));
+        assert_eq!(
+            maps.insert_cgroup(1, 32),
+            Err(MapUpdateError::SlotOutOfRange {
+                slot: 32,
+                limit: 32
+            })
+        );
+        for id in 1..=256 {
+            maps.insert_cgroup(id, 0).unwrap();
+        }
+        maps.insert_cgroup(1, 4).unwrap();
+        assert_eq!(
+            maps.insert_cgroup(257, 0),
+            Err(MapUpdateError::Full { limit: 256 })
+        );
+        maps.account_ingress(9, &Packet::new(3, 2, 1));
+        assert_eq!(maps.per_cpu[0][4].rx, 0);
+    }
+}
