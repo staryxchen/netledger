@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use jiff::tz::TimeZone;
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use serde::Deserialize;
 
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/netledger/config.toml";
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/netledger";
@@ -29,15 +29,6 @@ pub struct GeneralConfig {
 pub struct InterfaceConfig {
     pub name: String,
     pub primary: bool,
-    pub counter_width: CounterWidth,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CounterWidth {
-    #[default]
-    Auto,
-    Bits32,
-    Bits64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -66,87 +57,6 @@ impl fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
-
-impl fmt::Display for CounterWidth {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Auto => write!(f, "auto"),
-            Self::Bits32 => write!(f, "32"),
-            Self::Bits64 => write!(f, "64"),
-        }
-    }
-}
-
-impl Serialize for CounterWidth {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self {
-            Self::Auto => serializer.serialize_str("auto"),
-            Self::Bits32 => serializer.serialize_u8(32),
-            Self::Bits64 => serializer.serialize_u8(64),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for CounterWidth {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct CounterWidthVisitor;
-
-        impl<'de> de::Visitor<'de> for CounterWidthVisitor {
-            type Value = CounterWidth;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                write!(f, "\"auto\", 32, or 64")
-            }
-
-            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                match v {
-                    32 => Ok(CounterWidth::Bits32),
-                    64 => Ok(CounterWidth::Bits64),
-                    _ => Err(E::custom(format!(
-                        "counter_width must be \"auto\", 32, or 64, got {v}"
-                    ))),
-                }
-            }
-
-            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                if v <= i64::MAX as u64 {
-                    self.visit_i64(v as i64)
-                } else {
-                    Err(E::custom(format!(
-                        "counter_width must be \"auto\", 32, or 64, got {v}"
-                    )))
-                }
-            }
-
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-            where
-                E: de::Error,
-            {
-                if v == "auto" {
-                    Ok(CounterWidth::Auto)
-                } else {
-                    Err(E::custom(format!(
-                        "counter_width must be \"auto\", 32, or 64, got \"{v}\""
-                    )))
-                }
-            }
-        }
-
-        deserializer.deserialize_any(CounterWidthVisitor)
-    }
-}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -182,8 +92,6 @@ impl Default for RawGeneralConfig {
 struct RawInterfaceConfig {
     name: String,
     primary: Option<bool>,
-    #[serde(default)]
-    counter_width: CounterWidth,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -278,7 +186,6 @@ impl Config {
             interfaces.push(InterfaceConfig {
                 name: iface.name,
                 primary,
-                counter_width: iface.counter_width,
             });
         }
 
@@ -368,7 +275,6 @@ mod tests {
         assert_eq!(cfg.general.data_dir, PathBuf::from(DEFAULT_DATA_DIR));
         assert_eq!(cfg.general.timezone, "UTC");
         assert_eq!(cfg.primary_interface().name, "eth0");
-        assert_eq!(cfg.primary_interface().counter_width, CounterWidth::Auto);
         assert!(!cfg.services.enabled);
         assert!(cfg.services.units.is_empty());
         assert_eq!(cfg.timezone(), TimeZone::get("UTC").unwrap());
@@ -385,12 +291,10 @@ mod tests {
             [[interfaces]]
             name = "eth0"
             primary = true
-            counter_width = 64
 
             [[interfaces]]
             name = "wg0"
             primary = false
-            counter_width = 32
 
             [services]
             enabled = false
@@ -403,11 +307,6 @@ mod tests {
         assert_eq!(cfg.general.timezone, "Asia/Shanghai");
         assert_eq!(cfg.interfaces.len(), 2);
         assert_eq!(cfg.primary_interface().name, "eth0");
-        assert_eq!(cfg.interfaces[0].counter_width, CounterWidth::Bits64);
-        assert_eq!(cfg.interfaces[1].counter_width, CounterWidth::Bits32);
-        assert_eq!(cfg.interfaces[0].counter_width.to_string(), "64");
-        assert_eq!(cfg.interfaces[1].counter_width.to_string(), "32");
-        assert_eq!(CounterWidth::Auto.to_string(), "auto");
         assert_eq!(
             cfg.services.units,
             vec!["caddy.service", "gitrelay.service"]
@@ -428,6 +327,16 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ConfigError::Parse(_)));
         assert!(err.to_string().contains("unknown field"));
+
+        let err_width = Config::from_toml_str(
+            r#"
+            [[interfaces]]
+            name = "eth0"
+            counter_width = 32
+            "#,
+        )
+        .unwrap_err();
+        assert!(matches!(err_width, ConfigError::Parse(_)));
     }
 
     #[test]
@@ -526,18 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_counter_width_and_phase2_services() {
-        assert!(
-            Config::from_toml_str(
-                r#"
-                [[interfaces]]
-                name = "eth0"
-                counter_width = 16
-                "#
-            )
-            .is_err()
-        );
-
+    fn rejects_invalid_phase2_services() {
         let err = Config::from_toml_str(
             r#"
             [[interfaces]]
