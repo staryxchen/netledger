@@ -1,0 +1,148 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  audit:
+    name: audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit
+      - run: cargo audit
+
+  build:
+    name: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Rust musl targets
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      - run: for f in scripts/*.sh; do bash -n "$f"; done
+      - env:
+          NETLEDGER_VERSION: dev
+          NETLEDGER_COMMIT: ${{ github.sha }}
+        run: ./scripts/build-release.sh --smoke dist
+
+  coverage:
+    name: coverage
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      head: ${{ steps.head.outputs.cov }}
+      base: ${{ steps.base.outputs.cov }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - name: Setup Rust and cargo-llvm-cov
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add llvm-tools-preview
+          cargo install --locked cargo-llvm-cov
+      - id: head
+        run: |
+          set -euo pipefail
+          pct=$(cargo llvm-cov --locked --summary-only --json | jq -r '.data[0].totals.lines.percent')
+          cov=$(awk -v p="$pct" 'BEGIN { printf "%.1f%%", p }')
+          test -n "$cov"
+          echo "cov=${cov}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+      - id: base
+        run: |
+          set -euo pipefail
+          if [ -f Cargo.toml ]; then
+            pct=$(cargo llvm-cov --locked --summary-only --json | jq -r '.data[0].totals.lines.percent')
+            cov=$(awk -v p="$pct" 'BEGIN { printf "%.1f%%", p }')
+          else
+            cov="0.0%"
+          fi
+          echo "cov=${cov}" >> "$GITHUB_OUTPUT"
+
+  coverage-comment:
+    name: coverage-comment
+    needs: coverage
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.coverage.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Update coverage comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ needs.coverage.outputs.head }}
+          BASE: ${{ needs.coverage.outputs.base }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          delta=$(awk -v h="$HEAD" -v b="$BASE" 'BEGIN { gsub("%","",h); gsub("%","",b); printf "%+.1f%%", h-b }')
+          marker='<!-- netledger-coverage -->'
+          body=$(cat <<EOF
+          ${marker}
+          ## Coverage
+
+          | Commit | Lines |
+          | --- | --- |
+          | main \`${BASE_SHA:0:7}\` | ${BASE} |
+          | head \`${HEAD_SHA:0:7}\` | ${HEAD} |
+          | Difference | ${delta} |
+
+          Measured with \`cargo llvm-cov --locked --summary-only --json\`. A new push reruns the workflow and updates this comment.
+          EOF
+          )
+          body=$(printf '%s\n' "$body" | sed 's/^          //')
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments?per_page=100" --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- netledger-coverage -->")))][0].id // empty')
+          if [ -n "$id" ]; then
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" --raw-field body="$body" >/dev/null
+          else
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --raw-field body="$body" >/dev/null
+          fi
