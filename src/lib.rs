@@ -1,8 +1,12 @@
 pub mod bpf_account;
+#[cfg(feature = "ebpf")]
+pub mod bpf_attach;
+pub mod caps;
 pub mod cgroup;
 pub mod check;
 pub mod cli;
 pub mod clock;
+pub mod collect;
 pub mod config;
 #[cfg(feature = "ebpf")]
 pub mod ebpf_embed;

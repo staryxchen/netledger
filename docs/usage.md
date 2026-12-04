@@ -20,10 +20,10 @@ primary = true
 # name = "wg0"
 # primary = false
 
-# Phase 2 预留区（Phase 1 保持 enabled = false）
+# 服务归属默认关闭。改成 true 后要重启 netledger collect。
 # [services]
 # enabled = false
-# units = ["caddy.service", "xray.service", "gitrelay.service"]
+# units = ["edge-proxy.service", "app.service"]
 ```
 
 - `general.timezone`：必须为合法 IANA 时区名称（如 `UTC`、`Asia/Shanghai`），决定自然日与自然月切分边界。
@@ -48,9 +48,21 @@ netledger sample --quiet
 ```
 
 - 首次采样仅建立基线（记录当前游标与 `boot_id` / `ifindex`，增量计为 `0`），不把系统此前存量计数算入安装当天。
-- 适合由 `systemd timer` 每 60s 静默调用（`--quiet`）。
+- `sample` 是手动单次采样。周期采样用 `collect`。
 
-### 2.3 `status`：查看今日与本月汇总
+### 2.3 `collect`：常驻采样
+
+```sh
+netledger collect
+netledger collect --quiet
+```
+
+- 每 60 秒把主网卡计数写入账本。`services.enabled = true` 且 BPF 已挂上时，同一次写入服务计数。
+- `services.enabled = false` 时，进程先放弃全部 capabilities，只采主网卡。
+- 修改 `enabled` 或 `units` 后需要重启进程。没有 reload。
+- 收到 `SIGTERM` 时先写完当前增量，再退出。
+
+### 2.4 `status`：查看今日与本月汇总
 
 ```sh
 netledger status
@@ -74,7 +86,7 @@ eth0 (Asia/Shanghai, updated 2026-12-04 15:45)
 eth0 today=18.42 GiB (rx=6.10 GiB tx=12.32 GiB) month=74.15 GiB avg=18.54 GiB/d est=574.66 GiB
 ```
 
-### 2.4 `history`：查看日/月历史
+### 2.5 `history`：查看日/月历史
 
 ```sh
 netledger history                  # 默认最近 7 个自然日

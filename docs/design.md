@@ -83,7 +83,14 @@
   - 两个程序先用 `bpf_skb_cgroup_id`（helper 79）读套接字的 cgroup。map 没有这个 id 时，从绝对层级 8 到 1 调用 `bpf_skb_ancestor_cgroup_id`，最多 8 次。比套接字更深的层级返回 0，跳过。先命中更深的 unit。层级 0 是 cgroup 根，这次回溯不从根开始。禁止 `bpf_get_current_cgroup_id`（helper 80）和 `bpf_get_current_ancestor_cgroup_id`。
   - 入口只在 `ingress_ifindex` 等于只读配置 map 里的主网卡 ifindex 时，把 `skb->len` 加到 rx。ifindex 不写进字节码。配置值是 0 时表示用户态还没写入，入口不加字节。出口程序挂在主网卡上，回环包不会进入这个程序，程序内部不再看 ifindex。
   - `PERCPU_ARRAY` 有 32 个槽，每槽是 `{rx: u64, tx: u64}`。`HASH` 把 `cgroup_id` 映到槽号，最多 256 条。用户态把各 CPU 的值相加。不把 link pin 到 bpffs。
-  - 这一阶段没有 `netledger collect`。`services.enabled = true` 仍然拒绝。
+  - `netledger collect` 是常驻采样进程。`services.enabled = true` 可以通过配置校验。
+  - `enabled = false` 时，进程读完配置、进入循环之前，用 `prctl` 和 `capset` 清空全部 capabilities。之后每 60 秒只读 `/proc/net/dev`，不调用 `bpf(2)`。`collect-health.json` 里 `bpf` 为 `off`。
+  - `enabled = true` 时，内核至少 5.10，并且 cgroup v2 是统一挂载，才把 `cgroup_skb/ingress` 挂到 cgroup 根，把出口挂到主网卡的 clsact（`ffff:`）。clsact 不存在才创建。只加本进程的一个 filter。退出或崩溃后下次启动，只摘自己的 filter，不删 clsact。检查和删除不是同一次操作，删 qdisc 可能带走别人刚加上的 filter。不替换根 qdisc，不改 `mq`、`fq`，也不写拥塞控制。内核 6.6 及以上的 tcx 只是可选项，默认仍是 clsact。
+  - 程序刚挂上时立刻采样一次。新 map 从 0 开始。旧游标还留着上一轮的累计值时，这次按计数归零处理，游标改到新 map 的当前值。之后的增量才入账。这样进程重启不会把新一轮流量少算。
+  - 放弃能力时，先清 ambient，再丢掉 bounding set，最后才把 effective、permitted、inheritable 清零。bounding set 的删除需要 `CAP_SETPCAP`，必须发生在 `capset` 之前。进程本来就没有这些能力时，`EPERM` 不阻止网卡采样。
+  - 没打开 `ebpf` feature、内核过旧、不是统一 cgroup v2，或挂载失败时，`bpf` 写 `degraded` 并记下原因。进程不退出，继续采主网卡，每 60 秒重试。
+  - 每次落盘都是一次 `sample_once`。60 秒、cgroup 销毁或 unit id 变化、以及 `SIGTERM` 都会触发。`SIGTERM` 先落盘，再卸下 BPF，然后退出。
+  - `collect-health.json` 和账本放在同一目录，写入顺序是 `tmp -> write -> fsync -> rename -> dir fsync`。字段是 `schema_version`、`bpf`、`reason`、`updated_at`。它不进入账本 `seq`。改 `enabled` 或 `units` 要重启进程。没有 reload。
 - **原因与取舍**：字节码跟二进制走，目标机不用另放文件，也不用装 LLVM。默认构建仍用现在的 stable 工具链。helper 80 在软中断里读到的是当时正在跑的任务，不是套接字所属的服务。
 - **接受的代价**：打开 feature 的构建要单独的 nightly 和固定版本的 `bpf-linker`。内核 map 最多放 256 个 cgroup id。用户态扫描一个 unit 时仍可看到更多 id，写入 map 时必须停在这个上限。
 - **重估条件**：如果 `aya-ebpf` 在固定的 nightly 上编不过，只把 ELF 的生成改成 `clang -target bpfel`。加载仍用 `aya`。

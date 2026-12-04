@@ -173,9 +173,9 @@ pub struct SampleOutcome {
 
 /// Which entities a sampling cycle treats as expected.
 ///
-/// `services.enabled = true` stays rejected by config validation until the collector
-/// lands. The collect path opts in with [`SamplePurpose::Collect`] and then expects
-/// every configured `services.units` entry.
+/// [`SamplePurpose::Manual`] is `netledger sample`. It does not add configured service
+/// units. [`SamplePurpose::Collect`] is `netledger collect`. It expects every configured
+/// `services.units` entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SamplePurpose {
     /// `netledger sample`: configured interfaces, plus keys this source actually returned.

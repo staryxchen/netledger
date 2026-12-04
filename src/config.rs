@@ -195,12 +195,6 @@ impl Config {
             )));
         }
 
-        if raw.services.enabled {
-            return Err(ConfigError::Validation(
-                "services.enabled is reserved for Phase 2 and not yet supported".to_string(),
-            ));
-        }
-
         let mut seen_units = HashSet::new();
         for unit in &raw.services.units {
             validate_service_unit(unit)?;
@@ -436,18 +430,19 @@ mod tests {
 
     #[test]
     fn rejects_invalid_phase2_services() {
-        let err = Config::from_toml_str(
+        let cfg = Config::from_toml_str(
             r#"
             [[interfaces]]
             name = "eth0"
 
             [services]
             enabled = true
-            units = ["caddy.service"]
+            units = ["edge-proxy.service"]
             "#,
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("Phase 2"));
+        .unwrap();
+        assert!(cfg.services.enabled);
+        assert_eq!(cfg.services.units, ["edge-proxy.service"]);
 
         assert!(
             Config::from_toml_str(
@@ -456,8 +451,8 @@ mod tests {
                 name = "eth0"
 
                 [services]
-                enabled = false
-                units = ["caddy"]
+                enabled = true
+                units = ["edge-proxy"]
                 "#
             )
             .is_err()
@@ -471,7 +466,7 @@ mod tests {
 
                 [services]
                 enabled = false
-                units = ["caddy.service", "caddy.service"]
+                units = ["app.service", "app.service"]
                 "#
             )
             .is_err()

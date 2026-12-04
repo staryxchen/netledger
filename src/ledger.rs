@@ -628,7 +628,7 @@ fn read_optional_string(path: &Path) -> Result<Option<String>, LedgerError> {
     }
 }
 
-fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> Result<(), LedgerError> {
+pub(crate) fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> Result<(), LedgerError> {
     let parent = target.parent().ok_or_else(|| {
         LedgerError::new(format!(
             "target '{}' has no parent directory",
