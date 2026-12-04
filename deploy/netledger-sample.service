@@ -1,0 +1,31 @@
+[Unit]
+Description=Collect one netledger network traffic sample
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=netledger
+Group=netledger
+StateDirectory=netledger
+StateDirectoryMode=0755
+UMask=0022
+ExecStart=/usr/local/bin/netledger -c /etc/netledger/config.toml sample --quiet
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=none
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+MemoryHigh=16M
+MemoryMax=32M
+TasksMax=16
+Nice=10

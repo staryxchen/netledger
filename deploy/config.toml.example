@@ -1,0 +1,17 @@
+[general]
+data_dir = "/var/lib/netledger"
+timezone = "Asia/Shanghai"
+
+[[interfaces]]
+name = "eth0"
+primary = true
+
+# Optional secondary interface:
+# [[interfaces]]
+# name = "wg0"
+# primary = false
+
+# Reserved for Phase 2 (cgroup v2 / eBPF per-service attribution):
+# [services]
+# enabled = false
+# units = ["caddy.service", "xray.service", "gitrelay.service"]

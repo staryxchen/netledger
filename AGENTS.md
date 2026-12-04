@@ -9,8 +9,8 @@
 ## 仓库结构
 
 - `src/`：Rust 源码与离线单元测试。
-- `deploy/`：原生 `systemd` 单元、定时器与示例配置（Phase 1 引入）。
-- `scripts/`：多架构静态构建（`build-release.sh`）、Release 发布（`publish-release.sh`）与验证脚本。
+- `deploy/`：原生 `systemd` 单元、定时器与示例配置。
+- `scripts/`：多架构静态构建（`build-release.sh`）、Release 发布（`publish-release.sh`）与验证脚本（`verify-e2e.sh`）。
 - `docs/`：架构决策（`design.md`）及使用/部署文档。
 - `.github/`：PR 模板与 GitHub Actions 流水线（`ci.yml`、`nightly.yml`、`release.yml`）。
 
@@ -39,6 +39,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --locked
 for f in scripts/*.sh; do bash -n "$f"; done
 ./scripts/build-release.sh --smoke dist
+./scripts/verify-e2e.sh dist/netledger-linux-amd64
 ```
 
 ## Issue 驱动、分支与 PR 规范

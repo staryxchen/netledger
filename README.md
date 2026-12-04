@@ -17,11 +17,13 @@
 ## 路线图
 
 - **Phase 0**：仓库规范、ADR 文档、PR 模板、静态构建脚本与 CI/CD（已完成）。
-- **Phase 1（MVP）**：主网卡自然日/自然月流量账本底座（`check-config`、`sample`、`status`、`history`、`systemd` 模板，进行中）。
+- **Phase 1（MVP）**：主网卡自然日/自然月流量账本底座（`check-config`、`sample`、`status`、`history`、`systemd` 模板，已完成）。
 - **Phase 2**：基于 cgroup v2 / eBPF 的 systemd 服务分流与主网卡交叉核对。
 - **Phase 3（可选）**：按需补齐自定义结算日/配额告警、终端实时速率视图与回环专用 Prometheus `/metrics`。
 
 ## 文档
 
+- [使用指南](docs/usage.md)
+- [部署与运维指南](docs/deploy.md)
 - [架构设计与核心取舍（ADR）](docs/design.md)
 - [开发与 AI 协作指南](AGENTS.md)
