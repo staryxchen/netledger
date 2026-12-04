@@ -1,0 +1,51 @@
+# AGENTS.md
+
+本文件面向参与 `netledger` 开发的 AI 编程助手与维护者，定义不可破坏的架构边界、本地验证命令与协作流程。完整架构决策见 [docs/design.md](docs/design.md)。
+
+## 项目定位
+
+`netledger` 是面向低配个人 Linux VPS 的轻量网络流量账本工具，使用 Rust 实现并交付单一静态二进制。它不做 `vnstat` 的 1:1 复刻，而是分阶段补齐账单周期与配额核算（Phase 1）以及按 systemd 服务 / cgroup v2 分流统计（Phase 2）。
+
+## 仓库结构
+
+- `src/`：Rust 源码与离线单元测试。
+- `deploy/`：原生 `systemd` 单元、定时器与示例配置（Phase 1 引入）。
+- `scripts/`：多架构静态构建（`build-release.sh`）、Release 发布（`publish-release.sh`）与验证脚本。
+- `docs/`：架构决策（`design.md`）及使用/部署文档。
+- `.github/`：PR 模板与 GitHub Actions 流水线（`ci.yml`、`nightly.yml`、`release.yml`）。
+
+## 硬性约束（修改代码时不可破坏）
+
+1. **零外部服务依赖与克制第三方 crate**：不依赖外部数据库或消息队列；保持纯 Rust 依赖树（避免引入 C 库阻碍 `musl` 静态交叉编译），新增 crate 需有明确理由。
+2. **轻量低耗与禁止用户态抓包**：禁止使用 `libpcap` 或任何用户态逐包拷贝方案。Phase 1 默认通过 `systemd timer`（60s）单次采样保持 0 常驻内存；Phase 2 仅在内核态通过 eBPF 计数。
+3. **最小权限与安全边界**：
+   - Phase 1 必须支持非 root 运行，仅读取 `/proc/net/dev` 与 sysfs 计数器。
+   - 默认不监听任何网络端口；若 Phase 3 引入 `/metrics`，必须强制校验仅允许回环地址（`127.0.0.1`、`::1`）且仅暴露固定低基数指标。
+   - Phase 2 高权限能力仅收口至最小 Linux capabilities（`CAP_BPF` / `CAP_PERFMON`），普通 CLI 查询始终保持零特权只读。
+4. **账本准确性与原子落盘**：
+   - 必须正确处理 32/64 位计数器回绕、主机重启归零、网卡重建/短暂缺失与 NTP 墙上时钟跳变（采样间隔基于 `CLOCK_BOOTTIME`，归档分桶基于显式时区墙上时钟）。
+   - 账本落盘必须保证崩溃一致性：`flock` 写互斥 + `tmp -> write -> fsync -> rename -> dir fsync`，查询端保持无锁只读。
+5. **单一展示口径**：流量展示统一对齐 `vnstat` 默认 IEC 1024 进制（`B`、`KiB`、`MiB`、`GiB`、`TiB`），不增加展示单位切换逻辑。
+6. **离线可测试**：计数器回绕、重启归零、跨结算日切分、各计费口径与预测告警必须全部在无 root、无公网环境下通过确定性单元测试验证。
+7. **禁止泄露私有信息**：代码、文档、脚本、测试、Commit、PR 与 Issue 中严禁出现真实个人域名、VPS 公网 IP、白名单 IP、自定义 SSH 端口或凭据，统一使用占位符。
+
+## 本地构建、测试与冒烟验证
+
+依赖环境为 Rust stable（`rustfmt`、`clippy`），多架构静态构建需安装 `x86_64-unknown-linux-musl` 与 `aarch64-unknown-linux-musl` target。全部测试离线运行，无需 root。
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test --locked
+for f in scripts/*.sh; do bash -n "$f"; done
+./scripts/build-release.sh --smoke dist
+```
+
+## Issue 驱动、分支与 PR 规范
+
+- **Issue 驱动**：工作围绕 Roadmap Issue（#1）及其 sub-issues 拆解推进，逐项闭环，PR 正文使用 `Closes #<id>` 关联对应 sub-issue。
+- **分支与提交**：基于最新 `main` 拉取分支（`feat/...`、`fix/...`、`docs/...`、`ci/...`、`chore/...`），禁止直接推送 `main`。
+- **Rebase 与单 Commit**：PR 统一以 **rebase** 合入，且每个 PR 保持 **单个 commit**（修改反馈时使用 `git commit --amend` 或交互式 rebase 整理，不保留零散修补提交）。
+- **Co-author 署名**：AI 助手可在 commit message 末尾添加 `Co-authored-by` 署名。
+- **语言与精简风格**：文档（`README.md`、`AGENTS.md`、`docs/`）使用精简中文；commit message、PR 标题/正文与 GitHub Issue 使用精简英文。
+- **ADR 同步**：若变更涉及安全边界、资源策略、账本格式或核心设计取舍，必须在同一 PR 中同步更新 [docs/design.md](docs/design.md)。
