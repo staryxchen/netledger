@@ -73,3 +73,17 @@
 - **原因与取舍**：Phase 1 的键和日桶字段已经能放下服务字节，所以 `schema_version` 保持 1。`unattributed` 表示主网卡字节和服务字节对不上的部分。网卡多出来的以太网头通常让差额为正。服务多记了主网卡里没有的字节时，差额为负。两种结果都直接显示。账本里只保存实际读到的计数。
 - **接受的代价**：各服务的字节加起来，不会和主网卡的字节逐字节相等。一个进程只在一个 cgroup 里。不能按 SNI 把一个前端进程拆成多本账。SNI 是 TLS 里的目标主机名。
 - **重估条件**：如果要按 SNI 或按用户拆开同一个进程的流量，去读这个代理自己的计数器。不要放进 cgroup eBPF。
+
+## ADR-8 服务计数的 eBPF 字节码嵌进 musl 二进制
+
+- **决策**：
+  - Cargo feature `ebpf` 默认关闭。关闭时不编译 BPF，也不链接 `aya`。
+  - 打开时，`aya-ebpf` 编一份 `bpfel-unknown-none` ELF。`x86_64-unknown-linux-musl` 和 `aarch64-unknown-linux-musl` 两份静态二进制用 `include_bytes!` 嵌入同一份 ELF。目标机不另放 `.bpf.o`。用户态用 `aya` 加载。不链接 `libbpf`、`libelf`、`zlib` 或 `libbpf-rs`。
+  - 程序只放行。`cgroup_skb/ingress` 返回 1。`sched_cls` 出口返回 `TC_ACT_OK`（0）。不丢包，不改写，不重定向。
+  - 两个程序先用 `bpf_skb_cgroup_id`（helper 79）读套接字的 cgroup。map 没有这个 id 时，从绝对层级 8 到 1 调用 `bpf_skb_ancestor_cgroup_id`，最多 8 次。比套接字更深的层级返回 0，跳过。先命中更深的 unit。层级 0 是 cgroup 根，这次回溯不从根开始。禁止 `bpf_get_current_cgroup_id`（helper 80）和 `bpf_get_current_ancestor_cgroup_id`。
+  - 入口只在 `ingress_ifindex` 等于只读配置 map 里的主网卡 ifindex 时，把 `skb->len` 加到 rx。ifindex 不写进字节码。配置值是 0 时表示用户态还没写入，入口不加字节。出口程序挂在主网卡上，回环包不会进入这个程序，程序内部不再看 ifindex。
+  - `PERCPU_ARRAY` 有 32 个槽，每槽是 `{rx: u64, tx: u64}`。`HASH` 把 `cgroup_id` 映到槽号，最多 256 条。用户态把各 CPU 的值相加。不把 link pin 到 bpffs。
+  - 这一阶段没有 `netledger collect`。`services.enabled = true` 仍然拒绝。
+- **原因与取舍**：字节码跟二进制走，目标机不用另放文件，也不用装 LLVM。默认构建仍用现在的 stable 工具链。helper 80 在软中断里读到的是当时正在跑的任务，不是套接字所属的服务。
+- **接受的代价**：打开 feature 的构建要单独的 nightly 和固定版本的 `bpf-linker`。内核 map 最多放 256 个 cgroup id。用户态扫描一个 unit 时仍可看到更多 id，写入 map 时必须停在这个上限。
+- **重估条件**：如果 `aya-ebpf` 在固定的 nightly 上编不过，只把 ELF 的生成改成 `clang -target bpfel`。加载仍用 `aya`。

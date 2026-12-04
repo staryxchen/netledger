@@ -1,0 +1,9 @@
+[package]
+name = "netledger-bpf-abi"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Shared bounds for the netledger service BPF program"
+
+[dependencies]

@@ -16,7 +16,7 @@
 
 ## 硬性约束（修改代码时不可破坏）
 
-1. **零外部服务依赖与克制第三方 crate**：不依赖外部数据库或消息队列；保持纯 Rust 依赖树（避免引入 C 库阻碍 `musl` 静态交叉编译），新增 crate 需有明确理由。
+1. **零外部服务依赖与克制第三方 crate**：不依赖外部数据库或消息队列；保持纯 Rust 依赖树（避免引入 C 库阻碍 `musl` 静态交叉编译），新增 crate 需有明确理由。Cargo feature `ebpf` 默认关闭。默认的 `cargo test`、`cargo clippy` 和 CI 的 `test` job 不安装 LLVM，不编译 BPF，也不链接 `aya`。打开该 feature 时，用 `aya` 加载、用 `aya-ebpf` 编译，不链接 `libbpf`、`libelf`、`zlib` 或 `libbpf-rs`。
 2. **轻量低耗与禁止用户态抓包**：禁止 `libpcap`，也禁止在用户态逐包拷贝。周期采样只由一个 `netledger.service` 执行。`services.enabled = false` 时，进程一启动就放弃全部 capabilities，之后只读 `/proc/net/dev`，不加载 eBPF。`services.enabled = true` 时，字节在内核里用 eBPF 累加，用户态不逐包读取。
 3. **最小权限与安全边界**：
    - Phase 1 必须支持非 root 运行，仅读取 `/proc/net/dev` 与 sysfs 计数器。

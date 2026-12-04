@@ -7,8 +7,17 @@ description = "Lightweight Linux network traffic ledger for personal VPS hosts"
 license = "MIT"
 repository = "https://github.com/staryxchen/netledger"
 
+[workspace]
+resolver = "2"
+members = [".", "netledger-bpf-abi"]
+
+[features]
+ebpf = ["dep:aya"]
+
 [dependencies]
+aya = { version = "0.16.0", optional = true, default-features = false }
 jiff = { version = "0.2", default-features = false, features = ["std", "tzdb-bundle-always"] }
+netledger-bpf-abi = { path = "netledger-bpf-abi" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = { version = "0.8", default-features = false, features = ["parse"] }
