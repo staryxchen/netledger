@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -186,6 +186,8 @@ pub struct CurrentState {
     pub updated_at: Option<String>,
     #[serde(default)]
     pub cursors: CursorMap,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub missing_interfaces: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_day: Option<DayBucket>,
     #[serde(default)]
@@ -199,6 +201,7 @@ impl CurrentState {
             seq: 0,
             updated_at: None,
             cursors: CursorMap::default(),
+            missing_interfaces: BTreeSet::new(),
             active_day: None,
             anomalies: AnomalyCounts::default(),
         }
@@ -235,6 +238,12 @@ pub struct PendingCommit {
     #[serde(default)]
     pub flushed_days: BTreeMap<String, DayBucket>,
     pub next_state: CurrentState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeSnapshot {
+    pub days: BTreeMap<Date, DayBucket>,
+    pub state: Option<CurrentState>,
 }
 
 #[derive(Debug, Clone)]
@@ -470,6 +479,16 @@ impl LedgerStore {
         start: Date,
         end: Date,
     ) -> Result<BTreeMap<Date, DayBucket>, LedgerError> {
+        self.read_range_with_state(start, end).map(|s| s.days)
+    }
+
+    /// Snapshot-consistent query returning both merged day buckets in `[start, end]` and the
+    /// corresponding `CurrentState` (`pending.next_state` when a commit is in flight).
+    pub fn read_range_with_state(
+        &self,
+        start: Date,
+        end: Date,
+    ) -> Result<RangeSnapshot, LedgerError> {
         if start > end {
             return Err(LedgerError::new(format!(
                 "invalid date range: start {start} > end {end}"
@@ -487,20 +506,35 @@ impl LedgerStore {
                 }
             }
 
-            let current_after = self.read_current()?;
+            // Read `pending` before `current` in the trailing pair (reverse of writer order:
+            // create pending -> write archive -> write current -> remove pending) so a rollover
+            // between archive reads and final checks cannot slip past equality validation.
             let pending_after = self.read_pending()?;
+            let current_after = self.read_current()?;
 
             if current_before != current_after || pending_before != pending_after {
                 continue;
             }
 
-            return merge_snapshot(
+            if pending_after.is_none() {
+                let current_seq = current_after.as_ref().map(|c| c.seq).unwrap_or(0);
+                if year_ledgers
+                    .values()
+                    .any(|y| y.last_flush_seq > current_seq)
+                {
+                    continue;
+                }
+            }
+
+            let days = merge_snapshot(
                 start,
                 end,
                 &year_ledgers,
                 current_after.as_ref(),
                 pending_after.as_ref(),
-            );
+            )?;
+            let state = pending_after.map(|p| p.next_state).or(current_after);
+            return Ok(RangeSnapshot { days, state });
         }
 
         Err(LedgerError::new(
