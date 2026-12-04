@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crate::check::{EnvProbe, LinuxEnvProbe, run_check};
 use crate::clock::{Clock, LinuxClock};
+use crate::collect;
 use crate::config::{Config, DEFAULT_CONFIG_PATH};
 use crate::ledger::LedgerStore;
 use crate::report::{
@@ -55,6 +56,10 @@ pub enum Command {
         config_path: PathBuf,
         quiet: bool,
     },
+    Collect {
+        config_path: PathBuf,
+        quiet: bool,
+    },
     Status {
         config_path: PathBuf,
         interface: Option<String>,
@@ -82,6 +87,7 @@ pub fn usage_text() -> &'static str {
      \n\
      COMMANDS:\n\
      \x20   sample          Collect one counter snapshot and persist atomically\n\
+     \x20   collect         Run the resident sampler until SIGTERM\n\
      \x20   status          Show today and current-month traffic summary\n\
      \x20   history         Show daily or monthly traffic history\n\
      \x20   check-config    Validate config file and runtime environment\n\
@@ -94,7 +100,7 @@ pub fn usage_text() -> &'static str {
      \x20   --days <N>               Show last N days (for history, default: 7)\n\
      \x20   --months <N>             Show last N months (for history)\n\
      \x20   --compact                Single-line summary output (for status)\n\
-     \x20   --quiet                  Suppress normal output (for sample)\n\
+     \x20   --quiet                  Suppress normal output (for sample/collect)\n\
      \x20   --json                   Emit JSON output (for check-config/status/history)\n\
      \x20   -V, --version            Print version information\n\
      \x20   -h, --help               Print this help message\n"
@@ -227,6 +233,15 @@ where
                 return Err("'sample' only accepts '-c/--config' and '--quiet'".to_string());
             }
             Ok(Command::Sample {
+                config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+                quiet,
+            })
+        }
+        Some("collect") => {
+            if interface.is_some() || days.is_some() || months.is_some() || compact || json {
+                return Err("'collect' only accepts '-c/--config' and '--quiet'".to_string());
+            }
+            Ok(Command::Collect {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 quiet,
             })
@@ -380,6 +395,22 @@ where
                     }
                     0
                 }
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    1
+                }
+            }
+        }
+        Command::Collect { config_path, quiet } => {
+            let cfg = match Config::load(&config_path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            };
+            match collect::run(&cfg, runtime.clock(), quiet) {
+                Ok(()) => 0,
                 Err(e) => {
                     let _ = writeln!(err, "error: {e}");
                     1
@@ -616,6 +647,13 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(["collect", "--quiet", "-c", "/tmp/a.toml"]).unwrap(),
+            Command::Collect {
+                config_path: PathBuf::from("/tmp/a.toml"),
+                quiet: true,
+            }
+        );
+        assert_eq!(
             parse_args(["status", "--config=/tmp/b.toml", "-i", "eth0", "--compact"]).unwrap(),
             Command::Status {
                 config_path: PathBuf::from("/tmp/b.toml"),
@@ -660,6 +698,7 @@ mod tests {
             vec!["check-config", "extra"],
             vec!["check-config", "--quiet"],
             vec!["sample", "--json"],
+            vec!["collect", "--json"],
             vec!["status", "--compact", "--json"],
             vec!["status", "--days", "5"],
             vec!["history", "--days", "7", "--months", "2"],

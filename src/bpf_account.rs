@@ -22,6 +22,12 @@ pub enum MapUpdateError {
     Full { limit: u32 },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HopSide {
+    Ingress,
+    Egress,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Packet {
     pub len: u32,
@@ -94,6 +100,31 @@ impl ServiceCounters {
             self.add(cpu, slot, packet.len, false);
         }
         TC_ACT_OK
+    }
+
+    /// Count one hop the way the attached programs see it.
+    ///
+    /// Ingress uses `packet.ingress_ifindex`. Egress counts only when `dev_ifindex`
+    /// is the primary NIC, because that program is attached to the primary NIC.
+    /// A loopback device never reaches it.
+    pub fn account_observed(&mut self, dev_ifindex: u32, side: HopSide, packet: &Packet) -> i32 {
+        match side {
+            HopSide::Ingress => self.account_ingress(0, packet),
+            HopSide::Egress => {
+                if dev_ifindex != self.primary_ifindex {
+                    return TC_ACT_OK;
+                }
+                self.account_egress(0, packet)
+            }
+        }
+    }
+
+    pub fn clear_slot(&mut self, slot: usize) {
+        for cpu in &mut self.per_cpu {
+            if let Some(counters) = cpu.get_mut(slot) {
+                *counters = SlotCounters::default();
+            }
+        }
     }
 
     pub fn sum(&self) -> [SlotCounters; SLOT_LEN] {
@@ -241,6 +272,38 @@ mod tests {
         let missing = Packet::new(8, 2, 77);
         assert_eq!(maps.account_egress(0, &missing), TC_ACT_OK);
         assert_eq!(maps.per_cpu[0][3].tx, 40);
+    }
+
+    #[test]
+    fn ifindex_twin_counts_primary_nic_once_and_skips_loopback() {
+        let mut maps = ServiceCounters::new(2, 2);
+        maps.insert_cgroup(10, 0).unwrap();
+        maps.insert_cgroup(20, 1).unwrap();
+        maps.insert_cgroup(30, 2).unwrap();
+
+        let hops = [
+            (2, HopSide::Ingress, 100, 2, 10u64),
+            (1, HopSide::Ingress, 40, 1, 30),
+            (2, HopSide::Egress, 70, 2, 20),
+            (1, HopSide::Egress, 40, 1, 30),
+            (2, HopSide::Ingress, 5, 2, 10),
+        ];
+        for (dev, side, len, ingress, cgroup) in hops {
+            let packet = Packet::new(len, ingress, cgroup);
+            let rc = maps.account_observed(dev, side, &packet);
+            let allow = match side {
+                HopSide::Ingress => CGROUP_SKB_ALLOW,
+                HopSide::Egress => TC_ACT_OK,
+            };
+            assert_eq!(rc, allow);
+        }
+
+        let total = maps.sum();
+        assert_eq!(total[0].rx, 105);
+        assert_eq!(total[0].tx, 0);
+        assert_eq!(total[1].rx, 0);
+        assert_eq!(total[1].tx, 70);
+        assert_eq!(total[2], SlotCounters::default());
     }
 
     #[test]
