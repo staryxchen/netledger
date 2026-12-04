@@ -1,0 +1,482 @@
+use std::ffi::CString;
+use std::fmt::Write as _;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::config::Config;
+
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
+
+const AT_FDCWD: std::ffi::c_int = -100;
+const AT_EACCESS: std::ffi::c_int = 0x200;
+const W_OK: std::ffi::c_int = 2;
+const X_OK: std::ffi::c_int = 1;
+
+unsafe extern "C" {
+    fn faccessat(
+        dirfd: std::ffi::c_int,
+        pathname: *const std::ffi::c_char,
+        mode: std::ffi::c_int,
+        flags: std::ffi::c_int,
+    ) -> std::ffi::c_int;
+}
+
+fn check_effective_dir_writable(path: &Path) -> Result<(), String> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| "path contains interior NUL byte".to_string())?;
+    // SAFETY: `c_path` is a valid NUL-terminated string for the duration of the syscall.
+    let rc = unsafe { faccessat(AT_FDCWD, c_path.as_ptr(), W_OK | X_OK, AT_EACCESS) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataDirStatus {
+    Writable,
+    Creatable { parent: PathBuf },
+    NotADirectory,
+    NotWritable { reason: String },
+}
+
+pub trait EnvProbe {
+    fn proc_net_dev_readable(&self) -> Result<(), String>;
+    fn interface_exists(&self, name: &str) -> bool;
+    fn check_data_dir(&self, path: &Path) -> DataDirStatus;
+}
+
+#[derive(Debug, Default)]
+pub struct LinuxEnvProbe;
+
+impl EnvProbe for LinuxEnvProbe {
+    fn proc_net_dev_readable(&self) -> Result<(), String> {
+        fs::File::open("/proc/net/dev")
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn interface_exists(&self, name: &str) -> bool {
+        Path::new("/sys/class/net").join(name).is_dir()
+    }
+
+    fn check_data_dir(&self, path: &Path) -> DataDirStatus {
+        probe_data_dir(path)
+    }
+}
+
+fn probe_data_dir(path: &Path) -> DataDirStatus {
+    let resolved = if path.is_relative() {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(err) => {
+                return DataDirStatus::NotWritable {
+                    reason: format!("cannot resolve relative path: {err}"),
+                };
+            }
+        }
+    } else {
+        path.to_path_buf()
+    };
+
+    match fs::metadata(&resolved) {
+        Ok(meta) => {
+            if !meta.is_dir() {
+                return DataDirStatus::NotADirectory;
+            }
+            if let Err(err) = fs::read_dir(&resolved) {
+                return DataDirStatus::NotWritable {
+                    reason: format!("directory is not readable: {err}"),
+                };
+            }
+            if let Err(reason) = check_effective_dir_writable(&resolved) {
+                return DataDirStatus::NotWritable { reason };
+            }
+            DataDirStatus::Writable
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if fs::symlink_metadata(&resolved).is_ok() {
+                return DataDirStatus::NotWritable {
+                    reason: "path is a dangling symlink".to_string(),
+                };
+            }
+            let mut ancestor = resolved.parent();
+            while let Some(parent) = ancestor {
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                match fs::metadata(parent) {
+                    Ok(meta) => {
+                        if !meta.is_dir() {
+                            return DataDirStatus::NotWritable {
+                                reason: format!(
+                                    "ancestor '{}' is not a directory",
+                                    parent.display()
+                                ),
+                            };
+                        }
+                        if let Err(reason) = check_effective_dir_writable(parent) {
+                            return DataDirStatus::NotWritable {
+                                reason: format!(
+                                    "ancestor '{}' is not writable: {reason}",
+                                    parent.display()
+                                ),
+                            };
+                        }
+                        return DataDirStatus::Creatable {
+                            parent: parent.to_path_buf(),
+                        };
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if fs::symlink_metadata(parent).is_ok() {
+                            return DataDirStatus::NotWritable {
+                                reason: format!(
+                                    "ancestor '{}' is a dangling symlink",
+                                    parent.display()
+                                ),
+                            };
+                        }
+                        ancestor = parent.parent();
+                    }
+                    Err(e) => {
+                        return DataDirStatus::NotWritable {
+                            reason: format!("cannot inspect '{}': {e}", parent.display()),
+                        };
+                    }
+                }
+            }
+            DataDirStatus::NotWritable {
+                reason: "no existing parent directory found".to_string(),
+            }
+        }
+        Err(err) => DataDirStatus::NotWritable {
+            reason: err.to_string(),
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckReport {
+    pub schema_version: u32,
+    pub ok: bool,
+    pub config_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<ConfigSummary>,
+    pub warnings: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfigSummary {
+    pub data_dir: String,
+    pub timezone: String,
+    pub primary_interface: String,
+    pub interfaces: Vec<String>,
+}
+
+pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
+    let config_path = path.display().to_string();
+    let cfg = match Config::load(path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            return CheckReport {
+                schema_version: REPORT_SCHEMA_VERSION,
+                ok: false,
+                config_path,
+                summary: None,
+                warnings: Vec::new(),
+                errors: vec![err.to_string()],
+            };
+        }
+    };
+
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+
+    if let Err(err) = probe.proc_net_dev_readable() {
+        errors.push(format!("/proc/net/dev is not readable: {err}"));
+    }
+
+    for iface in &cfg.interfaces {
+        if !probe.interface_exists(&iface.name) {
+            warnings.push(format!(
+                "interface '{}' not found under /sys/class/net",
+                iface.name
+            ));
+        }
+    }
+
+    match probe.check_data_dir(&cfg.general.data_dir) {
+        DataDirStatus::Writable => {}
+        DataDirStatus::Creatable { parent } => warnings.push(format!(
+            "data_dir '{}' does not exist yet (nearest existing parent: '{}')",
+            cfg.general.data_dir.display(),
+            parent.display()
+        )),
+        DataDirStatus::NotADirectory => errors.push(format!(
+            "data_dir '{}' exists but is not a directory",
+            cfg.general.data_dir.display()
+        )),
+        DataDirStatus::NotWritable { reason } => errors.push(format!(
+            "data_dir '{}' is not writable: {reason}",
+            cfg.general.data_dir.display()
+        )),
+    }
+
+    let summary = ConfigSummary {
+        data_dir: cfg.general.data_dir.display().to_string(),
+        timezone: cfg.general.timezone.clone(),
+        primary_interface: cfg.primary_interface().name.clone(),
+        interfaces: cfg.interfaces.iter().map(|i| i.name.clone()).collect(),
+    };
+
+    CheckReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        ok: errors.is_empty(),
+        config_path,
+        summary: Some(summary),
+        warnings,
+        errors,
+    }
+}
+
+impl CheckReport {
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "config: {}", self.config_path);
+        if let Some(summary) = &self.summary {
+            let _ = writeln!(out, "data_dir: {}", summary.data_dir);
+            let _ = writeln!(out, "timezone: {}", summary.timezone);
+            let formatted_ifaces: Vec<String> = summary
+                .interfaces
+                .iter()
+                .map(|name| {
+                    if name == &summary.primary_interface {
+                        format!("{name} (primary)")
+                    } else {
+                        name.clone()
+                    }
+                })
+                .collect();
+            let _ = writeln!(out, "interfaces: {}", formatted_ifaces.join(", "));
+        }
+        if !self.warnings.is_empty() {
+            let _ = writeln!(out, "warnings:");
+            for warning in &self.warnings {
+                let _ = writeln!(out, "  - {warning}");
+            }
+        }
+        if !self.errors.is_empty() {
+            let _ = writeln!(out, "errors:");
+            for error in &self.errors {
+                let _ = writeln!(out, "  - {error}");
+            }
+        }
+        let status = if !self.ok {
+            "ERROR"
+        } else if !self.warnings.is_empty() {
+            "OK (with warnings)"
+        } else {
+            "OK"
+        };
+        let _ = writeln!(out, "status: {status}");
+        out
+    }
+
+    pub fn render_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("CheckReport serialization never fails")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct MockProbe {
+        proc_ok: Result<(), String>,
+        existing_ifaces: HashSet<String>,
+        data_dir_status: DataDirStatus,
+    }
+
+    impl EnvProbe for MockProbe {
+        fn proc_net_dev_readable(&self) -> Result<(), String> {
+            self.proc_ok.clone()
+        }
+
+        fn interface_exists(&self, name: &str) -> bool {
+            self.existing_ifaces.contains(name)
+        }
+
+        fn check_data_dir(&self, _path: &Path) -> DataDirStatus {
+            self.data_dir_status.clone()
+        }
+    }
+
+    fn write_temp_config(name: &str, content: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "netledger-test-{name}-{}-{nanos}.toml",
+            std::process::id()
+        ));
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn reports_ok_when_config_and_env_are_healthy() {
+        let path = write_temp_config(
+            "ok",
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "Asia/Shanghai"
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        );
+        let probe = MockProbe {
+            proc_ok: Ok(()),
+            existing_ifaces: HashSet::from(["eth0".to_string()]),
+            data_dir_status: DataDirStatus::Writable,
+        };
+
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+
+        assert!(report.ok);
+        assert!(report.warnings.is_empty());
+        assert!(report.errors.is_empty());
+        let text = report.render_text();
+        assert!(text.contains("timezone: Asia/Shanghai"));
+        assert!(text.contains("interfaces: eth0 (primary)"));
+        assert!(text.contains("status: OK\n"));
+
+        let parsed: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["summary"]["timezone"], "Asia/Shanghai");
+        assert_eq!(parsed["summary"]["primary_interface"], "eth0");
+    }
+
+    #[test]
+    fn reports_warnings_for_missing_interface_and_creatable_dir() {
+        let path = write_temp_config(
+            "warn",
+            r#"
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        );
+        let probe = MockProbe {
+            proc_ok: Ok(()),
+            existing_ifaces: HashSet::new(),
+            data_dir_status: DataDirStatus::Creatable {
+                parent: PathBuf::from("/var/lib"),
+            },
+        };
+
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+
+        assert!(report.ok);
+        assert_eq!(report.warnings.len(), 2);
+        assert!(report.errors.is_empty());
+        let text = report.render_text();
+        assert!(text.contains("status: OK (with warnings)"));
+        assert!(text.contains("not found under /sys/class/net"));
+    }
+
+    #[test]
+    fn reports_errors_for_unreadable_proc_and_bad_data_dir() {
+        let path = write_temp_config(
+            "env-err",
+            r#"
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        );
+        let probe = MockProbe {
+            proc_ok: Err("permission denied".to_string()),
+            existing_ifaces: HashSet::from(["eth0".to_string()]),
+            data_dir_status: DataDirStatus::NotADirectory,
+        };
+
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+
+        assert!(!report.ok);
+        assert_eq!(report.errors.len(), 2);
+        assert!(report.render_text().contains("status: ERROR"));
+    }
+
+    #[test]
+    fn reports_error_for_missing_config_file() {
+        let probe = MockProbe {
+            proc_ok: Ok(()),
+            existing_ifaces: HashSet::new(),
+            data_dir_status: DataDirStatus::Writable,
+        };
+        let report = run_check(Path::new("/nonexistent/netledger/config.toml"), &probe);
+        assert!(!report.ok);
+        assert!(report.summary.is_none());
+        assert_eq!(report.errors.len(), 1);
+    }
+
+    #[test]
+    fn probes_real_temp_directory_statuses() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("netledger-probe-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        assert_eq!(probe_data_dir(&base), DataDirStatus::Writable);
+
+        let nested = base.join("nested").join("ledger");
+        assert_eq!(
+            probe_data_dir(&nested),
+            DataDirStatus::Creatable {
+                parent: base.clone()
+            }
+        );
+
+        let file_path = base.join("not-a-dir");
+        fs::write(&file_path, b"x").unwrap();
+        assert_eq!(probe_data_dir(&file_path), DataDirStatus::NotADirectory);
+
+        let dangling = base.join("dangling-link");
+        std::os::unix::fs::symlink(base.join("missing-target"), &dangling).unwrap();
+        assert!(matches!(
+            probe_data_dir(&dangling),
+            DataDirStatus::NotWritable { reason } if reason.contains("dangling symlink")
+        ));
+        assert!(matches!(
+            probe_data_dir(&dangling.join("child")),
+            DataDirStatus::NotWritable { reason } if reason.contains("dangling symlink")
+        ));
+
+        let relative_missing = PathBuf::from(format!(
+            "netledger-nonexistent-rel-{}-{nanos}",
+            std::process::id()
+        ));
+        assert_eq!(
+            probe_data_dir(&relative_missing),
+            DataDirStatus::Creatable {
+                parent: std::env::current_dir().unwrap(),
+            }
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}
