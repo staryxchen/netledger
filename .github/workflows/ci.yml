@@ -62,6 +62,7 @@ jobs:
           NETLEDGER_VERSION: dev
           NETLEDGER_COMMIT: ${{ github.sha }}
         run: ./scripts/build-release.sh --smoke dist
+      - run: ./scripts/verify-e2e.sh dist/netledger-linux-amd64
 
   coverage:
     name: coverage
