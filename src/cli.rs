@@ -1,18 +1,73 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use crate::check::{EnvProbe, run_check};
-use crate::config::DEFAULT_CONFIG_PATH;
+use crate::check::{EnvProbe, LinuxEnvProbe, run_check};
+use crate::clock::{Clock, LinuxClock};
+use crate::config::{Config, DEFAULT_CONFIG_PATH};
+use crate::ledger::LedgerStore;
+use crate::report::{
+    DEFAULT_HISTORY_DAYS, HistoryGranularity, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, build_history,
+    build_status, format_local_minute,
+};
+use crate::sampler::sample_once;
+use crate::source::{CounterSource, EntityKey, ProcNetDevSource};
+use crate::units::format_bytes;
 
 const VERSION: &str = env!("NETLEDGER_VERSION");
 const COMMIT: &str = env!("NETLEDGER_COMMIT");
 const BUILD_TIME: &str = env!("NETLEDGER_BUILD_TIME");
 
+pub trait Runtime {
+    fn env_probe(&self) -> &dyn EnvProbe;
+    fn clock(&self) -> &dyn Clock;
+    fn counter_source(&self, interfaces: &[String]) -> Box<dyn CounterSource>;
+}
+
+#[derive(Debug, Default)]
+pub struct LinuxRuntime {
+    probe: LinuxEnvProbe,
+    clock: LinuxClock,
+}
+
+impl Runtime for LinuxRuntime {
+    fn env_probe(&self) -> &dyn EnvProbe {
+        &self.probe
+    }
+
+    fn clock(&self) -> &dyn Clock {
+        &self.clock
+    }
+
+    fn counter_source(&self, interfaces: &[String]) -> Box<dyn CounterSource> {
+        Box::new(ProcNetDevSource::new(interfaces.to_vec()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Help,
     Version,
-    CheckConfig { config_path: PathBuf, json: bool },
+    CheckConfig {
+        config_path: PathBuf,
+        json: bool,
+    },
+    Sample {
+        config_path: PathBuf,
+        quiet: bool,
+    },
+    Status {
+        config_path: PathBuf,
+        interface: Option<String>,
+        compact: bool,
+        json: bool,
+    },
+    History {
+        config_path: PathBuf,
+        interface: Option<String>,
+        granularity: HistoryGranularity,
+        limit: u32,
+        json: bool,
+    },
 }
 
 pub fn version_line() -> String {
@@ -26,15 +81,23 @@ pub fn usage_text() -> &'static str {
      \x20   netledger [OPTIONS] <COMMAND>\n\
      \n\
      COMMANDS:\n\
+     \x20   sample          Collect one counter snapshot and persist atomically\n\
+     \x20   status          Show today and current-month traffic summary\n\
+     \x20   history         Show daily or monthly traffic history\n\
      \x20   check-config    Validate config file and runtime environment\n\
      \x20   version         Print version information\n\
      \x20   help            Print this help message\n\
      \n\
      OPTIONS:\n\
-     \x20   -c, --config <PATH>  Path to config file (default: /etc/netledger/config.toml)\n\
-     \x20   --json               Emit JSON output (for check-config)\n\
-     \x20   -V, --version        Print version information\n\
-     \x20   -h, --help           Print this help message\n"
+     \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
+     \x20   -i, --interface <NAME>   Target configured interface (for status/history)\n\
+     \x20   --days <N>               Show last N days (for history, default: 7)\n\
+     \x20   --months <N>             Show last N months (for history)\n\
+     \x20   --compact                Single-line summary output (for status)\n\
+     \x20   --quiet                  Suppress normal output (for sample)\n\
+     \x20   --json                   Emit JSON output (for check-config/status/history)\n\
+     \x20   -V, --version            Print version information\n\
+     \x20   -h, --help               Print this help message\n"
 }
 
 pub fn parse_args<I, S>(args: I) -> Result<Command, String>
@@ -48,7 +111,12 @@ where
     }
 
     let mut config_path: Option<PathBuf> = None;
+    let mut interface: Option<String> = None;
     let mut subcommand: Option<String> = None;
+    let mut days: Option<u32> = None;
+    let mut months: Option<u32> = None;
+    let mut compact = false;
+    let mut quiet = false;
     let mut json = false;
 
     let mut i = 0;
@@ -56,27 +124,53 @@ where
         let arg = items[i].as_str();
         match arg {
             "-h" | "--help" => return Ok(Command::Help),
-            "-V" | "--version"
-                if subcommand.is_none() && config_path.is_none() && items.len() == 1 =>
-            {
-                return Ok(Command::Version);
-            }
+            "-V" | "--version" if items.len() == 1 => return Ok(Command::Version),
             "-c" | "--config" => {
-                let next = items
-                    .get(i + 1)
-                    .ok_or_else(|| format!("missing value for '{arg}'"))?;
-                if next.is_empty() || next.starts_with('-') {
-                    return Err(format!("missing value for '{arg}'"));
-                }
-                config_path = Some(PathBuf::from(next));
+                let val = take_value(&items, i, arg)?;
+                config_path = Some(PathBuf::from(val));
                 i += 2;
             }
             _ if arg.starts_with("--config=") => {
-                let val = &arg["--config=".len()..];
-                if val.is_empty() {
-                    return Err("missing value for '--config'".to_string());
-                }
+                let val = take_inline_value(arg, "--config=")?;
                 config_path = Some(PathBuf::from(val));
+                i += 1;
+            }
+            "-i" | "--interface" => {
+                let val = take_value(&items, i, arg)?;
+                interface = Some(val.to_string());
+                i += 2;
+            }
+            _ if arg.starts_with("--interface=") => {
+                let val = take_inline_value(arg, "--interface=")?;
+                interface = Some(val.to_string());
+                i += 1;
+            }
+            "--days" => {
+                let val = take_value(&items, i, arg)?;
+                days = Some(parse_positive_u32(val, "--days", MAX_HISTORY_DAYS)?);
+                i += 2;
+            }
+            _ if arg.starts_with("--days=") => {
+                let val = take_inline_value(arg, "--days=")?;
+                days = Some(parse_positive_u32(val, "--days", MAX_HISTORY_DAYS)?);
+                i += 1;
+            }
+            "--months" => {
+                let val = take_value(&items, i, arg)?;
+                months = Some(parse_positive_u32(val, "--months", MAX_HISTORY_MONTHS)?);
+                i += 2;
+            }
+            _ if arg.starts_with("--months=") => {
+                let val = take_inline_value(arg, "--months=")?;
+                months = Some(parse_positive_u32(val, "--months", MAX_HISTORY_MONTHS)?);
+                i += 1;
+            }
+            "--compact" => {
+                compact = true;
+                i += 1;
+            }
+            "--quiet" => {
+                quiet = true;
                 i += 1;
             }
             "--json" => {
@@ -97,29 +191,122 @@ where
         }
     }
 
+    let has_any_opt = config_path.is_some()
+        || interface.is_some()
+        || days.is_some()
+        || months.is_some()
+        || compact
+        || quiet
+        || json;
+
     match subcommand.as_deref() {
         None => Err("missing command".to_string()),
         Some("help") => {
-            if config_path.is_some() || json {
+            if has_any_opt {
                 return Err("'help' does not accept extra options".to_string());
             }
             Ok(Command::Help)
         }
         Some("version") => {
-            if config_path.is_some() || json {
+            if has_any_opt {
                 return Err("'version' does not accept extra options".to_string());
             }
             Ok(Command::Version)
         }
-        Some("check-config") => Ok(Command::CheckConfig {
-            config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
-            json,
-        }),
+        Some("check-config") => {
+            if interface.is_some() || days.is_some() || months.is_some() || compact || quiet {
+                return Err("'check-config' only accepts '-c/--config' and '--json'".to_string());
+            }
+            Ok(Command::CheckConfig {
+                config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+                json,
+            })
+        }
+        Some("sample") => {
+            if interface.is_some() || days.is_some() || months.is_some() || compact || json {
+                return Err("'sample' only accepts '-c/--config' and '--quiet'".to_string());
+            }
+            Ok(Command::Sample {
+                config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+                quiet,
+            })
+        }
+        Some("status") => {
+            if days.is_some() || months.is_some() || quiet {
+                return Err(
+                    "'status' only accepts '-c/--config', '-i/--interface', '--compact', and '--json'"
+                        .to_string(),
+                );
+            }
+            if compact && json {
+                return Err("'--compact' and '--json' cannot be used together".to_string());
+            }
+            Ok(Command::Status {
+                config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+                interface,
+                compact,
+                json,
+            })
+        }
+        Some("history") => {
+            if compact || quiet {
+                return Err(
+                    "'history' only accepts '-c/--config', '-i/--interface', '--days', '--months', and '--json'"
+                        .to_string(),
+                );
+            }
+            let (granularity, limit) = match (days, months) {
+                (Some(_), Some(_)) => {
+                    return Err("'--days' and '--months' cannot be used together".to_string());
+                }
+                (Some(d), None) => (HistoryGranularity::Daily, d),
+                (None, Some(m)) => (HistoryGranularity::Monthly, m),
+                (None, None) => (HistoryGranularity::Daily, DEFAULT_HISTORY_DAYS),
+            };
+            Ok(Command::History {
+                config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+                interface,
+                granularity,
+                limit,
+                json,
+            })
+        }
         Some(other) => Err(format!("unknown command '{other}'")),
     }
 }
 
-pub fn run<I, S, W, E>(args: I, probe: &dyn EnvProbe, mut out: W, mut err: E) -> u8
+fn take_value<'a>(items: &'a [String], idx: usize, flag: &str) -> Result<&'a str, String> {
+    let next = items
+        .get(idx + 1)
+        .ok_or_else(|| format!("missing value for '{flag}'"))?;
+    if next.is_empty() || next.starts_with('-') {
+        return Err(format!("missing value for '{flag}'"));
+    }
+    Ok(next.as_str())
+}
+
+fn take_inline_value<'a>(arg: &'a str, prefix: &str) -> Result<&'a str, String> {
+    let val = &arg[prefix.len()..];
+    if val.is_empty() {
+        let flag = prefix.trim_end_matches('=');
+        return Err(format!("missing value for '{flag}'"));
+    }
+    Ok(val)
+}
+
+fn parse_positive_u32(raw: &str, flag: &str, max: u32) -> Result<u32, String> {
+    let n: u32 = raw
+        .parse()
+        .map_err(|_| format!("invalid value '{raw}' for '{flag}' (expected 1..={max})"))?;
+    if n == 0 || n > max {
+        return Err(format!(
+            "invalid value '{raw}' for '{flag}' (expected 1..={max})"
+        ));
+    }
+    Ok(n)
+}
+
+pub fn run<I, S, W, E>(args: I, runtime: &dyn Runtime, mut out: W, mut err: E) -> u8
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -144,13 +331,141 @@ where
             0
         }
         Command::CheckConfig { config_path, json } => {
-            let report = run_check(&config_path, probe);
+            let report = run_check(&config_path, runtime.env_probe());
             if json {
                 let _ = writeln!(out, "{}", report.render_json());
             } else {
                 let _ = out.write_all(report.render_text().as_bytes());
             }
             if report.ok { 0 } else { 1 }
+        }
+        Command::Sample { config_path, quiet } => {
+            let cfg = match Config::load(&config_path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            };
+            let ifaces: Vec<String> = cfg.interfaces.iter().map(|i| i.name.clone()).collect();
+            let source = runtime.counter_source(&ifaces);
+            let store = LedgerStore::new(&cfg.general.data_dir);
+            match sample_once(&cfg, source.as_ref(), runtime.clock(), &store) {
+                Ok(outcome) => {
+                    if !quiet {
+                        let ts =
+                            format_local_minute(&outcome.sampled_at.to_string(), &cfg.timezone());
+                        let mut parts = Vec::new();
+                        for iface in &cfg.interfaces {
+                            let key = EntityKey::Interface(iface.name.clone());
+                            if let Some(delta) = outcome.deltas.get(&key) {
+                                parts.push(format!(
+                                    "{} +{} rx / +{} tx",
+                                    iface.name,
+                                    format_bytes(delta.rx_bytes),
+                                    format_bytes(delta.tx_bytes)
+                                ));
+                            }
+                        }
+                        if !outcome.missing_entities.is_empty() {
+                            let missing: Vec<String> = outcome
+                                .missing_entities
+                                .iter()
+                                .map(|e| e.to_string())
+                                .collect();
+                            parts.push(format!("missing: {}", missing.join(", ")));
+                        }
+                        let _ = writeln!(out, "sampled {ts} ({})", parts.join("; "));
+                    }
+                    0
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    1
+                }
+            }
+        }
+        Command::Status {
+            config_path,
+            interface,
+            compact,
+            json,
+        } => {
+            let cfg = match Config::load(&config_path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            };
+            let snap = match runtime.clock().now() {
+                Ok(snap) => snap,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            };
+            let store = LedgerStore::new(&cfg.general.data_dir);
+            match build_status(&cfg, interface.as_deref(), snap.wall_time, &store) {
+                Ok(report) => {
+                    if json {
+                        let _ = writeln!(out, "{}", report.render_json());
+                    } else if compact {
+                        let _ = out.write_all(report.render_compact().as_bytes());
+                    } else {
+                        let _ = out.write_all(report.render_table(&cfg.timezone()).as_bytes());
+                    }
+                    0
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    1
+                }
+            }
+        }
+        Command::History {
+            config_path,
+            interface,
+            granularity,
+            limit,
+            json,
+        } => {
+            let cfg = match Config::load(&config_path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            };
+            let snap = match runtime.clock().now() {
+                Ok(snap) => snap,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            };
+            let store = LedgerStore::new(&cfg.general.data_dir);
+            match build_history(
+                &cfg,
+                interface.as_deref(),
+                granularity,
+                limit,
+                snap.wall_time,
+                &store,
+            ) {
+                Ok(report) => {
+                    if json {
+                        let _ = writeln!(out, "{}", report.render_json());
+                    } else {
+                        let _ = out.write_all(report.render_table().as_bytes());
+                    }
+                    0
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    1
+                }
+            }
         }
     }
 }
@@ -159,8 +474,12 @@ where
 mod tests {
     use super::*;
     use crate::check::DataDirStatus;
+    use crate::clock::{ClockError, ClockSnapshot};
+    use crate::source::{RawCounterSample, SourceError};
+    use std::cell::RefCell;
     use std::fs;
     use std::path::Path;
+    use std::rc::Rc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     struct HealthyProbe;
@@ -177,12 +496,89 @@ mod tests {
         }
     }
 
+    struct MockClock {
+        snap: RefCell<ClockSnapshot>,
+    }
+
+    impl Clock for MockClock {
+        fn now(&self) -> Result<ClockSnapshot, ClockError> {
+            Ok(self.snap.borrow().clone())
+        }
+    }
+
+    struct SharedSource {
+        samples: Rc<RefCell<Vec<RawCounterSample>>>,
+    }
+
+    impl CounterSource for SharedSource {
+        fn read_counters(&self) -> Result<Vec<RawCounterSample>, SourceError> {
+            Ok(self.samples.borrow().clone())
+        }
+    }
+
+    struct MockRuntime {
+        probe: HealthyProbe,
+        clock: MockClock,
+        samples: Rc<RefCell<Vec<RawCounterSample>>>,
+    }
+
+    impl MockRuntime {
+        fn new(wall: &str, boot_secs: u64, samples: Vec<RawCounterSample>) -> Self {
+            Self {
+                probe: HealthyProbe,
+                clock: MockClock {
+                    snap: RefCell::new(ClockSnapshot {
+                        wall_time: wall.parse().unwrap(),
+                        boot_time_ns: boot_secs * 1_000_000_000,
+                        boot_id: "boot-1".to_string(),
+                    }),
+                },
+                samples: Rc::new(RefCell::new(samples)),
+            }
+        }
+
+        fn advance(&self, wall: &str, boot_secs: u64, samples: Vec<RawCounterSample>) {
+            *self.clock.snap.borrow_mut() = ClockSnapshot {
+                wall_time: wall.parse().unwrap(),
+                boot_time_ns: boot_secs * 1_000_000_000,
+                boot_id: "boot-1".to_string(),
+            };
+            *self.samples.borrow_mut() = samples;
+        }
+    }
+
+    impl Runtime for MockRuntime {
+        fn env_probe(&self) -> &dyn EnvProbe {
+            &self.probe
+        }
+
+        fn clock(&self) -> &dyn Clock {
+            &self.clock
+        }
+
+        fn counter_source(&self, _interfaces: &[String]) -> Box<dyn CounterSource> {
+            Box::new(SharedSource {
+                samples: Rc::clone(&self.samples),
+            })
+        }
+    }
+
+    fn iface_sample(name: &str, rx: u64, tx: u64) -> RawCounterSample {
+        RawCounterSample {
+            entity: EntityKey::Interface(name.to_string()),
+            rx_bytes: rx,
+            tx_bytes: tx,
+            generation_id: 2,
+        }
+    }
+
     #[test]
     fn prints_version_for_flag_and_subcommand() {
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
         for arg in ["--version", "-V", "version"] {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let code = run([arg], &HealthyProbe, &mut out, &mut err);
+            let code = run([arg], &rt, &mut out, &mut err);
             assert_eq!(code, 0);
             assert!(err.is_empty());
             assert_eq!(String::from_utf8(out).unwrap().trim_end(), version_line());
@@ -191,10 +587,11 @@ mod tests {
 
     #[test]
     fn prints_help_for_empty_and_help_args() {
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
         for args in [vec![], vec!["--help"], vec!["-h"], vec!["help"]] {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let code = run(args, &HealthyProbe, &mut out, &mut err);
+            let code = run(args, &rt, &mut out, &mut err);
             assert_eq!(code, 0);
             assert!(err.is_empty());
             assert!(String::from_utf8(out).unwrap().contains("USAGE:"));
@@ -202,7 +599,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_check_config_flag_positions() {
+    fn parses_all_subcommands_and_flag_variants() {
         assert_eq!(
             parse_args(["check-config"]).unwrap(),
             Command::CheckConfig {
@@ -211,16 +608,38 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_args(["-c", "/tmp/a.toml", "check-config", "--json"]).unwrap(),
-            Command::CheckConfig {
+            parse_args(["-c", "/tmp/a.toml", "sample", "--quiet"]).unwrap(),
+            Command::Sample {
                 config_path: PathBuf::from("/tmp/a.toml"),
+                quiet: true,
+            }
+        );
+        assert_eq!(
+            parse_args(["status", "--config=/tmp/b.toml", "-i", "eth0", "--compact"]).unwrap(),
+            Command::Status {
+                config_path: PathBuf::from("/tmp/b.toml"),
+                interface: Some("eth0".to_string()),
+                compact: true,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["history", "--months=6", "--interface=wg0", "--json"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: Some("wg0".to_string()),
+                granularity: HistoryGranularity::Monthly,
+                limit: 6,
                 json: true,
             }
         );
         assert_eq!(
-            parse_args(["check-config", "--config=/tmp/b.toml"]).unwrap(),
-            Command::CheckConfig {
-                config_path: PathBuf::from("/tmp/b.toml"),
+            parse_args(["history"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
                 json: false,
             }
         );
@@ -228,6 +647,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_cli_arguments_with_exit_code_2() {
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
         for args in [
             vec!["--unknown-flag"],
             vec!["unknown-cmd"],
@@ -237,10 +657,18 @@ mod tests {
             vec!["help", "--json"],
             vec!["version", "--json"],
             vec!["check-config", "extra"],
+            vec!["check-config", "--quiet"],
+            vec!["sample", "--json"],
+            vec!["status", "--compact", "--json"],
+            vec!["status", "--days", "5"],
+            vec!["history", "--days", "7", "--months", "2"],
+            vec!["history", "--days", "0"],
+            vec!["history", "--months", "abc"],
+            vec!["history", "--compact"],
         ] {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let code = run(args, &HealthyProbe, &mut out, &mut err);
+            let code = run(args, &rt, &mut out, &mut err);
             assert_eq!(code, 2);
             assert!(out.is_empty());
             assert!(String::from_utf8(err).unwrap().contains("error:"));
@@ -248,57 +676,258 @@ mod tests {
     }
 
     #[test]
-    fn runs_check_config_end_to_end_text_and_json() {
+    fn runs_full_sample_status_history_and_check_config_workflow() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("netledger-cli-{}-{nanos}.toml", std::process::id()));
-        fs::write(&path, "[[interfaces]]\nname = \"eth0\"\n").unwrap();
-        let path_str = path.to_string_lossy().to_string();
+        let dir =
+            std::env::temp_dir().join(format!("netledger-cli-e2e-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let data_dir = dir.join("data");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"Asia/Shanghai\"\n\n[[interfaces]]\nname = \"eth0\"\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+
+        let rt = MockRuntime::new(
+            "2026-12-04T03:00:00Z",
+            1_000,
+            vec![iface_sample("eth0", 10_000, 20_000)],
+        );
+
+        // 1. check-config
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(["check-config", "-c", &cfg_str], &rt, &mut out, &mut err),
+            0
+        );
+        assert!(String::from_utf8(out).unwrap().contains("status: OK"));
+
+        // 2. Baseline sample (quiet)
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["sample", "-c", &cfg_str, "--quiet"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(out.is_empty());
+
+        // 3. Second sample (+1 MiB rx, +2 MiB tx)
+        rt.advance(
+            "2026-12-04T04:00:00Z",
+            4_600,
+            vec![iface_sample("eth0", 10_000 + 1_048_576, 20_000 + 2_097_152)],
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(["sample", "-c", &cfg_str], &rt, &mut out, &mut err), 0);
+        let sample_out = String::from_utf8(out).unwrap();
+        assert!(sample_out.contains("eth0 +1.00 MiB rx / +2.00 MiB tx"));
+
+        // 4. status (table, compact, json)
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(["status", "-c", &cfg_str], &rt, &mut out, &mut err), 0);
+        let status_table = String::from_utf8(out).unwrap();
+        assert!(status_table.contains("eth0 (Asia/Shanghai, updated 2026-12-04 12:00)"));
+        assert!(status_table.contains("1.00 MiB"));
+        assert!(status_table.contains("2.00 MiB"));
+        assert!(status_table.contains("3.00 MiB"));
 
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let code = run(
-            ["check-config", "-c", &path_str],
-            &HealthyProbe,
-            &mut out,
-            &mut err,
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "--compact"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
         );
-        assert_eq!(code, 0);
-        assert!(err.is_empty());
-        assert!(String::from_utf8(out).unwrap().contains("status: OK"));
+        assert!(String::from_utf8(out).unwrap().contains("today=3.00 MiB"));
 
-        let mut out_json = Vec::new();
-        let mut err_json = Vec::new();
-        let code_json = run(
-            ["-c", &path_str, "check-config", "--json"],
-            &HealthyProbe,
-            &mut out_json,
-            &mut err_json,
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
         );
-        assert_eq!(code_json, 0);
-        assert!(err_json.is_empty());
-        let val: serde_json::Value = serde_json::from_slice(&out_json).unwrap();
-        assert_eq!(val["ok"], true);
+        let status_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(status_json["today"]["total_bytes"], 3_145_728);
 
-        let _ = fs::remove_file(&path);
-
-        // Missing file -> exit code 1
-        let mut out_fail = Vec::new();
-        let mut err_fail = Vec::new();
-        let code_fail = run(
-            ["check-config", "-c", "/nonexistent/netledger.toml"],
-            &HealthyProbe,
-            &mut out_fail,
-            &mut err_fail,
+        // 5. history (daily table + monthly json)
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["history", "-c", &cfg_str, "--days", "7"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
         );
-        assert_eq!(code_fail, 1);
+        let hist_table = String::from_utf8(out).unwrap();
+        assert!(hist_table.contains("2026-12-04"));
+        assert!(hist_table.contains("3.00 MiB"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["history", "-c", &cfg_str, "--months", "3", "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let hist_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(hist_json["granularity"], "monthly");
+        assert_eq!(hist_json["rows"][0]["period"], "2026-12");
+        assert_eq!(hist_json["rows"][0]["total_bytes"], 3_145_728);
+
+        // 6. Unknown interface -> exit code 1
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "-i", "eth9"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            1
+        );
+        assert!(String::from_utf8(err).unwrap().contains("not configured"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reports_initially_absent_interface_as_missing_until_observed() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "netledger-cli-missing-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let data_dir = dir.join("data");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\nprimary = true\n\n[[interfaces]]\nname = \"wg0\"\nprimary = false\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+
+        // First sample: only eth0 is present; wg0 is absent from the start.
+        let rt = MockRuntime::new(
+            "2026-12-04T03:00:00Z",
+            1_000,
+            vec![iface_sample("eth0", 1_000, 2_000)],
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(["sample", "-c", &cfg_str], &rt, &mut out, &mut err), 0);
         assert!(
-            String::from_utf8(out_fail)
+            String::from_utf8(out)
                 .unwrap()
-                .contains("status: ERROR")
+                .contains("missing: interface:wg0")
         );
+
+        // status -i wg0 must report missing: true and print the missing note.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "-i", "wg0", "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let status_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(status_json["missing"], true);
+        assert!(status_json["today"]["estimated_bytes"].is_null());
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "-i", "wg0"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("is currently missing")
+        );
+
+        // Once wg0 appears in a later sample, status flips missing back to false.
+        rt.advance(
+            "2026-12-04T04:00:00Z",
+            4_600,
+            vec![
+                iface_sample("eth0", 2_000, 4_000),
+                iface_sample("wg0", 500, 700),
+            ],
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["sample", "-c", &cfg_str, "--quiet"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "-i", "wg0", "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let recovered_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(recovered_json["missing"], false);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

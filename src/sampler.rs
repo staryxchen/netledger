@@ -308,6 +308,13 @@ pub fn sample_once(
         );
     }
 
+    next_state.missing_interfaces = missing_entities
+        .iter()
+        .filter_map(|entity| match entity {
+            EntityKey::Interface(name) => Some(name.clone()),
+            EntityKey::Service(_) => None,
+        })
+        .collect();
     next_state.active_day = Some(active_day);
     next_state.anomalies.reboots += sample_anomalies.reboots;
     next_state.anomalies.generation_changes += sample_anomalies.generation_changes;
