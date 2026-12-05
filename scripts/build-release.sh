@@ -271,6 +271,18 @@ if [[ "$smoke" == true && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" 
   fi
 fi
 
+if [[ "$smoke" == true && "$ebpf" == true ]]; then
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "error: python3 is required to verify the embedded BPF ELF during --smoke" >&2
+    exit 1
+  fi
+  if ! command -v readelf >/dev/null 2>&1; then
+    echo "error: readelf is required to verify the embedded BPF ELF during --smoke" >&2
+    exit 1
+  fi
+  "$repo_root/scripts/verify-ebpf-embed.sh" "$stage_dir" "$bpf_elf"
+fi
+
 mkdir -p "$out_dir_target"
 out_dir_abs="$(cd "$out_dir_target" && pwd -P)"
 
