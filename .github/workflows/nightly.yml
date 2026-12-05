@@ -51,6 +51,31 @@ jobs:
           retention-days: 1
           overwrite: true
 
+  ebpf-smoke:
+    name: ebpf-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Rust musl targets
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y zstd binutils iproute2 linux-tools-common
+          sudo apt-get install -y "linux-tools-$(uname -r)" || sudo apt-get install -y linux-tools-generic
+      - name: Build eBPF-enabled binaries
+        env:
+          NETLEDGER_VERSION: nightly
+          NETLEDGER_COMMIT: ${{ github.sha }}
+        run: ./scripts/build-release.sh --ebpf dist-ebpf
+      - name: Optional eBPF smoke
+        run: sudo ./scripts/verify-ebpf.sh dist-ebpf/netledger-linux-amd64
+
   publish:
     name: publish
     needs: verify

@@ -1,0 +1,39 @@
+[Unit]
+Description=Collect netledger traffic every 60 seconds
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=netledger
+Group=netledger
+StateDirectory=netledger
+StateDirectoryMode=0755
+UMask=0022
+ExecStart=/usr/local/bin/netledger -c /etc/netledger/config.toml collect --quiet
+Restart=on-failure
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_NET_ADMIN
+NoNewPrivileges=yes
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=no
+# clsact is installed with a netlink socket. AF_INET and AF_INET6 stay closed.
+RestrictAddressFamilies=AF_NETLINK
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+MemoryHigh=32M
+MemoryMax=64M
+CPUQuota=10%
+
+[Install]
+WantedBy=multi-user.target

@@ -6,7 +6,7 @@
 
 ## ADR-1 聚焦自然日/月主机流量与服务分流，不做 `vnstat` 复刻与用户态抓包
 
-- **决策**：`netledger` 聚焦主网卡自然日/自然月流量统计（Phase 1），以及 `vnstat` 原生缺失的按 systemd 服务 / cgroup v2 分流统计（Phase 2）。禁止采用 `libpcap` 等用户态逐包抓包；Phase 1 不引入自定义账单日、月度流量配额与超额告警。
+- **决策**：`netledger` 聚焦主网卡自然日/自然月流量统计（Phase 1），以及 `vnstat` 原生缺失的基于 cgroup v2 按 systemd 服务分流统计（Phase 2）。禁止采用 `libpcap` 等用户态逐包抓包；Phase 1 不引入自定义账单日、月度流量配额与超额告警。
 - **原因与取舍**：低配个人 VPS（2 vCPU、约 4 GiB 内存）上，用户态抓包在高吞吐场景会引入额外内存拷贝、CPU 占用与丢包风险。目标宿主机不限流量，也没有自定义结算日，因此砍掉计费配置与周期日历，保持实现极简，并把力气放在服务级分流上。
 - **接受的代价**：不提供逐连接或源 IP 解析，不兼容 `vnstat` 数据库格式。Phase 1 不支持自定义结算日与月度配额告警。
 - **重估条件**：若未来管理带自定义结算日或月流量配额的 VPS，再以向后兼容的可选配置段增量补齐（归入 Phase 3 / #8）。连接级排障应作为独立工具实现。
@@ -42,12 +42,12 @@
 - **决策**：
   - Phase 1 的采样与查询以非 root 用户运行，仅读取 `/proc/net/dev`、网卡 `ifindex` 与 `boot_id`。
   - 默认不开放任何网络监听端口。若 Phase 3 增加 `/metrics`，强制仅允许绑定回环地址（`127.0.0.1`、`::1`），且仅暴露固定、低基数的指标。
-  - `netledger.service` 的 bounding set 只有 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`。
-  - `services.enabled = false` 时，进程读完配置就清空全部 capabilities（ambient、effective、permitted、inheritable、bounding），之后不能再加载 eBPF，只读 `/proc/net/dev`。
+  - `netledger.service` 的 bounding set 只有 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`。单元只放行 `AF_NETLINK`，不放行 `AF_INET` 与 `AF_INET6`。
+  - `services.enabled = false` 时，进程读完配置就清空 ambient、effective、permitted、inheritable；持有 `CAP_SETPCAP` 时同时清空 bounding。`netledger.service` 不授予 `CAP_SETPCAP`。配合 `NoNewPrivileges=yes`，这些能力无法再恢复。之后不能加载 eBPF，只读 `/proc/net/dev`。
   - `services.enabled = true` 时保留上述三项，用来把计数程序挂进内核。
   - `status`、`history`、`check-config`、`sample` 不持有这些能力，也不调用 `bpf(2)`。
-- **原因与取舍**：`netledger` 会长期在公网 VPS 上自行运行，因此高权限只给常驻采集进程。把程序挂到 cgroup 上，以及在主网卡出口挂上 clsact，都需要 `CAP_NET_ADMIN`。只给 `CAP_BPF` 和 `CAP_PERFMON` 完成不了这些挂载。关闭服务统计后，进程自己丢掉全部能力。查询命令只读数据文件，不需要这些能力。
-- **接受的代价**：采集进程比只读查询多持有 `CAP_NET_ADMIN`。`services.enabled = false` 之后，常驻进程不再持有任何 capability。
+- **原因与取舍**：`netledger` 会长期在公网 VPS 上自行运行，因此高权限只给常驻采集进程。把程序挂到 cgroup 上，以及在主网卡出口挂上 clsact，都需要 `CAP_NET_ADMIN`。只给 `CAP_BPF` 和 `CAP_PERFMON` 完成不了这些挂载。clsact 的 qdisc 操作走 netlink，所以单元必须放行 `AF_NETLINK`；`RestrictAddressFamilies=none` 会让这次套接字创建失败，出口挂载一直停在 degraded。关闭服务统计后，进程清掉 ambient、effective、permitted 与 inheritable。查询命令只读数据文件，不需要这些能力。
+- **接受的代价**：采集进程比只读查询多持有 `CAP_NET_ADMIN`。关闭服务统计后，可用能力被清空；没有 `CAP_SETPCAP` 时 bounding 可能仍保留单元里的三项，但进程不能再使用。
 - **重估条件**：只有目标机器不能用 systemd 限制进程能力时，再另找办法收紧权限。
 
 ## ADR-6 计数器容错模型、单一 IEC 展示口径与离线确定性测试
