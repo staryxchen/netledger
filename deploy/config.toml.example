@@ -11,7 +11,8 @@ primary = true
 # name = "wg0"
 # primary = false
 
-# Reserved for Phase 2 (cgroup v2 / eBPF per-service attribution):
+# Service attribution is off by default. Set enabled = true, then
+# systemctl restart netledger.service. Unit names below are placeholders.
 # [services]
 # enabled = false
-# units = ["caddy.service", "xray.service", "gitrelay.service"]
+# units = ["edge-proxy.service", "app.service"]

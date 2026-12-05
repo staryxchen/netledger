@@ -4,13 +4,13 @@
 
 ## 项目定位
 
-`netledger` 是面向低配个人 Linux VPS 的轻量网络流量统计工具，使用 Rust 实现并交付单一静态二进制。它不做 `vnstat` 的 1:1 复刻，而是分阶段交付主网卡自然日/自然月流量统计（Phase 1）以及按 systemd 服务 / cgroup v2 分流统计与交叉核对（Phase 2）。
+`netledger` 是面向低配个人 Linux VPS 的轻量网络流量统计工具，使用 Rust 实现并交付单一静态二进制。它不做 `vnstat` 的 1:1 复刻，而是分阶段交付主网卡自然日/自然月流量统计（Phase 1）以及基于 cgroup v2 按 systemd 服务分流统计与交叉核对（Phase 2）。
 
 ## 仓库结构
 
 - `src/`：Rust 源码与离线单元测试。
-- `deploy/`：原生 `systemd` 单元、定时器与示例配置。
-- `scripts/`：多架构静态构建（`build-release.sh`）、Release 发布（`publish-release.sh`）与验证脚本（`verify-e2e.sh`）。
+- `deploy/`：单一 `netledger.service` 与示例配置。
+- `scripts/`：多架构静态构建（`build-release.sh`）、Release 发布（`publish-release.sh`）、离线验证（`verify-e2e.sh`）与可选的真机 eBPF 冒烟（`verify-ebpf.sh`）。
 - `docs/`：架构决策（`design.md`）及使用/部署文档。
 - `.github/`：PR 模板与 GitHub Actions 流水线（`ci.yml`、`nightly.yml`、`release.yml`）。
 
@@ -23,6 +23,7 @@
    - 默认不监听任何网络端口；若 Phase 3 引入 `/metrics`，必须强制校验仅允许回环地址（`127.0.0.1`、`::1`）且仅暴露固定低基数指标。
    - Phase 2 的高权限只放在 `netledger.service` 上。它的 bounding set 只有 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`。
    - `services.enabled = false` 时，进程启动后自己丢掉全部 capabilities。
+   - `netledger.service` 只放行 `AF_NETLINK`（clsact 需要 netlink），不放行 `AF_INET` 与 `AF_INET6`，不监听端口。
    - `status`、`history`、`check-config`、`sample` 不持有这些能力，也不调用 `bpf(2)`。
 4. **统计准确性与原子落盘**：
    - 仅面向 64 位 Linux（`u64` 计数器），必须正确处理 64 位计数器回绕/异常归零、主机重启归零、网卡重建/短暂缺失与 NTP 墙上时钟跳变（采样间隔基于 `CLOCK_BOOTTIME`，归档分桶基于显式时区墙上时钟）。
@@ -43,6 +44,8 @@ for f in scripts/*.sh; do bash -n "$f"; done
 ./scripts/build-release.sh --smoke dist
 ./scripts/verify-e2e.sh dist/netledger-linux-amd64
 ```
+
+`scripts/verify-ebpf.sh` 需要 root 和 `--ebpf` 二进制，不进入上述命令，也不是 PR 必过项。`nightly.yml` 可以 `continue-on-error` 运行它。
 
 ## Issue 驱动、分支与 PR 规范
 
