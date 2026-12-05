@@ -48,7 +48,7 @@ TMP_DIR="$(mktemp -d)"
 install -m 0755 dist/netledger-linux-amd64 /usr/local/bin/netledger
 ```
 
-默认构建不含 eBPF。要在真机上打开服务归属，改用 `./scripts/build-release.sh --ebpf dist-ebpf`，再安装 `dist-ebpf/netledger-linux-amd64`（或 `arm64`）。
+直接运行 `./scripts/build-release.sh` 时默认不含 eBPF。GitHub Release 和 nightly 发布的 `linux/amd64`、`linux/arm64` 已用 `--ebpf` 嵌入 ELF。本地要打出同样的二进制，执行 `./scripts/build-release.sh --ebpf dist-ebpf`，再安装 `dist-ebpf/netledger-linux-amd64`（或 `arm64`）。
 
 （以下第 2、3 节均在包含 `deploy/` 的目录中执行。）
 
