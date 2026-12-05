@@ -61,7 +61,6 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    continue-on-error: true
     permissions:
       contents: read
     steps:
@@ -76,12 +75,12 @@ jobs:
           name: dist
           path: dist
       - run: chmod +x dist/netledger-linux-amd64
-      - name: Optional eBPF smoke
+      - name: eBPF smoke
         run: sudo ./scripts/verify-ebpf.sh dist/netledger-linux-amd64
 
   publish:
     name: publish
-    needs: verify
+    needs: [verify, ebpf-smoke]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10

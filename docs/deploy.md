@@ -126,14 +126,14 @@ systemctl enable --now netledger.service
 
 ## 6. 可选的 eBPF 冒烟
 
-`scripts/verify-ebpf.sh` 不进入默认 CI，也不在无 root 的 `verify-e2e.sh` 里运行。它需要 root（或同时具备上述三项能力）、`bpftool`、`tc`、`systemd-run`，以及 `--ebpf` 构建的二进制。脚本会检查：关闭归属后四个 capability 字段为空；程序已加载且返回值只放行、不带拥塞标记；根 qdisc 不变；`systemd-run` 拉起的短单元出现在 map 中；回环流量不增加任何 slot；进程退出后没有残留 link。
+`scripts/verify-ebpf.sh` 在本机检查服务归属是否按预期挂上。它需要 root（或同时具备 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`）、`bpftool`、`tc`、`systemd-run`，以及 `--ebpf` 构建的二进制。脚本会检查：关闭归属后四个 capability 字段为空；程序已加载且返回值只放行、不带拥塞标记；根 qdisc 不变；`systemd-run` 拉起的短单元出现在 map 中；回环流量不增加任何 slot；进程退出后没有残留 link。
 
 ```sh
 ./scripts/build-release.sh --ebpf dist-ebpf
 sudo ./scripts/verify-ebpf.sh dist-ebpf/netledger-linux-amd64
 ```
 
-默认网卡是 `eth0`。没有 `eth0` 时选用带 sysfs `device` 链接的第一块非回环网卡。也可以设置 `NETLEDGER_SMOKE_IFACE`。`nightly.yml` 可以 `continue-on-error` 跑这份脚本，失败不阻挡发布。
+默认网卡是 `eth0`。没有 `eth0` 时选用带 sysfs `device` 链接的第一块非回环网卡。也可以设置 `NETLEDGER_SMOKE_IFACE`。
 
 ## 7. 卸载与清理
 

@@ -233,6 +233,26 @@ pub fn clsact_detach(created_by_us: bool, other_filters: usize) -> ClsactDetach 
     }
 }
 
+/// Join `err` with each [`std::error::Error::source`] using `": "`.
+///
+/// An empty source, or one whose text is already a suffix of the message so
+/// far, is not appended. `Display` on an `aya` syscall error omits the OS
+/// errno, which is only available from `source()`.
+#[cfg(any(test, feature = "ebpf"))]
+pub(crate) fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut message = err.to_string();
+    let mut current = err.source();
+    while let Some(source) = current {
+        let next = source.to_string();
+        if !next.is_empty() && !message.ends_with(next.as_str()) {
+            message.push_str(": ");
+            message.push_str(&next);
+        }
+        current = source.source();
+    }
+    message
+}
+
 pub fn plan(
     attached: bool,
     tracked: &[Tracked],
@@ -1155,6 +1175,97 @@ mod tests {
     use netledger_bpf_abi::SlotCounters;
     use std::cell::RefCell;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn format_error_chain_keeps_errno_and_skips_duplicate_suffixes() {
+        #[derive(Debug)]
+        struct Msg {
+            text: &'static str,
+            source: Option<Box<dyn std::error::Error>>,
+        }
+
+        impl std::fmt::Display for Msg {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.text)
+            }
+        }
+
+        impl std::error::Error for Msg {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source.as_deref()
+            }
+        }
+
+        let einval = || std::io::Error::from_raw_os_error(22);
+        let lone = Msg {
+            text: "missing map",
+            source: None,
+        };
+        assert_eq!(format_error_chain(&lone), "missing map");
+
+        let syscall = Msg {
+            text: "`bpf_link_create` failed",
+            source: Some(Box::new(einval())),
+        };
+        assert_eq!(
+            format_error_chain(&syscall),
+            "`bpf_link_create` failed: Invalid argument (os error 22)"
+        );
+
+        let embedded = Msg {
+            text: "attach failed: Invalid argument (os error 22)",
+            source: Some(Box::new(einval())),
+        };
+        assert_eq!(
+            format_error_chain(&embedded),
+            "attach failed: Invalid argument (os error 22)"
+        );
+
+        let middle = Msg {
+            text: "load returned Invalid argument (os error 22). verifier log empty",
+            source: Some(Box::new(einval())),
+        };
+        assert_eq!(
+            format_error_chain(&middle),
+            "load returned Invalid argument (os error 22). verifier log empty: Invalid argument (os error 22)"
+        );
+
+        let deep = Msg {
+            text: "netlink error",
+            source: Some(Box::new(Msg {
+                text: "`bpf_link_create` failed",
+                source: Some(Box::new(einval())),
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&deep),
+            "netlink error: `bpf_link_create` failed: Invalid argument (os error 22)"
+        );
+
+        let skipped_middle = Msg {
+            text: "wrapper: `bpf_link_create` failed",
+            source: Some(Box::new(Msg {
+                text: "`bpf_link_create` failed",
+                source: Some(Box::new(einval())),
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&skipped_middle),
+            "wrapper: `bpf_link_create` failed: Invalid argument (os error 22)"
+        );
+
+        let empty_middle = Msg {
+            text: "outer",
+            source: Some(Box::new(Msg {
+                text: "",
+                source: Some(Box::new(einval())),
+            })),
+        };
+        assert_eq!(
+            format_error_chain(&empty_middle),
+            "outer: Invalid argument (os error 22)"
+        );
+    }
 
     #[test]
     fn kernel_cgroup_and_egress_decisions() {

@@ -70,7 +70,7 @@ netledger collect --quiet
 - `services.enabled = false` 时，进程先放弃全部 capabilities，只采主网卡。主进程的 `CapEff`、`CapPrm`、`CapAmb`、`CapInh` 为空。
 - 修改 `enabled` 或 `units` 后执行 `systemctl restart netledger.service`。没有 reload。
 - 收到 `SIGTERM` 时先写完当前增量，再退出。`netledger.service` 用这个信号代替关机补采。
-- 打开归属后，`collect-health.json` 的 `bpf` 应为 `ok`。部署、能力字段和可选的真机冒烟见 [部署指南](deploy.md)。`scripts/verify-ebpf.sh` 不在默认 CI 里。
+- 打开归属后，`collect-health.json` 的 `bpf` 应为 `ok`。部署、能力字段和真机冒烟见 [部署指南](deploy.md)。
 
 ### 2.4 `status`：查看今日与本月汇总
 

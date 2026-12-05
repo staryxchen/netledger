@@ -25,6 +25,10 @@ use crate::ebpf_embed;
 const CLS_PRIORITY: u16 = 0x4E4C;
 const EEXIST: i32 = 17;
 
+fn error_chain(err: &impl std::error::Error) -> String {
+    crate::collect::format_error_chain(err)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct MapCounters {
@@ -49,11 +53,11 @@ impl AttachHandle {
     pub fn sums(&self) -> Result<[SlotCounters; SLOT_LEN], String> {
         let map = self.ebpf.map("COUNTERS").ok_or("missing COUNTERS map")?;
         let counters: PerCpuArray<_, MapCounters> =
-            PerCpuArray::try_from(map).map_err(|err| err.to_string())?;
+            PerCpuArray::try_from(map).map_err(|err| error_chain(&err))?;
         let mut total = [SlotCounters::default(); SLOT_LEN];
         for (index, slot) in total.iter_mut().enumerate() {
             let key = u32::try_from(index).unwrap_or(u32::MAX);
-            let values = counters.get(&key, 0).map_err(|err| err.to_string())?;
+            let values = counters.get(&key, 0).map_err(|err| error_chain(&err))?;
             for value in values.iter() {
                 slot.rx = slot.rx.wrapping_add(value.rx);
                 slot.tx = slot.tx.wrapping_add(value.tx);
@@ -63,16 +67,18 @@ impl AttachHandle {
     }
 
     pub fn zero_slot(&mut self, slot: u32) -> Result<(), String> {
-        let cpus = aya::util::nr_cpus().map_err(|(_, err)| err.to_string())?;
+        let cpus = aya::util::nr_cpus().map_err(|(_, err)| error_chain(&err))?;
         let zeros = vec![MapCounters::default(); cpus.get() as usize];
-        let values = PerCpuValues::try_from(zeros).map_err(|err| err.to_string())?;
+        let values = PerCpuValues::try_from(zeros).map_err(|err| error_chain(&err))?;
         let map = self
             .ebpf
             .map_mut("COUNTERS")
             .ok_or("missing COUNTERS map")?;
         let mut counters: PerCpuArray<_, MapCounters> =
-            PerCpuArray::try_from(map).map_err(|err| err.to_string())?;
-        counters.set(slot, values, 0).map_err(|err| err.to_string())
+            PerCpuArray::try_from(map).map_err(|err| error_chain(&err))?;
+        counters
+            .set(slot, values, 0)
+            .map_err(|err| error_chain(&err))
     }
 
     pub fn ifindex(&self) -> u32 {
@@ -92,7 +98,7 @@ impl AttachHandle {
                 .map_mut("CGROUP_SLOTS")
                 .ok_or("missing CGROUP_SLOTS map")?;
             let mut slots: HashMap<_, u64, u32> =
-                HashMap::try_from(map).map_err(|err| err.to_string())?;
+                HashMap::try_from(map).map_err(|err| error_chain(&err))?;
             let mut known: Vec<u64> = self
                 .known_ids
                 .iter()
@@ -105,7 +111,7 @@ impl AttachHandle {
             let mut failed = None;
             for (id, slot) in ids {
                 if let Err(err) = slots.insert(id, slot, 0) {
-                    failed = Some(err.to_string());
+                    failed = Some(error_chain(&err));
                     break;
                 }
                 if !known.contains(id) {
@@ -130,7 +136,7 @@ impl Drop for AttachHandle {
 }
 
 pub fn attach(ifindex: u32, ids: &[(u64, u32)], hook: EgressHook) -> Result<AttachHandle, String> {
-    let mut ebpf = Ebpf::load(ebpf_embed::embedded_elf()).map_err(|err| err.to_string())?;
+    let mut ebpf = Ebpf::load(ebpf_embed::embedded_elf()).map_err(|err| error_chain(&err))?;
     set_ifindex(&mut ebpf, ifindex)?;
     insert_ids(&mut ebpf, ids)?;
     let mut handle = AttachHandle {
@@ -157,45 +163,50 @@ fn set_ifindex(ebpf: &mut Ebpf, ifindex: u32) -> Result<(), String> {
     let map = ebpf
         .map_mut("PRIMARY_IFINDEX")
         .ok_or("missing PRIMARY_IFINDEX map")?;
-    let mut array: Array<_, u32> = Array::try_from(map).map_err(|err| err.to_string())?;
-    array.set(0, &ifindex, 0).map_err(|err| err.to_string())
+    let mut array: Array<_, u32> = Array::try_from(map).map_err(|err| error_chain(&err))?;
+    array.set(0, &ifindex, 0).map_err(|err| error_chain(&err))
 }
 
 fn insert_ids(ebpf: &mut Ebpf, ids: &[(u64, u32)]) -> Result<(), String> {
     let map = ebpf
         .map_mut("CGROUP_SLOTS")
         .ok_or("missing CGROUP_SLOTS map")?;
-    let mut slots: HashMap<_, u64, u32> = HashMap::try_from(map).map_err(|err| err.to_string())?;
+    let mut slots: HashMap<_, u64, u32> =
+        HashMap::try_from(map).map_err(|err| error_chain(&err))?;
     for (id, slot) in ids {
-        slots.insert(id, slot, 0).map_err(|err| err.to_string())?;
+        slots.insert(id, slot, 0).map_err(|err| error_chain(&err))?;
     }
     Ok(())
 }
 
 fn attach_ingress(ebpf: &mut Ebpf) -> Result<CgroupSkbLink, String> {
-    let cgroup = File::open("/sys/fs/cgroup").map_err(|err| err.to_string())?;
+    let cgroup = File::open("/sys/fs/cgroup").map_err(|err| error_chain(&err))?;
     let program = ebpf
         .program_mut("netledger_ingress")
         .ok_or("missing netledger_ingress program")?;
     let program: &mut CgroupSkb = program
         .try_into()
-        .map_err(|err: aya::programs::ProgramError| err.to_string())?;
-    program.load().map_err(|err| err.to_string())?;
+        .map_err(|err: aya::programs::ProgramError| error_chain(&err))?;
+    program.load().map_err(|err| error_chain(&err))?;
+    // bpf_link_create on Linux >= 5.7 rejects every link_create.flags value,
+    // including BPF_F_ALLOW_MULTI, with -EINVAL. cgroup_bpf_link_attach ORs
+    // that flag itself, so Single (flags = 0) is the only mode the link
+    // accepts, and other programs can still attach beside this one.
     let id = program
         .attach(
             cgroup.as_fd(),
             CgroupSkbAttachType::Ingress,
-            CgroupAttachMode::AllowMultiple,
+            CgroupAttachMode::Single,
         )
-        .map_err(|err| err.to_string())?;
-    program.take_link(id).map_err(|err| err.to_string())
+        .map_err(|err| error_chain(&err))?;
+    program.take_link(id).map_err(|err| error_chain(&err))
 }
 
 fn ensure_clsact(ifindex: u32) -> Result<bool, String> {
     match tc::qdisc_add_clsact(ifindex) {
         Ok(()) => Ok(true),
         Err(TcError::NetlinkError(err)) if err.raw_os_error() == Some(EEXIST) => Ok(false),
-        Err(err) => Err(err.to_string()),
+        Err(err) => Err(error_chain(&err)),
     }
 }
 
@@ -206,8 +217,8 @@ fn attach_clsact(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, S
         .ok_or("missing netledger_egress program")?;
     let program: &mut SchedClassifier = program
         .try_into()
-        .map_err(|err: aya::programs::ProgramError| err.to_string())?;
-    program.load().map_err(|err| err.to_string())?;
+        .map_err(|err: aya::programs::ProgramError| error_chain(&err))?;
+    program.load().map_err(|err| error_chain(&err))?;
     let id = program
         .attach(
             ifindex,
@@ -220,8 +231,8 @@ fn attach_clsact(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, S
                 },
             },
         )
-        .map_err(|err| err.to_string())?;
-    program.take_link(id).map_err(|err| err.to_string())
+        .map_err(|err| error_chain(&err))?;
+    program.take_link(id).map_err(|err| error_chain(&err))
 }
 
 fn attach_tcx(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, String> {
@@ -230,8 +241,8 @@ fn attach_tcx(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, Stri
         .ok_or("missing netledger_egress program")?;
     let program: &mut SchedClassifier = program
         .try_into()
-        .map_err(|err: aya::programs::ProgramError| err.to_string())?;
-    program.load().map_err(|err| err.to_string())?;
+        .map_err(|err: aya::programs::ProgramError| error_chain(&err))?;
+    program.load().map_err(|err| error_chain(&err))?;
     let id = program
         .attach(
             ifindex,
@@ -240,6 +251,6 @@ fn attach_tcx(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, Stri
                 order: LinkOrder::default(),
             },
         )
-        .map_err(|err| err.to_string())?;
-    program.take_link(id).map_err(|err| err.to_string())
+        .map_err(|err| error_chain(&err))?;
+    program.take_link(id).map_err(|err| error_chain(&err))
 }
