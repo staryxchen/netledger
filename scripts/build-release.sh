@@ -148,16 +148,19 @@ install_bpf_linker() {
 }
 
 ensure_ebpf_nightly() {
-  if ! rustup toolchain list | grep -Eq "^${EBPF_NIGHTLY}(-|$)"; then
+  local toolchains components
+  toolchains="$(rustup toolchain list)"
+  if ! grep -Eq "^${EBPF_NIGHTLY}(-|$)" <<<"$toolchains"; then
     rustup toolchain install "$EBPF_NIGHTLY" --profile minimal --component rust-src --no-self-update
   fi
-  if ! rustup component list --toolchain "$EBPF_NIGHTLY" --installed | grep -qx "rust-src"; then
+  components="$(rustup component list --toolchain "$EBPF_NIGHTLY" --installed)"
+  if ! grep -qx "rust-src" <<<"$components"; then
     rustup component add rust-src --toolchain "$EBPF_NIGHTLY"
   fi
 }
 
 build_bpf_elf() {
-  local linker_dir obj
+  local linker_dir obj header
   install_bpf_linker
   linker_dir="$(dirname "$BPF_LINKER_BIN")"
   ensure_ebpf_nightly
@@ -176,7 +179,8 @@ build_bpf_elf() {
     exit 1
   fi
   if command -v readelf >/dev/null 2>&1; then
-    if ! LC_ALL=C readelf -h "$obj" | grep -Eq "Machine:.*(BPF|Linux BPF)"; then
+    header="$(LC_ALL=C readelf -h "$obj")"
+    if ! grep -Eq "Machine:.*(BPF|Linux BPF)" <<<"$header"; then
       echo "error: ${obj} is not a BPF ELF" >&2
       exit 1
     fi
@@ -230,7 +234,8 @@ for entry in "${TARGETS[@]}"; do
       exit 1
     fi
 
-    if LC_ALL=C readelf -l "$bin_path" | grep -Eq '^[[:space:]]*INTERP([[:space:]]|$)'; then
+    program_headers="$(LC_ALL=C readelf -l "$bin_path")"
+    if grep -Eq '^[[:space:]]*INTERP([[:space:]]|$)' <<<"$program_headers"; then
       echo "error: ${bin_name} contains an ELF INTERP header and is not statically linked" >&2
       exit 1
     fi
