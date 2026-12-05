@@ -1,15 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
+use std::path::Path;
 
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 use serde::Serialize;
 
+use crate::cgroup::{self, SignedTraffic};
+use crate::collect::{self, BpfHealth};
 use crate::config::Config;
 use crate::ledger::{AnomalyCounts, LedgerError, LedgerStore};
 use crate::source::TrafficBytes;
-use crate::units::{format_bytes, format_rate_per_day};
+use crate::units::{format_bytes, format_rate_per_day, format_signed_bytes};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_HISTORY_DAYS: u32 = 7;
@@ -64,6 +67,54 @@ pub struct MonthStatus {
     pub estimated_bytes: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ByteCount {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl ByteCount {
+    fn from_traffic(bytes: TrafficBytes) -> Self {
+        Self {
+            rx_bytes: bytes.rx_bytes,
+            tx_bytes: bytes.tx_bytes,
+            total_bytes: bytes.total(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SignedByteCount {
+    pub rx_bytes: i128,
+    pub tx_bytes: i128,
+    pub total_bytes: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServiceStatusRow {
+    pub unit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub today: Option<ByteCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month: Option<ByteCount>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UnattributedStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub today: Option<SignedByteCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month: Option<SignedByteCount>,
+}
+
+/// Collector health shown by a query. `bpf = ok` is omitted; the service rows are the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HealthSurface {
+    pub bpf: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StatusReport {
     pub schema_version: u32,
@@ -74,6 +125,12 @@ pub struct StatusReport {
     pub today: DayStatus,
     pub month: MonthStatus,
     pub anomalies: AnomalyCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<ServiceStatusRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattributed: Option<UnattributedStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collect_health: Option<HealthSurface>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -93,11 +150,23 @@ impl fmt::Display for HistoryGranularity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HistoryServiceRow {
+    pub unit: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HistoryRow {
     pub period: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<HistoryServiceRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattributed: Option<SignedByteCount>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -108,6 +177,8 @@ pub struct HistoryReport {
     pub granularity: HistoryGranularity,
     pub limit: u32,
     pub rows: Vec<HistoryRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collect_health: Option<HealthSurface>,
 }
 
 pub fn resolve_interface<'a>(
@@ -140,6 +211,7 @@ pub fn build_status(
     let iface = resolve_interface(config, requested_iface)?.to_string();
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz.clone()).date();
+    let show_services = service_view(config, &iface);
 
     let month_start_date = Date::new(today.year(), today.month(), 1)
         .map_err(|err| ReportError::new(format!("invalid month start date: {err}")))?;
@@ -147,11 +219,19 @@ pub fn build_status(
 
     let mut today_bytes = TrafficBytes::ZERO;
     let mut month_bytes = TrafficBytes::ZERO;
+    let mut today_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
+    let mut month_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
     for (date, bucket) in &snapshot.days {
         if let Some(bytes) = bucket.interfaces.get(&iface) {
             month_bytes.add_assign(*bytes);
             if *date == today {
                 today_bytes.add_assign(*bytes);
+            }
+        }
+        if show_services {
+            add_service_map(&mut month_services, &bucket.services);
+            if *date == today {
+                add_service_map(&mut today_services, &bucket.services);
             }
         }
     }
@@ -186,6 +266,23 @@ pub fn build_status(
         _ => 0.0,
     };
 
+    let (services, unattributed) = if show_services {
+        status_service_fields(
+            &config.services.units,
+            today_bytes,
+            &today_services,
+            month_bytes,
+            &month_services,
+        )?
+    } else {
+        (None, None)
+    };
+    let collect_health = if show_services {
+        health_surface(&config.general.data_dir)
+    } else {
+        None
+    };
+
     Ok(StatusReport {
         schema_version: REPORT_SCHEMA_VERSION,
         interface: iface,
@@ -210,6 +307,9 @@ pub fn build_status(
             estimated_bytes: month_est,
         },
         anomalies,
+        services,
+        unattributed,
+        collect_health,
     })
 }
 
@@ -220,10 +320,21 @@ pub fn build_history(
     limit: u32,
     now_ts: Timestamp,
     store: &LedgerStore,
+    by_service: bool,
 ) -> Result<HistoryReport, ReportError> {
+    if by_service && !config.services.enabled {
+        return Err(ReportError::new("service attribution is disabled"));
+    }
     let iface = resolve_interface(config, requested_iface)?.to_string();
+    if by_service && iface != config.primary_interface().name {
+        return Err(ReportError::new(format!(
+            "service reconciliation is only available for the primary interface '{}'",
+            config.primary_interface().name
+        )));
+    }
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz).date();
+    let configured = config.services.units.as_slice();
 
     let rows = match granularity {
         HistoryGranularity::Daily => {
@@ -239,14 +350,21 @@ pub fn build_history(
             let buckets = store.read_range(start, today)?;
             let mut out = Vec::new();
             for (date, bucket) in buckets {
-                if let Some(bytes) = bucket.interfaces.get(&iface) {
-                    out.push(HistoryRow {
-                        period: date.to_string(),
-                        rx_bytes: bytes.rx_bytes,
-                        tx_bytes: bytes.tx_bytes,
-                        total_bytes: bytes.total(),
-                    });
+                let iface_bytes = bucket.interfaces.get(&iface).copied();
+                let breakdown = if by_service {
+                    history_breakdown(
+                        configured,
+                        iface_bytes.unwrap_or(TrafficBytes::ZERO),
+                        &bucket.services,
+                    )?
+                } else {
+                    None
+                };
+                if iface_bytes.is_none() && breakdown.is_none() {
+                    continue;
                 }
+                let bytes = iface_bytes.unwrap_or(TrafficBytes::ZERO);
+                out.push(history_row(date.to_string(), bytes, breakdown));
             }
             out
         }
@@ -259,24 +377,50 @@ pub fn build_history(
             let start = subtract_months_to_first(today, limit - 1)?;
             let buckets = store.read_range(start, today)?;
             let mut by_month: BTreeMap<(i16, i8), TrafficBytes> = BTreeMap::new();
+            let mut by_month_services: BTreeMap<(i16, i8), BTreeMap<String, TrafficBytes>> =
+                BTreeMap::new();
             for (date, bucket) in buckets {
+                let key = (date.year(), date.month());
                 if let Some(bytes) = bucket.interfaces.get(&iface) {
-                    by_month
-                        .entry((date.year(), date.month()))
-                        .or_default()
-                        .add_assign(*bytes);
+                    by_month.entry(key).or_default().add_assign(*bytes);
+                }
+                if by_service && !bucket.services.is_empty() {
+                    add_service_map(by_month_services.entry(key).or_default(), &bucket.services);
                 }
             }
-            by_month
-                .into_iter()
-                .map(|((year, month), bytes)| HistoryRow {
-                    period: format!("{year:04}-{month:02}"),
-                    rx_bytes: bytes.rx_bytes,
-                    tx_bytes: bytes.tx_bytes,
-                    total_bytes: bytes.total(),
+            let mut keys: BTreeSet<(i16, i8)> = by_month.keys().copied().collect();
+            if by_service {
+                keys.extend(by_month_services.keys().copied());
+            }
+            keys.into_iter()
+                .map(|(year, month)| {
+                    let bytes = by_month.get(&(year, month)).copied().unwrap_or_default();
+                    let services = by_month_services.get(&(year, month));
+                    let breakdown = if by_service {
+                        history_breakdown(configured, bytes, services.unwrap_or(&BTreeMap::new()))?
+                    } else {
+                        None
+                    };
+                    if !by_month.contains_key(&(year, month)) && breakdown.is_none() {
+                        return Ok(None);
+                    }
+                    Ok(Some(history_row(
+                        format!("{year:04}-{month:02}"),
+                        bytes,
+                        breakdown,
+                    )))
                 })
+                .collect::<Result<Vec<_>, ReportError>>()?
+                .into_iter()
+                .flatten()
                 .collect()
         }
+    };
+
+    let collect_health = if by_service {
+        health_surface(&config.general.data_dir)
+    } else {
+        None
     };
 
     Ok(HistoryReport {
@@ -286,6 +430,7 @@ pub fn build_history(
         granularity,
         limit,
         rows,
+        collect_health,
     })
 }
 
@@ -326,6 +471,7 @@ impl StatusReport {
             format_optional_bytes(self.month.estimated_bytes),
         );
 
+        self.append_services(&mut out);
         if self.missing {
             let _ = writeln!(
                 out,
@@ -350,6 +496,10 @@ impl StatusReport {
             format_rate_per_day(self.month.daily_avg_bytes),
             format_optional_bytes(self.month.estimated_bytes),
         );
+        if let Some(suffix) = self.service_compact_suffix() {
+            line.push(' ');
+            line.push_str(&suffix);
+        }
         if self.missing {
             line.push_str(" [missing]");
         }
@@ -360,6 +510,65 @@ impl StatusReport {
     pub fn render_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("StatusReport serialization never fails")
     }
+
+    fn append_services(&self, out: &mut String) {
+        let has_rows = self.services.as_ref().is_some_and(|rows| !rows.is_empty());
+        if !has_rows && self.collect_health.is_none() {
+            return;
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "services (primary {}):", self.interface);
+        if let Some(health) = &self.collect_health {
+            let _ = writeln!(out, "  {}", format_health_line(health));
+        }
+        let Some(rows) = &self.services else {
+            return;
+        };
+        let Some(unattributed) = &self.unattributed else {
+            return;
+        };
+        if unattributed.today.is_none() && unattributed.month.is_none() {
+            return;
+        }
+        let width = service_label_width(rows);
+        let _ = writeln!(
+            out,
+            "    {:<width$}  {:>11} / {:>11} / {:>11}",
+            "", "rx", "tx", "total"
+        );
+        if let Some(signed) = unattributed.today {
+            let period_rows = period_rows(rows, true);
+            append_period(out, "today", &period_rows, signed, width);
+        }
+        if let Some(signed) = unattributed.month {
+            let period_rows = period_rows(rows, false);
+            append_period(out, &self.month.month, &period_rows, signed, width);
+        }
+    }
+
+    fn service_compact_suffix(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(today) = self.unattributed.and_then(|item| item.today) {
+            let count = self
+                .services
+                .as_ref()
+                .map(|rows| rows.iter().filter(|row| row.today.is_some()).count())
+                .unwrap_or(0);
+            parts.push(format!("svc={count}"));
+            parts.push(format!(
+                "unattributed={}",
+                format_signed_bytes(today.total_bytes)
+            ));
+        }
+        if let Some(health) = &self.collect_health {
+            parts.push(format_compact_health(health));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
+    }
 }
 
 impl HistoryReport {
@@ -368,33 +577,80 @@ impl HistoryReport {
             HistoryGranularity::Daily => "date",
             HistoryGranularity::Monthly => "month",
         };
+        let width = self.label_width(header_col);
+        let child_width = width.saturating_sub(2);
         let mut out = String::new();
         let _ = writeln!(
             out,
             "{} {} ({})",
             self.interface, self.granularity, self.timezone
         );
+        if let Some(health) = &self.collect_health {
+            let _ = writeln!(out, "{}", format_health_line(health));
+        }
         if self.rows.is_empty() {
             let _ = writeln!(out, "(no data)");
             return out;
         }
         let _ = writeln!(
             out,
-            "{:<10} {:>11} | {:>11} | {:>11}",
+            "{:<width$} {:>11} | {:>11} | {:>11}",
             header_col, "rx", "tx", "total"
         );
-        let _ = writeln!(out, "-----------+-------------+-------------+------------");
+        let _ = writeln!(
+            out,
+            "{}+-------------+-------------+------------",
+            "-".repeat(width + 1)
+        );
         for row in &self.rows {
             let _ = writeln!(
                 out,
-                "{:<10} {:>11} | {:>11} | {:>11}",
+                "{:<width$} {:>11} | {:>11} | {:>11}",
                 row.period,
                 format_bytes(row.rx_bytes),
                 format_bytes(row.tx_bytes),
                 format_bytes(row.total_bytes),
             );
+            if let Some(services) = &row.services {
+                for svc in services {
+                    let _ = writeln!(
+                        out,
+                        "  {:<child_width$} {:>11} | {:>11} | {:>11}",
+                        svc.unit,
+                        format_bytes(svc.rx_bytes),
+                        format_bytes(svc.tx_bytes),
+                        format_bytes(svc.total_bytes),
+                    );
+                }
+            }
+            if let Some(unattributed) = &row.unattributed {
+                let _ = writeln!(
+                    out,
+                    "  {:<child_width$} {:>11} | {:>11} | {:>11}",
+                    "unattributed",
+                    format_signed_bytes(unattributed.rx_bytes),
+                    format_signed_bytes(unattributed.tx_bytes),
+                    format_signed_bytes(unattributed.total_bytes),
+                );
+            }
         }
         out
+    }
+
+    fn label_width(&self, header_col: &str) -> usize {
+        let mut width = header_col.len().max(10);
+        for row in &self.rows {
+            width = width.max(row.period.len());
+            if let Some(services) = &row.services {
+                for svc in services {
+                    width = width.max(svc.unit.len() + 2);
+                }
+            }
+            if row.unattributed.is_some() {
+                width = width.max("unattributed".len() + 2);
+            }
+        }
+        width
     }
 
     pub fn render_json(&self) -> String {
@@ -448,6 +704,256 @@ fn format_anomalies(anomalies: &AnomalyCounts) -> Option<String> {
     } else {
         Some(parts.join(", "))
     }
+}
+
+fn service_view(config: &Config, iface: &str) -> bool {
+    config.services.enabled && iface == config.primary_interface().name
+}
+
+fn add_service_map(dst: &mut BTreeMap<String, TrafficBytes>, src: &BTreeMap<String, TrafficBytes>) {
+    for (unit, bytes) in src {
+        dst.entry(unit.clone()).or_default().add_assign(*bytes);
+    }
+}
+
+fn ordered_units(configured: &[String], services: &BTreeMap<String, TrafficBytes>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for unit in configured {
+        if seen.insert(unit.clone()) {
+            out.push(unit.clone());
+        }
+    }
+    for unit in services.keys() {
+        if seen.insert(unit.clone()) {
+            out.push(unit.clone());
+        }
+    }
+    out
+}
+
+fn signed_bytes(traffic: SignedTraffic) -> Result<SignedByteCount, ReportError> {
+    let total_bytes = traffic
+        .rx_bytes
+        .checked_add(traffic.tx_bytes)
+        .ok_or_else(|| ReportError::new("signed traffic total does not fit in i128"))?;
+    Ok(SignedByteCount {
+        rx_bytes: traffic.rx_bytes,
+        tx_bytes: traffic.tx_bytes,
+        total_bytes,
+    })
+}
+
+fn reconcile(
+    primary: TrafficBytes,
+    services: &BTreeMap<String, TrafficBytes>,
+) -> Result<Option<SignedByteCount>, ReportError> {
+    if services.is_empty() {
+        return Ok(None);
+    }
+    let values: Vec<TrafficBytes> = services.values().copied().collect();
+    let signed =
+        cgroup::unattributed(primary, &values).map_err(|err| ReportError::new(err.to_string()))?;
+    Ok(Some(signed_bytes(signed)?))
+}
+
+struct HistoryBreakdown {
+    rows: Vec<HistoryServiceRow>,
+    unattributed: SignedByteCount,
+}
+
+fn history_breakdown(
+    configured: &[String],
+    primary: TrafficBytes,
+    services: &BTreeMap<String, TrafficBytes>,
+) -> Result<Option<HistoryBreakdown>, ReportError> {
+    let Some(unattributed) = reconcile(primary, services)? else {
+        return Ok(None);
+    };
+    let rows = ordered_units(configured, services)
+        .into_iter()
+        .map(|unit| {
+            let bytes = services.get(&unit).copied().unwrap_or_default();
+            HistoryServiceRow {
+                unit,
+                rx_bytes: bytes.rx_bytes,
+                tx_bytes: bytes.tx_bytes,
+                total_bytes: bytes.total(),
+            }
+        })
+        .collect();
+    Ok(Some(HistoryBreakdown { rows, unattributed }))
+}
+
+fn history_row(
+    period: String,
+    bytes: TrafficBytes,
+    breakdown: Option<HistoryBreakdown>,
+) -> HistoryRow {
+    let (services, unattributed) = match breakdown {
+        Some(breakdown) => (Some(breakdown.rows), Some(breakdown.unattributed)),
+        None => (None, None),
+    };
+    HistoryRow {
+        period,
+        rx_bytes: bytes.rx_bytes,
+        tx_bytes: bytes.tx_bytes,
+        total_bytes: bytes.total(),
+        services,
+        unattributed,
+    }
+}
+
+fn status_service_fields(
+    configured: &[String],
+    today_primary: TrafficBytes,
+    today_services: &BTreeMap<String, TrafficBytes>,
+    month_primary: TrafficBytes,
+    month_services: &BTreeMap<String, TrafficBytes>,
+) -> Result<(Option<Vec<ServiceStatusRow>>, Option<UnattributedStatus>), ReportError> {
+    let today = reconcile(today_primary, today_services)?;
+    let month = reconcile(month_primary, month_services)?;
+    if today.is_none() && month.is_none() {
+        return Ok((None, None));
+    }
+    let mut names = ordered_units(configured, &BTreeMap::new());
+    let mut seen: BTreeSet<String> = names.iter().cloned().collect();
+    for map in [today_services, month_services] {
+        if map.is_empty() {
+            continue;
+        }
+        for unit in ordered_units(configured, map) {
+            if seen.insert(unit.clone()) {
+                names.push(unit);
+            }
+        }
+    }
+    let configured_set: BTreeSet<&str> = configured.iter().map(String::as_str).collect();
+    let rows = names
+        .into_iter()
+        .map(|unit| {
+            let configured_unit = configured_set.contains(unit.as_str());
+            ServiceStatusRow {
+                today: period_count(today.is_some(), configured_unit, today_services, &unit),
+                month: period_count(month.is_some(), configured_unit, month_services, &unit),
+                unit,
+            }
+        })
+        .collect();
+    Ok((Some(rows), Some(UnattributedStatus { today, month })))
+}
+
+fn health_surface(data_dir: &Path) -> Option<HealthSurface> {
+    if !collect::health_path(data_dir).exists() {
+        return None;
+    }
+    match collect::read_health(data_dir) {
+        Ok(health) => match health.bpf {
+            BpfHealth::Ok => None,
+            BpfHealth::Degraded => Some(HealthSurface {
+                bpf: "degraded".to_string(),
+                reason: health.reason,
+            }),
+            BpfHealth::Off => Some(HealthSurface {
+                bpf: "off".to_string(),
+                reason: health.reason,
+            }),
+        },
+        Err(err) => Some(HealthSurface {
+            bpf: "unreadable".to_string(),
+            reason: err.to_string(),
+        }),
+    }
+}
+
+fn normalize_reason(reason: &str) -> String {
+    reason.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_health_line(health: &HealthSurface) -> String {
+    let reason = normalize_reason(&health.reason);
+    if reason.is_empty() {
+        format!("collect: {}", health.bpf)
+    } else {
+        format!("collect: {} ({reason})", health.bpf)
+    }
+}
+
+fn format_compact_health(health: &HealthSurface) -> String {
+    let reason = normalize_reason(&health.reason);
+    if reason.is_empty() {
+        format!("bpf={}", health.bpf)
+    } else {
+        format!("bpf={} ({reason})", health.bpf)
+    }
+}
+
+fn period_count(
+    period_active: bool,
+    configured: bool,
+    services: &BTreeMap<String, TrafficBytes>,
+    unit: &str,
+) -> Option<ByteCount> {
+    if !period_active {
+        return None;
+    }
+    if let Some(bytes) = services.get(unit) {
+        return Some(ByteCount::from_traffic(*bytes));
+    }
+    if configured {
+        return Some(ByteCount::from_traffic(TrafficBytes::ZERO));
+    }
+    None
+}
+
+fn period_rows(rows: &[ServiceStatusRow], today: bool) -> Vec<(&str, &ByteCount)> {
+    rows.iter()
+        .filter_map(|row| {
+            let bytes = if today {
+                row.today.as_ref()
+            } else {
+                row.month.as_ref()
+            };
+            bytes.map(|count| (row.unit.as_str(), count))
+        })
+        .collect()
+}
+
+fn service_label_width(rows: &[ServiceStatusRow]) -> usize {
+    let mut width = "unattributed".len();
+    for row in rows {
+        if row.today.is_some() || row.month.is_some() {
+            width = width.max(row.unit.len());
+        }
+    }
+    width
+}
+
+fn append_period(
+    out: &mut String,
+    label: &str,
+    rows: &[(&str, &ByteCount)],
+    unattributed: SignedByteCount,
+    width: usize,
+) {
+    let _ = writeln!(out, "  {label}:");
+    for (name, bytes) in rows {
+        let _ = writeln!(
+            out,
+            "    {name:<width$}  {:>11} / {:>11} / {:>11}",
+            format_bytes(bytes.rx_bytes),
+            format_bytes(bytes.tx_bytes),
+            format_bytes(bytes.total_bytes),
+        );
+    }
+    let _ = writeln!(
+        out,
+        "    {:<width$}  {:>11} / {:>11} / {:>11}",
+        "unattributed",
+        format_signed_bytes(unattributed.rx_bytes),
+        format_signed_bytes(unattributed.tx_bytes),
+        format_signed_bytes(unattributed.total_bytes),
+    );
 }
 
 fn period_elapsed_secs(
@@ -537,6 +1043,7 @@ mod tests {
     use super::*;
     use crate::ledger::{CurrentState, DayBucket, EntityCursor};
     use crate::source::EntityKey;
+    use crate::units::format_signed_bytes;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -644,6 +1151,15 @@ mod tests {
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["today"]["total_bytes"], 6 * 1024_u64.pow(3));
         assert_eq!(json["month"]["month"], "2026-12");
+        assert!(json.get("services").is_none());
+        assert!(json.get("unattributed").is_none());
+        assert!(json.get("collect_health").is_none());
+        assert!(
+            !report
+                .render_table(&cfg.timezone())
+                .contains("services (primary")
+        );
+        assert!(!report.render_compact().contains("svc="));
 
         // Querying 6 hours later (18:00+08:00) without new samples keeps the 12:00-based
         // projection (12 GiB, not 8 GiB).
@@ -752,15 +1268,24 @@ mod tests {
         let now: Timestamp = "2026-01-02T12:00:00Z".parse().unwrap();
 
         // Daily last 7 days includes Dec 31 and Jan 2 (not Dec 10)
-        let daily = build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store).unwrap();
+        let daily =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
         assert_eq!(daily.rows.len(), 2);
         assert_eq!(daily.rows[0].period, "2025-12-31");
         assert_eq!(daily.rows[1].period, "2026-01-02");
         assert!(daily.render_table().contains("2025-12-31"));
 
         // Monthly last 3 months -> 2025-11, 2025-12 (merged 800/1000), 2026-01
-        let monthly =
-            build_history(&cfg, None, HistoryGranularity::Monthly, 3, now, &store).unwrap();
+        let monthly = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Monthly,
+            3,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
         assert_eq!(monthly.rows.len(), 3);
         assert_eq!(monthly.rows[0].period, "2025-11");
         assert_eq!(monthly.rows[1].period, "2025-12");
@@ -772,14 +1297,505 @@ mod tests {
         assert!(monthly_table.contains("2025-12"));
 
         // Empty interface wg0 renders "(no data)"
-        let empty_hist =
-            build_history(&cfg, Some("wg0"), HistoryGranularity::Daily, 7, now, &store).unwrap();
+        let empty_hist = build_history(
+            &cfg,
+            Some("wg0"),
+            HistoryGranularity::Daily,
+            7,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
         assert!(empty_hist.rows.is_empty());
         assert!(empty_hist.render_table().contains("(no data)"));
 
         // Bounds validation
-        assert!(build_history(&cfg, None, HistoryGranularity::Daily, 0, now, &store).is_err());
-        assert!(build_history(&cfg, None, HistoryGranularity::Monthly, 999, now, &store).is_err());
+        assert!(
+            build_history(&cfg, None, HistoryGranularity::Daily, 0, now, &store, false).is_err()
+        );
+        assert!(
+            build_history(
+                &cfg,
+                None,
+                HistoryGranularity::Monthly,
+                999,
+                now,
+                &store,
+                false,
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn enabled_config(dir: &Path) -> Config {
+        Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [services]
+            enabled = true
+            units = ["app.service", "edge-proxy.service"]
+            "#,
+            dir.display()
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn reconciles_services_on_the_primary_nic_and_keeps_phase1_output_otherwise() {
+        let dir = temp_dir("reconcile");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let dec1 = Date::constant(2026, 12, 1);
+        let dec4 = Date::constant(2026, 12, 4);
+        let mut earlier = DayBucket::new(dec1);
+        earlier.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 2_000),
+        );
+        let mut active = DayBucket::new(dec4);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(5_000, 1_000),
+        );
+        active.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(4_000, 1_500),
+        );
+        active.add_traffic(
+            &EntityKey::Service("edge-proxy.service".to_string()),
+            TrafficBytes::new(2_048, 100),
+        );
+        active.add_traffic(
+            &EntityKey::Service("other.service".to_string()),
+            TrafficBytes::new(10, 10),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(active);
+        store
+            .commit(&lock, &BTreeMap::from([(dec1, earlier)]), &state)
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let report = build_status(&cfg, None, now, &store).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["services"][0]["unit"], "app.service");
+        assert_eq!(json["services"][0]["today"]["rx_bytes"], 4_000);
+        assert_eq!(json["services"][0]["today"]["total_bytes"], 5_500);
+        assert_eq!(json["services"][1]["unit"], "edge-proxy.service");
+        assert_eq!(json["services"][1]["today"]["rx_bytes"], 2_048);
+        assert_eq!(json["services"][2]["unit"], "other.service");
+        assert_eq!(json["services"][2]["month"]["tx_bytes"], 10);
+        assert_eq!(json["unattributed"]["today"]["rx_bytes"], -1_058);
+        assert_eq!(json["unattributed"]["today"]["tx_bytes"], -610);
+        assert_eq!(json["unattributed"]["today"]["total_bytes"], -1_668);
+        assert_eq!(json["unattributed"]["month"]["rx_bytes"], -58);
+        assert_eq!(json["unattributed"]["month"]["tx_bytes"], 1_390);
+        assert_eq!(json["unattributed"]["month"]["total_bytes"], 1_332);
+        assert!(json.get("collect_health").is_none());
+
+        let table = report.render_table(&cfg.timezone());
+        assert!(table.contains("services (primary eth0):"));
+        assert!(table.contains("edge-proxy.service"));
+        assert!(table.contains("other.service"));
+        assert!(table.contains("-1.03 KiB"));
+        assert!(table.contains("-610 B"));
+        assert!(!table.contains("collect:"));
+        let compact = report.render_compact();
+        assert!(compact.contains("svc=3"));
+        assert!(compact.contains("unattributed=-1.63 KiB"));
+        assert!(!compact.contains("bpf="));
+
+        let secondary = build_status(&cfg, Some("wg0"), now, &store).unwrap();
+        let secondary_json: serde_json::Value =
+            serde_json::from_str(&secondary.render_json()).unwrap();
+        assert!(secondary_json.get("services").is_none());
+        assert!(secondary_json.get("unattributed").is_none());
+        assert!(
+            !secondary
+                .render_table(&cfg.timezone())
+                .contains("services (primary")
+        );
+        assert!(!secondary.render_compact().contains("svc="));
+
+        let disabled = test_config(&dir, "UTC");
+        let disabled_report = build_status(&disabled, None, now, &store).unwrap();
+        let disabled_raw = disabled_report.render_json();
+        let disabled_json: serde_json::Value = serde_json::from_str(&disabled_raw).unwrap();
+        assert!(disabled_json.get("services").is_none());
+        assert!(disabled_json.get("unattributed").is_none());
+        assert!(disabled_json.get("collect_health").is_none());
+        let mut disabled_keys: Vec<&str> = disabled_json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        disabled_keys.sort_unstable();
+        assert_eq!(
+            disabled_keys,
+            [
+                "anomalies",
+                "interface",
+                "missing",
+                "month",
+                "schema_version",
+                "timezone",
+                "today",
+                "updated_at",
+            ]
+        );
+        let key_at = |name: &str| disabled_raw.find(&format!("\"{name}\"")).unwrap();
+        assert!(key_at("schema_version") < key_at("interface"));
+        assert!(key_at("interface") < key_at("timezone"));
+        assert!(key_at("timezone") < key_at("updated_at"));
+        assert!(key_at("updated_at") < key_at("missing"));
+        assert!(key_at("missing") < key_at("today"));
+        assert!(key_at("today") < key_at("month"));
+        assert!(key_at("month") < key_at("anomalies"));
+
+        let plain =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
+        let plain_json: serde_json::Value = serde_json::from_str(&plain.render_json()).unwrap();
+        assert!(plain_json.get("collect_health").is_none());
+        assert!(plain_json["rows"][0].get("services").is_none());
+        assert!(plain_json["rows"][0].get("unattributed").is_none());
+        let plain_table = plain.render_table();
+        assert!(!plain_table.contains("unattributed"));
+        assert!(plain_table.contains("-----------+-------------+-------------+------------"));
+        assert!(plain_table.lines().all(|line| !line.starts_with("  ")));
+
+        let daily =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, true).unwrap();
+        assert_eq!(daily.rows.len(), 2);
+        assert!(daily.rows[0].services.is_none());
+        assert!(daily.rows[0].unattributed.is_none());
+        assert_eq!(daily.rows[0].period, "2026-12-01");
+        let today_row = &daily.rows[1];
+        assert_eq!(today_row.period, "2026-12-04");
+        assert_eq!(today_row.services.as_ref().unwrap().len(), 3);
+        assert_eq!(today_row.services.as_ref().unwrap()[0].unit, "app.service");
+        assert_eq!(today_row.unattributed.unwrap().rx_bytes, -1_058);
+        assert_eq!(today_row.unattributed.unwrap().total_bytes, -1_668);
+        let daily_table = daily.render_table();
+        assert!(daily_table.contains("-1.03 KiB"));
+        assert!(daily_table.contains("\n  app.service"));
+        assert!(daily_table.contains("\n  unattributed"));
+        let daily_json: serde_json::Value = serde_json::from_str(&daily.render_json()).unwrap();
+        assert!(daily_json["rows"][0].get("services").is_none());
+        assert_eq!(daily_json["rows"][1]["unattributed"]["rx_bytes"], -1_058);
+        assert_eq!(daily_json["schema_version"], 1);
+
+        let monthly = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Monthly,
+            1,
+            now,
+            &store,
+            true,
+        )
+        .unwrap();
+        assert_eq!(monthly.rows.len(), 1);
+        assert_eq!(monthly.rows[0].period, "2026-12");
+        assert_eq!(monthly.rows[0].rx_bytes, 6_000);
+        assert_eq!(monthly.rows[0].unattributed.unwrap().rx_bytes, -58);
+        assert_eq!(monthly.rows[0].unattributed.unwrap().tx_bytes, 1_390);
+        assert_eq!(
+            monthly.rows[0].services.as_ref().unwrap()[1].unit,
+            "edge-proxy.service"
+        );
+
+        let disabled_hist = build_history(
+            &disabled,
+            None,
+            HistoryGranularity::Daily,
+            7,
+            now,
+            &store,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(disabled_hist.to_string(), "service attribution is disabled");
+        let secondary_hist = build_history(
+            &cfg,
+            Some("wg0"),
+            HistoryGranularity::Monthly,
+            2,
+            now,
+            &store,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            secondary_hist
+                .to_string()
+                .contains("primary interface 'eth0'")
+        );
+
+        crate::collect::write_health(
+            &dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Degraded,
+                "attach failed: clsact",
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+        let degraded = build_status(&cfg, None, now, &store).unwrap();
+        let degraded_json: serde_json::Value =
+            serde_json::from_str(&degraded.render_json()).unwrap();
+        assert_eq!(degraded_json["collect_health"]["bpf"], "degraded");
+        assert_eq!(
+            degraded_json["collect_health"]["reason"],
+            "attach failed: clsact"
+        );
+        assert_eq!(
+            degraded_json["unattributed"]["today"]["total_bytes"],
+            -1_668
+        );
+        let degraded_table = degraded.render_table(&cfg.timezone());
+        assert!(degraded_table.contains("collect: degraded (attach failed: clsact)"));
+        assert!(degraded_table.contains("unattributed"));
+        assert!(
+            degraded
+                .render_compact()
+                .contains("bpf=degraded (attach failed: clsact)")
+        );
+
+        let empty_dir = temp_dir("degraded-empty");
+        let empty_cfg = enabled_config(&empty_dir);
+        crate::collect::write_health(
+            &empty_dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Degraded,
+                "  attach failed:\n\tclsact  ",
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+        let empty_store = LedgerStore::new(&empty_dir);
+        let empty = build_status(&empty_cfg, None, now, &empty_store).unwrap();
+        let empty_json: serde_json::Value = serde_json::from_str(&empty.render_json()).unwrap();
+        assert!(empty_json.get("services").is_none());
+        assert!(empty_json.get("unattributed").is_none());
+        assert_eq!(empty_json["collect_health"]["bpf"], "degraded");
+        let empty_table = empty.render_table(&empty_cfg.timezone());
+        assert!(empty_table.contains("collect: degraded (attach failed: clsact)"));
+        assert!(!empty_table.contains("unattributed"));
+        assert!(!empty_table.contains("app.service"));
+        let empty_compact = empty.render_compact();
+        assert!(empty_compact.contains("bpf=degraded (attach failed: clsact)"));
+        assert!(!empty_compact.contains("svc="));
+        assert_eq!(empty_compact.lines().count(), 1);
+        let empty_hist = build_history(
+            &empty_cfg,
+            None,
+            HistoryGranularity::Daily,
+            7,
+            now,
+            &empty_store,
+            true,
+        )
+        .unwrap();
+        assert!(empty_hist.rows.is_empty());
+        assert!(empty_hist.render_table().contains("collect: degraded"));
+        assert!(!empty_hist.render_table().contains("unattributed"));
+
+        crate::collect::write_health(
+            &empty_dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Off,
+                "   \n\t",
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+        let blank = build_status(&empty_cfg, None, now, &empty_store).unwrap();
+        let blank_compact = blank.render_compact();
+        assert!(blank_compact.contains("bpf=off"));
+        assert!(!blank_compact.contains("bpf=off ("));
+        assert!(
+            blank
+                .render_table(&empty_cfg.timezone())
+                .contains("collect: off\n")
+        );
+        assert!(
+            !blank
+                .render_table(&empty_cfg.timezone())
+                .contains("collect: off (")
+        );
+        assert_eq!(blank_compact.lines().count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn status_keeps_counters_above_i64_max() {
+        let dir = temp_dir("huge");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let today = Date::constant(2026, 12, 4);
+        let mut bucket = DayBucket::new(today);
+        let big = u64::MAX;
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(big, big),
+        );
+        bucket.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(1, 1),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.active_day = Some(bucket);
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let report = build_status(&cfg, None, now, &store).unwrap();
+        let signed = report.unattributed.unwrap().today.unwrap();
+        let rx = i128::from(big) - 1;
+        assert_eq!(signed.rx_bytes, rx);
+        assert_eq!(signed.tx_bytes, rx);
+        assert_eq!(signed.total_bytes, rx.checked_add(rx).unwrap());
+        let json = report.render_json();
+        assert!(json.contains(&rx.to_string()));
+        assert!(json.contains(&signed.total_bytes.to_string()));
+        let table = report.render_table(&cfg.timezone());
+        assert!(table.contains(&format_signed_bytes(rx)));
+        assert!(table.contains("rx /"));
+        let compact = report.render_compact();
+        assert!(compact.contains(&format!(
+            "unattributed={}",
+            format_signed_bytes(signed.total_bytes)
+        )));
+        assert!(compact.contains("svc=2"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_does_not_invent_today_for_a_historical_unit() {
+        let dir = temp_dir("historical-unit");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let dec1 = Date::constant(2026, 12, 1);
+        let dec4 = Date::constant(2026, 12, 4);
+        let mut earlier = DayBucket::new(dec1);
+        earlier.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 0),
+        );
+        earlier.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(10, 0),
+        );
+        earlier.add_traffic(
+            &EntityKey::Service("legacy.service".to_string()),
+            TrafficBytes::new(100, 0),
+        );
+        let mut active = DayBucket::new(dec4);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(500, 0),
+        );
+        active.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(20, 0),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.active_day = Some(active);
+        store
+            .commit(&lock, &BTreeMap::from([(dec1, earlier)]), &state)
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let report = build_status(&cfg, None, now, &store).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        let services = json["services"].as_array().unwrap();
+        let legacy = services
+            .iter()
+            .find(|row| row["unit"] == "legacy.service")
+            .unwrap();
+        assert!(legacy.get("today").is_none());
+        assert_eq!(legacy["month"]["rx_bytes"], 100);
+        let edge = services
+            .iter()
+            .find(|row| row["unit"] == "edge-proxy.service")
+            .unwrap();
+        assert_eq!(edge["today"]["rx_bytes"], 0);
+        assert_eq!(edge["month"]["rx_bytes"], 0);
+        let app = services
+            .iter()
+            .find(|row| row["unit"] == "app.service")
+            .unwrap();
+        assert_eq!(app["today"]["rx_bytes"], 20);
+        assert_eq!(app["month"]["rx_bytes"], 30);
+        assert_eq!(json["unattributed"]["today"]["rx_bytes"], 480);
+        assert_eq!(json["unattributed"]["month"]["rx_bytes"], 1_370);
+        let compact = report.render_compact();
+        assert!(compact.contains("svc=2"));
+        assert!(compact.contains("unattributed=480 B"));
+        assert!(!compact.contains("1.34 KiB"));
+        let table = report.render_table(&cfg.timezone());
+        assert!(
+            table.lines().any(|line| {
+                line.trim_start().starts_with("rx /") && !line.contains("estimated")
+            })
+        );
+        assert!(table.contains("\n  today:\n    app.service"));
+
+        let next_day: Timestamp = "2026-12-05T00:30:00Z".parse().unwrap();
+        crate::collect::write_health(
+            &dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Degraded,
+                "attach failed: clsact",
+                "2026-12-05T00:30:00Z",
+            ),
+        )
+        .unwrap();
+        let midnight = build_status(&cfg, None, next_day, &store).unwrap();
+        let midnight_json: serde_json::Value =
+            serde_json::from_str(&midnight.render_json()).unwrap();
+        assert!(midnight_json["unattributed"].get("today").is_none());
+        assert!(
+            midnight_json["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row.get("today").is_none())
+        );
+        let midnight_compact = midnight.render_compact();
+        assert!(!midnight_compact.contains("svc="));
+        assert!(!midnight_compact.contains("unattributed="));
+        assert!(midnight_compact.contains("bpf=degraded (attach failed: clsact)"));
+        assert_eq!(midnight_compact.lines().count(), 1);
 
         let _ = fs::remove_dir_all(&dir);
     }

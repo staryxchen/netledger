@@ -72,6 +72,7 @@ pub enum Command {
         granularity: HistoryGranularity,
         limit: u32,
         json: bool,
+        by_service: bool,
     },
 }
 
@@ -99,6 +100,7 @@ pub fn usage_text() -> &'static str {
      \x20   -i, --interface <NAME>   Target configured interface (for status/history)\n\
      \x20   --days <N>               Show last N days (for history, default: 7)\n\
      \x20   --months <N>             Show last N months (for history)\n\
+     \x20   --by-service             Show services and unattributed (for history)\n\
      \x20   --compact                Single-line summary output (for status)\n\
      \x20   --quiet                  Suppress normal output (for sample/collect)\n\
      \x20   --json                   Emit JSON output (for check-config/status/history)\n\
@@ -124,6 +126,7 @@ where
     let mut compact = false;
     let mut quiet = false;
     let mut json = false;
+    let mut by_service = false;
 
     let mut i = 0;
     while i < items.len() {
@@ -175,6 +178,10 @@ where
                 compact = true;
                 i += 1;
             }
+            "--by-service" => {
+                by_service = true;
+                i += 1;
+            }
             "--quiet" => {
                 quiet = true;
                 i += 1;
@@ -203,7 +210,8 @@ where
         || months.is_some()
         || compact
         || quiet
-        || json;
+        || json
+        || by_service;
 
     match subcommand.as_deref() {
         None => Err("missing command".to_string()),
@@ -220,7 +228,13 @@ where
             Ok(Command::Version)
         }
         Some("check-config") => {
-            if interface.is_some() || days.is_some() || months.is_some() || compact || quiet {
+            if interface.is_some()
+                || days.is_some()
+                || months.is_some()
+                || compact
+                || quiet
+                || by_service
+            {
                 return Err("'check-config' only accepts '-c/--config' and '--json'".to_string());
             }
             Ok(Command::CheckConfig {
@@ -229,7 +243,13 @@ where
             })
         }
         Some("sample") => {
-            if interface.is_some() || days.is_some() || months.is_some() || compact || json {
+            if interface.is_some()
+                || days.is_some()
+                || months.is_some()
+                || compact
+                || json
+                || by_service
+            {
                 return Err("'sample' only accepts '-c/--config' and '--quiet'".to_string());
             }
             Ok(Command::Sample {
@@ -238,7 +258,13 @@ where
             })
         }
         Some("collect") => {
-            if interface.is_some() || days.is_some() || months.is_some() || compact || json {
+            if interface.is_some()
+                || days.is_some()
+                || months.is_some()
+                || compact
+                || json
+                || by_service
+            {
                 return Err("'collect' only accepts '-c/--config' and '--quiet'".to_string());
             }
             Ok(Command::Collect {
@@ -247,7 +273,7 @@ where
             })
         }
         Some("status") => {
-            if days.is_some() || months.is_some() || quiet {
+            if days.is_some() || months.is_some() || quiet || by_service {
                 return Err(
                     "'status' only accepts '-c/--config', '-i/--interface', '--compact', and '--json'"
                         .to_string(),
@@ -266,7 +292,7 @@ where
         Some("history") => {
             if compact || quiet {
                 return Err(
-                    "'history' only accepts '-c/--config', '-i/--interface', '--days', '--months', and '--json'"
+                    "'history' only accepts '-c/--config', '-i/--interface', '--days', '--months', '--by-service', and '--json'"
                         .to_string(),
                 );
             }
@@ -284,6 +310,7 @@ where
                 granularity,
                 limit,
                 json,
+                by_service,
             })
         }
         Some(other) => Err(format!("unknown command '{other}'")),
@@ -461,6 +488,7 @@ where
             granularity,
             limit,
             json,
+            by_service,
         } => {
             let cfg = match Config::load(&config_path) {
                 Ok(cfg) => cfg,
@@ -484,6 +512,7 @@ where
                 limit,
                 snap.wall_time,
                 &store,
+                by_service,
             ) {
                 Ok(report) => {
                     if json {
@@ -670,6 +699,18 @@ mod tests {
                 granularity: HistoryGranularity::Monthly,
                 limit: 6,
                 json: true,
+                by_service: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["history", "--by-service", "--days", "30"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                granularity: HistoryGranularity::Daily,
+                limit: 30,
+                json: false,
+                by_service: true,
             }
         );
         assert_eq!(
@@ -680,6 +721,7 @@ mod tests {
                 granularity: HistoryGranularity::Daily,
                 limit: DEFAULT_HISTORY_DAYS,
                 json: false,
+                by_service: false,
             }
         );
     }
@@ -701,6 +743,8 @@ mod tests {
             vec!["collect", "--json"],
             vec!["status", "--compact", "--json"],
             vec!["status", "--days", "5"],
+            vec!["status", "--by-service"],
+            vec!["history", "--by-service", "--compact"],
             vec!["history", "--days", "7", "--months", "2"],
             vec!["history", "--days", "0"],
             vec!["history", "--months", "abc"],
@@ -989,7 +1033,7 @@ mod tests {
         fs::write(
             &cfg_path,
             format!(
-                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\nprimary = true\n\n[services]\nenabled = false\nunits = [\"app.service\", \"edge-proxy.service\"]\n",
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\nprimary = true\n\n[services]\nenabled = true\nunits = [\"app.service\", \"edge-proxy.service\"]\n",
                 data_dir.display()
             ),
         )
@@ -1046,10 +1090,215 @@ mod tests {
         let proxy = &state.cursors.services["edge-proxy.service"];
         assert!(!proxy.missing);
         assert_eq!(proxy.rx_bytes, 5);
+        assert_eq!(proxy.tx_bytes, 6);
+        assert_eq!(proxy.generation_id, 12);
         assert_eq!(state.cursors.interfaces["eth0"].rx_bytes, 1_800);
         assert!(state.missing_interfaces.is_empty());
         let text = fs::read_to_string(store.current_path()).unwrap();
         assert!(!text.contains("unattributed"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_and_history_surface_service_reconciliation_without_bpf() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "netledger-cli-reconcile-{}-{nanos}",
+            std::process::id()
+        ));
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\nprimary = true\n\n[[interfaces]]\nname = \"wg0\"\nprimary = false\n\n[services]\nenabled = true\nunits = [\"app.service\", \"edge-proxy.service\"]\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let store = LedgerStore::new(&data_dir);
+        let lock = store.lock_exclusive().unwrap();
+        let day = jiff::civil::Date::constant(2026, 12, 4);
+        let mut bucket = crate::ledger::DayBucket::new(day);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            crate::source::TrafficBytes::new(1_000, 100),
+        );
+        bucket.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            crate::source::TrafficBytes::new(1_500, 40),
+        );
+        bucket.add_traffic(
+            &EntityKey::Service("edge-proxy.service".to_string()),
+            crate::source::TrafficBytes::new(100, 10),
+        );
+        let mut state = crate::ledger::CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T00:00:00Z".to_string());
+        state.active_day = Some(bucket);
+        store
+            .commit(&lock, &std::collections::BTreeMap::new(), &state)
+            .unwrap();
+        drop(lock);
+
+        let rt = MockRuntime::new(
+            "2026-12-04T01:00:00Z",
+            2_000,
+            vec![iface_sample("eth0", 1_000, 100), iface_sample("wg0", 1, 1)],
+        );
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let status_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(status_json["schema_version"], 1);
+        assert_eq!(status_json["services"][0]["unit"], "app.service");
+        assert_eq!(status_json["services"][1]["unit"], "edge-proxy.service");
+        assert_eq!(status_json["unattributed"]["today"]["rx_bytes"], -600);
+        assert_eq!(status_json["unattributed"]["today"]["total_bytes"], -550);
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "--compact"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let compact = String::from_utf8(out).unwrap();
+        assert!(compact.contains("svc=2"));
+        assert!(compact.contains("unattributed="));
+        assert!(compact.contains('-'));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "-i", "wg0", "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let secondary: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(secondary.get("services").is_none());
+        assert!(secondary.get("unattributed").is_none());
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["history", "-c", &cfg_str, "--days", "1", "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let plain: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(plain["rows"][0].get("services").is_none());
+        assert!(plain["rows"][0].get("unattributed").is_none());
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                [
+                    "history",
+                    "-c",
+                    &cfg_str,
+                    "--days",
+                    "1",
+                    "--by-service",
+                    "--json"
+                ],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let by_service: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(by_service["rows"][0]["services"][0]["unit"], "app.service");
+        assert_eq!(by_service["rows"][0]["unattributed"]["rx_bytes"], -600);
+
+        let disabled_path = dir.join("disabled.toml");
+        fs::write(
+            &disabled_path,
+            format!(
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\n\n[services]\nenabled = false\nunits = [\"app.service\"]\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let disabled = disabled_path.to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["history", "-c", &disabled, "--by-service"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            1
+        );
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("service attribution is disabled")
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &disabled, "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let disabled_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert!(disabled_json.get("services").is_none());
+        assert!(disabled_json.get("unattributed").is_none());
+
+        // Manual sample reads interfaces only and must not create missing service cursors.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["sample", "-c", &cfg_str, "--quiet"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let after = store.read_current().unwrap().unwrap();
+        assert!(after.cursors.services.is_empty());
+        assert!(!after.cursors.interfaces["eth0"].missing);
 
         let _ = fs::remove_dir_all(&dir);
     }

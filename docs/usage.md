@@ -40,6 +40,15 @@ netledger -c /path/to/config.toml check-config --json
 
 检查配置文件语法、时区、`/proc/net/dev` 可读性、`data_dir` 有效写权限（含相对路径与悬空符号链接检测）以及 `/sys/class/net/<iface>` 是否存在。
 
+`services.enabled = true` 时追加只读检查，不加载 BPF：
+
+- cgroup v2 是否为统一挂载
+- 内核是否不低于 5.10
+- 主网卡 ifindex 是否可读
+- 当前进程的能力位。这条命令不需要 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`，结果只作提示
+
+`unprivileged_bpf_disabled`、`bpf_jit_enable` 和 BTF 记在 notes 里。上述检查失败记为 warning，不阻止网卡账本继续使用。
+
 ### 2.2 `sample`：执行单次采样
 
 ```sh
@@ -86,6 +95,27 @@ eth0 (Asia/Shanghai, updated 2026-12-04 15:45)
 eth0 today=18.42 GiB (rx=6.10 GiB tx=12.32 GiB) month=74.15 GiB avg=18.54 GiB/d est=574.66 GiB
 ```
 
+服务归属打开，并且查看的是主网卡时，表后面多一段核对。配置中的每个 unit 占一行。账本里还有、但当前配置没写的 unit 也会列出来。最后一行是 `unattributed`。它等于主网卡字节减去各服务字节，接收和发送分开算，今天和本月也分开。负数保留负号。单位仍是 `B`、`KiB`、`MiB`、`GiB`、`TiB`。
+
+```text
+services (primary eth0):
+                                 rx /          tx /       total
+  today:
+    edge-proxy.service     1.00 MiB /    2.00 MiB /    3.00 MiB
+    app.service               400 B /       100 B /       500 B
+    unattributed          -1.00 MiB /       512 B /   -1.00 MiB
+  2026-12:
+    edge-proxy.service     4.00 MiB /    8.00 MiB /   12.00 MiB
+    app.service            1.50 KiB /       400 B /    1.89 KiB
+    unattributed          -2.00 MiB /    1.00 KiB /   -2.00 MiB
+```
+
+今天和本月共用同一套列宽。`--compact` 在行尾追加 `svc=<服务数> unattributed=<流量>`。这里的 `unattributed=` 只表示今天的差额。今天还没有服务数据时，不追加 `svc=` 和 `unattributed=`。
+
+`--json` 增加可省略的 `services` 和 `unattributed`。`schema_version` 仍是 1。关闭归属、查看非主网卡，或这一期没有服务数据时，这两个字段不出现。
+
+`collect-health.json` 里 `bpf` 为 `degraded` 时，服务段改为打印其中的原因。没有真实服务字节时，不打印全 0 的服务表。`--compact` 把同一条原因放在行尾，例如 `bpf=degraded (attach failed: clsact)`。原因为空时只写 `bpf=degraded`。原因里的换行和多余空白会收成一个空格，整行仍然只有一行。
+
 ### 2.5 `history`：查看日/月历史
 
 ```sh
@@ -93,10 +123,16 @@ netledger history                  # 默认最近 7 个自然日
 netledger history --days 30
 netledger history --months 6
 netledger history --months 6 --json
+netledger history --by-service
+netledger history --days 30 --by-service --json
 ```
+
+默认只显示网卡。`--by-service` 可以和 `--days`、`--months` 一起用。每个周期先给出主网卡，再给出各服务和 `unattributed`。某一期没有服务数据时，这一期只保留网卡行。
+
+服务归属关闭时，`--by-service` 退出码为 1，并说明归属未启用。`-i` 指向非主网卡时，这个选项也会失败。服务字节只和主网卡核对。
 
 ## 3. 退出码约定
 
 - `0`：执行成功。
-- `1`：配置错误、IO/权限失败、环境异常或指定了未配置的网卡。
+- `1`：配置错误、IO/权限失败、环境异常、指定了未配置的网卡，或在归属关闭 / 非主网卡上使用 `--by-service`。
 - `2`：CLI 参数语法或选项组合错误。
