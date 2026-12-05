@@ -85,7 +85,7 @@ systemctl daemon-reload
 systemctl enable --now netledger-sample.timer netledger-shutdown.service
 ```
 
-验证定时器与账本状态：
+验证定时器与流量统计：
 
 ```sh
 systemctl list-timers netledger-sample.timer --no-pager
@@ -124,7 +124,7 @@ rm -f /etc/systemd/system/netledger-sample.timer \
 systemctl daemon-reload
 rm -f /usr/local/bin/netledger
 
-# 可选：如需彻底删除配置、账本数据与系统用户
+# 可选：如需彻底删除配置、统计数据与系统用户
 rm -rf /etc/netledger /var/lib/netledger
 userdel netledger || true
 ```

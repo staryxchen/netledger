@@ -47,7 +47,7 @@ netledger -c /path/to/config.toml check-config --json
 - 主网卡 ifindex 是否可读
 - 当前进程的能力位。这条命令不需要 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`，结果只作提示
 
-`unprivileged_bpf_disabled`、`bpf_jit_enable` 和 BTF 记在 notes 里。上述检查失败记为 warning，不阻止网卡账本继续使用。
+`unprivileged_bpf_disabled`、`bpf_jit_enable` 和 BTF 记在 notes 里。上述检查失败记为 warning，不阻止继续统计网卡流量。
 
 ### 2.2 `sample`：执行单次采样
 
@@ -66,7 +66,7 @@ netledger collect
 netledger collect --quiet
 ```
 
-- 每 60 秒把主网卡计数写入账本。`services.enabled = true` 且 BPF 已挂上时，同一次写入服务计数。
+- 每 60 秒把主网卡计数写入数据文件。`services.enabled = true` 且 BPF 已挂上时，同一次写入服务计数。
 - `services.enabled = false` 时，进程先放弃全部 capabilities，只采主网卡。
 - 修改 `enabled` 或 `units` 后需要重启进程。没有 reload。
 - 收到 `SIGTERM` 时先写完当前增量，再退出。
@@ -95,7 +95,7 @@ eth0 (Asia/Shanghai, updated 2026-12-04 15:45)
 eth0 today=18.42 GiB (rx=6.10 GiB tx=12.32 GiB) month=74.15 GiB avg=18.54 GiB/d est=574.66 GiB
 ```
 
-服务归属打开，并且查看的是主网卡时，表后面多一段核对。配置中的每个 unit 占一行。账本里还有、但当前配置没写的 unit 也会列出来。最后一行是 `unattributed`。它等于主网卡字节减去各服务字节，接收和发送分开算，今天和本月也分开。负数保留负号。单位仍是 `B`、`KiB`、`MiB`、`GiB`、`TiB`。
+服务归属打开，并且查看的是主网卡时，表后面多一段核对。配置中的每个 unit 占一行。统计数据里还有、但当前配置没写的 unit 也会列出来。最后一行是 `unattributed`。它等于主网卡字节减去各服务字节，接收和发送分开算，今天和本月也分开。负数保留负号。单位仍是 `B`、`KiB`、`MiB`、`GiB`、`TiB`。
 
 ```text
 services (primary eth0):
@@ -114,7 +114,7 @@ services (primary eth0):
 
 `--json` 增加可省略的 `services` 和 `unattributed`。`schema_version` 仍是 1。关闭归属、查看非主网卡，或这一期没有服务数据时，这两个字段不出现。
 
-`collect-health.json` 里 `bpf` 为 `degraded` 时，服务段改为打印其中的原因。没有真实服务字节时，不打印全 0 的服务表。`--compact` 把同一条原因放在行尾，例如 `bpf=degraded (attach failed: clsact)`。原因为空时只写 `bpf=degraded`。原因里的换行和多余空白会收成一个空格，整行仍然只有一行。
+`collect-health.json` 里 `bpf` 为 `degraded` 或 `off` 时，服务段会先打印该状态和原因；没有真实服务字节时，不打印全 0 的服务表。`--compact` 把同一条原因放在行尾，例如 `bpf=degraded (attach failed: clsact)`。原因为空时只写 `bpf=degraded` 或 `bpf=off`。原因里的换行和多余空白会收成一个空格，整行仍然只有一行。
 
 ### 2.5 `history`：查看日/月历史
 
@@ -127,7 +127,7 @@ netledger history --by-service
 netledger history --days 30 --by-service --json
 ```
 
-默认只显示网卡。`--by-service` 可以和 `--days`、`--months` 一起用。每个周期先给出主网卡，再给出各服务和 `unattributed`。某一期没有服务数据时，这一期只保留网卡行。
+默认只显示网卡。`--by-service` 可以和 `--days`、`--months` 一起用。每个周期先给出主网卡，再给出各服务和 `unattributed`。某一期没有服务数据时，这一期只保留网卡行。`--by-service` 时，若 `bpf` 为 `degraded` 或 `off`，表头下方打印与 `status` 相同的状态行。
 
 服务归属关闭时，`--by-service` 退出码为 1，并说明归属未启用。`-i` 指向非主网卡时，这个选项也会失败。服务字节只和主网卡核对。
 

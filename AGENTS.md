@@ -4,7 +4,7 @@
 
 ## 项目定位
 
-`netledger` 是面向低配个人 Linux VPS 的轻量网络流量账本工具，使用 Rust 实现并交付单一静态二进制。它不做 `vnstat` 的 1:1 复刻，而是分阶段交付主网卡自然日/自然月流量账本底座（Phase 1）以及按 systemd 服务 / cgroup v2 分流统计与交叉核对（Phase 2）。
+`netledger` 是面向低配个人 Linux VPS 的轻量网络流量统计工具，使用 Rust 实现并交付单一静态二进制。它不做 `vnstat` 的 1:1 复刻，而是分阶段交付主网卡自然日/自然月流量统计（Phase 1）以及按 systemd 服务 / cgroup v2 分流统计与交叉核对（Phase 2）。
 
 ## 仓库结构
 
@@ -24,9 +24,9 @@
    - Phase 2 的高权限只放在 `netledger.service` 上。它的 bounding set 只有 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`。
    - `services.enabled = false` 时，进程启动后自己丢掉全部 capabilities。
    - `status`、`history`、`check-config`、`sample` 不持有这些能力，也不调用 `bpf(2)`。
-4. **账本准确性与原子落盘**：
+4. **统计准确性与原子落盘**：
    - 仅面向 64 位 Linux（`u64` 计数器），必须正确处理 64 位计数器回绕/异常归零、主机重启归零、网卡重建/短暂缺失与 NTP 墙上时钟跳变（采样间隔基于 `CLOCK_BOOTTIME`，归档分桶基于显式时区墙上时钟）。
-   - 账本落盘必须保证崩溃一致性：`flock` 写互斥 + `tmp -> write -> fsync -> rename -> dir fsync`，查询端保持无锁只读。
+   - 统计数据落盘必须保证崩溃一致性：`flock` 写互斥 + `tmp -> write -> fsync -> rename -> dir fsync`，查询端保持无锁只读。
 5. **单一展示口径**：流量展示统一对齐 `vnstat` 默认 IEC 1024 进制（`B`、`KiB`、`MiB`、`GiB`、`TiB`），不增加展示单位切换逻辑。
 6. **离线可测试**：计数器回绕、重启归零、跨自然日切分、NTP 跳变与月度统计汇总必须全部在无 root、无公网环境下通过确定性单元测试验证。
 7. **禁止泄露私有信息**：代码、文档、脚本、测试、Commit、PR 与 Issue 中严禁出现真实个人域名、VPS 公网 IP、白名单 IP、自定义 SSH 端口或凭据，统一使用占位符。
@@ -50,5 +50,5 @@ for f in scripts/*.sh; do bash -n "$f"; done
 - **分支与提交**：基于最新 `main` 拉取分支（`feat/...`、`fix/...`、`docs/...`、`ci/...`、`chore/...`），禁止直接推送 `main`。
 - **Rebase 与单 Commit**：PR 统一以 **rebase** 合入，且每个 PR 保持 **单个 commit**（修改反馈时使用 `git commit --amend` 或交互式 rebase 整理，不保留零散修补提交）。
 - **Co-author 署名**：AI 助手可在 commit message 末尾添加 `Co-authored-by` 署名。
-- **语言与精简风格**：文档（`README.md`、`AGENTS.md`、`docs/`）使用精简中文；commit message、PR 标题/正文与 GitHub Issue 使用精简英文。
-- **ADR 同步**：若变更涉及安全边界、资源策略、账本格式或核心设计取舍，必须在同一 PR 中同步更新 [docs/design.md](docs/design.md)。
+- **语言与精简风格**：文档（`README.md`、`AGENTS.md`、`docs/`）使用精简中文；commit message、PR 标题/正文与 GitHub Issue 使用精简英文。中文文档中提及工具或项目本身时直接写 `netledger`（`README.md` 与本文件首次介绍可写「轻量网络流量统计工具」）；提及磁盘持久化数据时写「统计数据」或「数据文件」（需要点名文件时写 `current.json` / `ledger-YYYY.json`），避免将 ledger 直译为中文名词。不改代码标识符、文件名和 CLI 参数。
+- **ADR 同步**：若变更涉及安全边界、资源策略、数据文件格式或核心设计取舍，必须在同一 PR 中同步更新 [docs/design.md](docs/design.md)。该文件只记录架构决策与取舍：选定的方案、放弃的方案、安全与数据边界、接受的代价、重估条件。实现步骤、字段清单、运行时过程，以及 [docs/usage.md](docs/usage.md) 已有的命令、参数与退出码，不写入 ADR。
