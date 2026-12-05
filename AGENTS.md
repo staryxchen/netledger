@@ -45,7 +45,7 @@ for f in scripts/*.sh; do bash -n "$f"; done
 ./scripts/verify-e2e.sh dist/netledger-linux-amd64
 ```
 
-`scripts/verify-ebpf.sh` 需要 root 和 `--ebpf` 二进制，不进入上述命令，也不是 PR 必过项。`nightly.yml` 可以 `continue-on-error` 运行它。
+`scripts/verify-ebpf.sh` 需要 root 和 `--ebpf` 二进制，不进入上述本地命令。`ci.yml`、`nightly.yml` 与 `release.yml` 都把 `ebpf-smoke` 当作硬门槛：失败会让流水线变红，并拦住 nightly 与 release 的发布。
 
 ## Issue 驱动、分支与 PR 规范
 
