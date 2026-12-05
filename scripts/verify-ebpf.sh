@@ -565,7 +565,259 @@ else:
 PY
 }
 
+# Read a command's full stdout before matching. `grep -q` and `awk ... exit`
+# close a pipe on the first hit; under `set -o pipefail` the producer then
+# dies with SIGPIPE (141) and the pipeline status is non-zero even when the
+# match succeeded.
+read_cmd_stdout() {
+  local out rc=0
+  out="$("$@")" || rc=$?
+  if ((rc != 0)); then
+    return "$rc"
+  fi
+  printf '%s\n' "$out"
+}
+
+root_qdisc_line() {
+  awk '/ root( |$)/ { print; exit }' <<<"$1"
+}
+
+qdisc_text_has_clsact() {
+  grep -q 'qdisc clsact ' <<<"$1"
+}
+
+filter_text_has_netledger() {
+  grep -Eq 'netledger|pref 20044' <<<"$1"
+}
+
+# `if` suppresses `set -e`, and command substitutions do not inherit it.
+# Record the producer status and `exit` on failure so a broken `tc` is not
+# reported as "no clsact" or an empty root qdisc.
+root_qdisc() {
+  local out rc=0
+  out="$(read_cmd_stdout tc qdisc show dev "$1")" || rc=$?
+  if ((rc != 0)); then
+    echo "error: tc qdisc show dev ${1} failed (${rc})" >&2
+    exit "$rc"
+  fi
+  root_qdisc_line "$out"
+}
+
+# `tc qdisc show` exits 0 when the device exists, with or without clsact.
+qdisc_has_clsact() {
+  local out rc=0
+  out="$(read_cmd_stdout tc qdisc show dev "$1")" || rc=$?
+  if ((rc != 0)); then
+    echo "error: tc qdisc show dev ${1} failed (${rc})" >&2
+    exit "$rc"
+  fi
+  qdisc_text_has_clsact "$out"
+}
+
+# `tc filter show dev IFACE egress` exits 0 and prints nothing both when
+# clsact is absent and when clsact has no filters (iproute2 6.1, Linux 6.18).
+# Non-zero is a real failure, such as a missing device. Treating it as
+# "no filter" would hide that error and could skip a netledger egress filter.
+egress_has_netledger() {
+  local out rc=0
+  out="$(read_cmd_stdout tc filter show dev "$1" egress)" || rc=$?
+  if ((rc != 0)); then
+    echo "error: tc filter show dev ${1} egress failed (${rc})" >&2
+    exit "$rc"
+  fi
+  filter_text_has_netledger "$out"
+}
+
+# Offline stand-in for `tc`. A hit is flushed, then padded past a 64KiB pipe
+# buffer, so the old `tc | grep -q` / `awk ... exit` form dies with SIGPIPE.
+tc_sigpipe_stub() {
+  TC_MODE="$TC_MODE" TC_KIND="${1:-}" python3 -c '
+import os, sys
+mode = os.environ["TC_MODE"]
+kind = os.environ["TC_KIND"]
+
+def emit(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except BrokenPipeError:
+            pass
+        raise SystemExit(141)
+
+def emit_line(line):
+    emit(line + "\n")
+
+def emit_padding():
+    # 1MiB, flushed in 2KiB chunks, so an early grep or gawk exit leaves
+    # this producer blocked and it dies with SIGPIPE instead of exit 0.
+    block = ("pad\n" * 512)
+    for _ in range(512):
+        emit(block)
+
+if mode == "error":
+    sys.stderr.write("Cannot find device \"eth0\"\n")
+    raise SystemExit(1)
+if mode == "empty":
+    raise SystemExit(0)
+if mode == "miss" and kind == "qdisc":
+    emit_line("qdisc noqueue 0: root ")
+    emit_line("qdisc fq 0: parent :1")
+    emit_padding()
+    raise SystemExit(0)
+if mode == "miss" and kind == "filter":
+    emit_line("filter protocol all pref 1 bpf other")
+    emit_padding()
+    raise SystemExit(0)
+if mode == "hit" and kind == "qdisc":
+    emit_line("qdisc mq 0: root ")
+    emit_line("qdisc clsact ffff: parent ffff:fff1 ")
+    emit_padding()
+    raise SystemExit(0)
+if mode == "hit" and kind == "filter":
+    emit_line("filter protocol all pref 20044 bpf chain 0 handle 0x1 netledger_egres")
+    emit_padding()
+    raise SystemExit(0)
+sys.stderr.write("unexpected tc mode=%s kind=%s\n" % (mode, kind))
+raise SystemExit(9)
+'
+}
+
+sigpipe_self_test() {
+  local TC_MODE line qtext ftext gline rc merged
+  TC_MODE=hit
+  tc() { tc_sigpipe_stub "$@"; }
+
+  # The fixture is large enough that these early exits must SIGPIPE. If one
+  # of them returns 0, the self-test no longer reproduces the pipefail bug.
+  rc=0
+  (
+    set -o pipefail
+    tc qdisc show dev eth0 | grep -q 'qdisc clsact '
+  ) || rc=$?
+  if ((rc == 0)); then
+    echo "error: grep -q clsact check did not SIGPIPE under pipefail" >&2
+    exit 1
+  fi
+  rc=0
+  (
+    set -o pipefail
+    tc filter show dev eth0 egress | grep -Eq 'netledger|pref 20044'
+  ) || rc=$?
+  if ((rc == 0)); then
+    echo "error: grep -Eq egress check did not SIGPIPE under pipefail" >&2
+    exit 1
+  fi
+  if command -v gawk >/dev/null 2>&1; then
+    rc=0
+    (
+      set -o pipefail
+      tc qdisc show dev eth0 | gawk '/ root( |$)/ { print; exit }' >/dev/null
+    ) || rc=$?
+    if ((rc == 0)); then
+      echo "error: gawk early exit did not SIGPIPE under pipefail" >&2
+      exit 1
+    fi
+  fi
+
+  line="$(root_qdisc eth0)"
+  if [[ "$line" != "qdisc mq 0: root " ]]; then
+    echo "error: root qdisc line mismatch: [${line}]" >&2
+    exit 1
+  fi
+  if ! qdisc_has_clsact eth0; then
+    echo "error: clsact qdisc was missed under pipefail" >&2
+    exit 1
+  fi
+  if ! egress_has_netledger eth0; then
+    echo "error: netledger egress filter was missed under pipefail" >&2
+    exit 1
+  fi
+  qtext="$(read_cmd_stdout tc qdisc show dev eth0)"
+  ftext="$(read_cmd_stdout tc filter show dev eth0 egress)"
+  grep -q 'qdisc clsact ' <<<"$qtext"
+  grep -Eq 'netledger|pref 20044' <<<"$ftext"
+  if command -v gawk >/dev/null 2>&1; then
+    gline="$(gawk '/ root( |$)/ { print; exit }' <<<"$qtext")"
+    if [[ "$gline" != "$line" ]]; then
+      echo "error: gawk root qdisc match failed: [${gline}]" >&2
+      exit 1
+    fi
+  fi
+
+  TC_MODE=miss
+  if qdisc_has_clsact eth0; then
+    echo "error: absent clsact qdisc was reported present" >&2
+    exit 1
+  fi
+  if egress_has_netledger eth0; then
+    echo "error: absent egress filter was reported present" >&2
+    exit 1
+  fi
+  line="$(root_qdisc eth0)"
+  if [[ "$line" != "qdisc noqueue 0: root " ]]; then
+    echo "error: miss-mode root qdisc line mismatch: [${line}]" >&2
+    exit 1
+  fi
+
+  TC_MODE=empty
+  if egress_has_netledger eth0; then
+    echo "error: empty egress listing was reported present" >&2
+    exit 1
+  fi
+
+  rc=0
+  merged="$(
+    {
+      TC_MODE=error
+      if qdisc_has_clsact eth0; then
+        printf 'PRESENT\n'
+      else
+        printf 'ABSENT\n'
+      fi
+      printf 'CONTINUED\n'
+    } 2>&1
+  )" || rc=$?
+  if ((rc == 0)) || [[ "$merged" == *CONTINUED* || "$merged" != *"tc qdisc show dev eth0 failed"* ]]; then
+    echo "error: qdisc_has_clsact treated a tc failure as a normal result (rc=${rc}): ${merged}" >&2
+    exit 1
+  fi
+  rc=0
+  merged="$(
+    {
+      TC_MODE=error
+      if egress_has_netledger eth0; then
+        printf 'PRESENT\n'
+      else
+        printf 'ABSENT\n'
+      fi
+      printf 'CONTINUED\n'
+    } 2>&1
+  )" || rc=$?
+  if ((rc == 0)) || [[ "$merged" == *CONTINUED* || "$merged" != *"tc filter show dev eth0 egress failed"* ]]; then
+    echo "error: egress_has_netledger treated a tc failure as a normal result (rc=${rc}): ${merged}" >&2
+    exit 1
+  fi
+  rc=0
+  merged="$(
+    {
+      TC_MODE=error
+      root_qdisc eth0
+    } 2>&1
+  )" || rc=$?
+  if ((rc == 0)) || [[ "$merged" != *"tc qdisc show dev eth0 failed"* ]]; then
+    echo "error: root_qdisc swallowed a tc failure (rc=${rc}): ${merged}" >&2
+    exit 1
+  fi
+
+  unset -f tc
+  unset TC_MODE
+}
+
 if ((self_test == 1)); then
+  sigpipe_self_test
   py self-test
   echo "verify-ebpf: self-test OK"
   exit 0
@@ -731,17 +983,13 @@ if [[ -z "$iface" || "$iface" == "lo" || ! -e "/sys/class/net/${iface}/ifindex" 
   exit 1
 fi
 
-root_qdisc() {
-  tc qdisc show dev "$1" | awk '/ root( |$)/ { print; exit }'
-}
-
 root_before="$(root_qdisc "$iface")"
 if [[ -z "$root_before" ]]; then
   echo "error: no root qdisc on ${iface}" >&2
   exit 1
 fi
 clsact_before=0
-if tc qdisc show dev "$iface" | grep -q 'qdisc clsact '; then
+if qdisc_has_clsact "$iface"; then
   clsact_before=1
 fi
 
@@ -766,7 +1014,7 @@ enabled = true
 units = ["netledger-smoke.service"]
 EOF
 
-if tc filter show dev "$iface" egress | grep -Eq 'netledger|pref 20044'; then
+if egress_has_netledger "$iface"; then
   echo "error: ${iface} already has a netledger egress filter; stop netledger.service first or set NETLEDGER_SMOKE_IFACE to an isolated interface" >&2
   exit 1
 fi
@@ -884,7 +1132,7 @@ stop_collect
 sleep 0.5
 py progs-gone "$live_ids"
 
-if tc filter show dev "$iface" egress | grep -Eq 'netledger|pref 20044'; then
+if egress_has_netledger "$iface"; then
   echo "error: egress filter still present on ${iface}" >&2
   exit 1
 fi
@@ -898,7 +1146,7 @@ if [[ "$root_after" != "$root_before" ]]; then
 fi
 
 clsact_after=0
-if tc qdisc show dev "$iface" | grep -q 'qdisc clsact '; then
+if qdisc_has_clsact "$iface"; then
   clsact_after=1
 fi
 if ((clsact_before == 0 && clsact_after == 1)); then
