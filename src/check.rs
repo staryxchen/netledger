@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::cgroup::CGROUP_MOUNT;
+use crate::collect::{self, CgroupLayout};
 use crate::config::Config;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -44,10 +46,50 @@ pub enum DataDirStatus {
     NotWritable { reason: String },
 }
 
+/// Read-only facts for `services.enabled = true`. Nothing here loads a BPF program.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributionFacts {
+    pub kernel_release: String,
+    pub kernel_ok: bool,
+    pub cgroup_v2: bool,
+    pub ifindex: Option<u32>,
+    pub cap_inh: String,
+    pub cap_prm: String,
+    pub cap_eff: String,
+    pub cap_amb: String,
+    pub unprivileged_bpf_disabled: Option<String>,
+    pub bpf_jit_enable: Option<String>,
+    pub btf_present: bool,
+}
+
+impl AttributionFacts {
+    pub fn unprobed() -> Self {
+        Self {
+            kernel_release: "unreadable".to_string(),
+            kernel_ok: false,
+            cgroup_v2: false,
+            ifindex: None,
+            cap_inh: "unreadable".to_string(),
+            cap_prm: "unreadable".to_string(),
+            cap_eff: "unreadable".to_string(),
+            cap_amb: "unreadable".to_string(),
+            unprivileged_bpf_disabled: None,
+            bpf_jit_enable: None,
+            btf_present: false,
+        }
+    }
+}
+
 pub trait EnvProbe {
     fn proc_net_dev_readable(&self) -> Result<(), String>;
     fn interface_exists(&self, name: &str) -> bool;
     fn check_data_dir(&self, path: &Path) -> DataDirStatus;
+
+    /// Host facts used only when service attribution is enabled. The default is a
+    /// deterministic stand-in for tests. [`LinuxEnvProbe`] reads `/proc` and sysfs.
+    fn attribution_facts(&self, _primary_interface: &str) -> AttributionFacts {
+        AttributionFacts::unprobed()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -67,6 +109,86 @@ impl EnvProbe for LinuxEnvProbe {
     fn check_data_dir(&self, path: &Path) -> DataDirStatus {
         probe_data_dir(path)
     }
+
+    fn attribution_facts(&self, primary_interface: &str) -> AttributionFacts {
+        read_host_attribution(primary_interface)
+    }
+}
+
+/// Reads kernel, cgroup, ifindex, capability bits, and BPF sysctls. Does not call `bpf(2)`.
+pub fn read_host_attribution(primary_interface: &str) -> AttributionFacts {
+    let kernel_release =
+        read_trimmed("/proc/sys/kernel/osrelease").unwrap_or_else(|| "unreadable".to_string());
+    let kernel_ok =
+        kernel_release != "unreadable" && collect::kernel_at_least(&kernel_release, 5, 10);
+    let self_cgroup = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let controllers = Path::new(CGROUP_MOUNT).join("cgroup.controllers").is_file();
+    let cgroup_v2 = collect::classify_cgroup(&self_cgroup, controllers) == CgroupLayout::UnifiedV2;
+    let (cap_inh, cap_prm, cap_eff, cap_amb) = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|text| parse_proc_status_caps(&text))
+        .unwrap_or_else(|| {
+            (
+                "unreadable".to_string(),
+                "unreadable".to_string(),
+                "unreadable".to_string(),
+                "unreadable".to_string(),
+            )
+        });
+    AttributionFacts {
+        kernel_release,
+        kernel_ok,
+        cgroup_v2,
+        ifindex: read_ifindex(primary_interface),
+        cap_inh,
+        cap_prm,
+        cap_eff,
+        cap_amb,
+        unprivileged_bpf_disabled: read_trimmed("/proc/sys/kernel/unprivileged_bpf_disabled"),
+        bpf_jit_enable: read_trimmed("/proc/sys/net/core/bpf_jit_enable"),
+        btf_present: Path::new("/sys/kernel/btf/vmlinux").is_file(),
+    }
+}
+
+fn read_trimmed(path: &str) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn read_ifindex(name: &str) -> Option<u32> {
+    let path = Path::new("/sys/class/net").join(name).join("ifindex");
+    let value = read_trimmed(path.to_str()?)?.parse::<u32>().ok()?;
+    if value == 0 { None } else { Some(value) }
+}
+
+/// Parses `CapInh`, `CapPrm`, `CapEff`, and `CapAmb` from `/proc/self/status`.
+pub fn parse_proc_status_caps(text: &str) -> Option<(String, String, String, String)> {
+    let mut inh = None;
+    let mut prm = None;
+    let mut eff = None;
+    let mut amb = None;
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "CapInh" => inh = Some(value.to_string()),
+            "CapPrm" => prm = Some(value.to_string()),
+            "CapEff" => eff = Some(value.to_string()),
+            "CapAmb" => amb = Some(value.to_string()),
+            _ => {}
+        }
+    }
+    Some((inh?, prm?, eff?, amb?))
 }
 
 fn probe_data_dir(path: &Path) -> DataDirStatus {
@@ -160,12 +282,30 @@ fn probe_data_dir(path: &Path) -> DataDirStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AttributionCheck {
+    pub kernel_release: String,
+    pub kernel_ok: bool,
+    pub cgroup_v2: bool,
+    pub primary_interface: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ifindex: Option<u32>,
+    pub cap_inh: String,
+    pub cap_prm: String,
+    pub cap_eff: String,
+    pub cap_amb: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CheckReport {
     pub schema_version: u32,
     pub ok: bool,
     pub config_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<ConfigSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<AttributionCheck>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     pub warnings: Vec<String>,
     pub errors: Vec<String>,
 }
@@ -188,6 +328,8 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
                 ok: false,
                 config_path,
                 summary: None,
+                attribution: None,
+                notes: Vec::new(),
                 warnings: Vec::new(),
                 errors: vec![err.to_string()],
             };
@@ -233,15 +375,76 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
         primary_interface: cfg.primary_interface().name.clone(),
         interfaces: cfg.interfaces.iter().map(|i| i.name.clone()).collect(),
     };
+    let (attribution, notes) = attribution_check(&cfg, probe, &mut warnings);
 
     CheckReport {
         schema_version: REPORT_SCHEMA_VERSION,
         ok: errors.is_empty(),
         config_path,
         summary: Some(summary),
+        attribution,
+        notes,
         warnings,
         errors,
     }
+}
+
+fn attribution_check(
+    cfg: &Config,
+    probe: &dyn EnvProbe,
+    warnings: &mut Vec<String>,
+) -> (Option<AttributionCheck>, Vec<String>) {
+    if !cfg.services.enabled {
+        return (None, Vec::new());
+    }
+    let primary = cfg.primary_interface().name.as_str();
+    let facts = probe.attribution_facts(primary);
+    if facts.kernel_release == "unreadable" || facts.kernel_release.is_empty() {
+        warnings.push("kernel release is not readable".to_string());
+    } else if !facts.kernel_ok {
+        warnings.push(format!("kernel {} is below 5.10", facts.kernel_release));
+    }
+    if !facts.cgroup_v2 {
+        warnings.push("cgroup v2 unified hierarchy is not mounted".to_string());
+    }
+    if facts.ifindex.is_none() {
+        warnings.push(format!(
+            "primary interface '{primary}' ifindex is not readable"
+        ));
+    }
+    let notes = vec![
+        format!(
+            "unprivileged_bpf_disabled={}",
+            facts
+                .unprivileged_bpf_disabled
+                .as_deref()
+                .unwrap_or("unreadable")
+        ),
+        format!(
+            "bpf_jit_enable={}",
+            facts.bpf_jit_enable.as_deref().unwrap_or("unreadable")
+        ),
+        format!(
+            "btf={}",
+            if facts.btf_present {
+                "present"
+            } else {
+                "absent"
+            }
+        ),
+    ];
+    let attribution = AttributionCheck {
+        kernel_release: facts.kernel_release,
+        kernel_ok: facts.kernel_ok,
+        cgroup_v2: facts.cgroup_v2,
+        primary_interface: primary.to_string(),
+        ifindex: facts.ifindex,
+        cap_inh: facts.cap_inh,
+        cap_prm: facts.cap_prm,
+        cap_eff: facts.cap_eff,
+        cap_amb: facts.cap_amb,
+    };
+    (Some(attribution), notes)
 }
 
 impl CheckReport {
@@ -263,6 +466,51 @@ impl CheckReport {
                 })
                 .collect();
             let _ = writeln!(out, "interfaces: {}", formatted_ifaces.join(", "));
+        }
+        if let Some(attr) = &self.attribution {
+            let cgroup = if attr.cgroup_v2 {
+                "unified v2"
+            } else {
+                "not a unified v2 hierarchy"
+            };
+            let kernel_line =
+                if attr.kernel_release.is_empty() || attr.kernel_release == "unreadable" {
+                    "kernel: unreadable".to_string()
+                } else {
+                    let kernel_state = if attr.kernel_ok {
+                        ">= 5.10"
+                    } else {
+                        "below 5.10"
+                    };
+                    format!("kernel: {} ({kernel_state})", attr.kernel_release)
+                };
+            let _ = writeln!(out, "attribution:");
+            let _ = writeln!(out, "  {kernel_line}");
+            let _ = writeln!(out, "  cgroup: {cgroup}");
+            match attr.ifindex {
+                Some(index) => {
+                    let _ = writeln!(out, "  primary ifindex: {}={index}", attr.primary_interface);
+                }
+                None => {
+                    let _ = writeln!(
+                        out,
+                        "  primary ifindex: {} unreadable",
+                        attr.primary_interface
+                    );
+                }
+            }
+            let _ = writeln!(
+                out,
+                "  capabilities: CapInh={} CapPrm={} CapEff={} CapAmb={}",
+                attr.cap_inh, attr.cap_prm, attr.cap_eff, attr.cap_amb
+            );
+            let _ = writeln!(out, "  capability hint: this command does not call bpf(2)");
+        }
+        if !self.notes.is_empty() {
+            let _ = writeln!(out, "notes:");
+            for note in &self.notes {
+                let _ = writeln!(out, "  - {note}");
+            }
         }
         if !self.warnings.is_empty() {
             let _ = writeln!(out, "warnings:");
@@ -366,6 +614,9 @@ mod tests {
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["summary"]["timezone"], "Asia/Shanghai");
         assert_eq!(parsed["summary"]["primary_interface"], "eth0");
+        assert!(parsed.get("attribution").is_none());
+        assert!(parsed.get("notes").is_none());
+        assert!(!text.contains("attribution:"));
     }
 
     #[test]
@@ -478,5 +729,167 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    struct AttributedProbe {
+        facts: AttributionFacts,
+    }
+
+    impl EnvProbe for AttributedProbe {
+        fn proc_net_dev_readable(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn interface_exists(&self, _name: &str) -> bool {
+            true
+        }
+        fn check_data_dir(&self, _path: &Path) -> DataDirStatus {
+            DataDirStatus::Writable
+        }
+        fn attribution_facts(&self, _primary_interface: &str) -> AttributionFacts {
+            self.facts.clone()
+        }
+    }
+
+    fn enabled_config(data_dir: &str) -> String {
+        format!(
+            r#"
+            [general]
+            data_dir = "{data_dir}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [services]
+            enabled = true
+            units = ["edge-proxy.service", "app.service"]
+            "#
+        )
+    }
+
+    #[test]
+    fn parses_capability_bits_from_proc_status() {
+        let text = "\
+Name:\tnetledger\n\
+CapInh:\t0000000000000000\n\
+CapPrm:\t0000000000000000\n\
+CapEff:\t0000000000001000\n\
+CapBnd:\t000001ffffffffff\n\
+CapAmb:\t0000000000000000\n";
+        let (inh, prm, eff, amb) = parse_proc_status_caps(text).unwrap();
+        assert_eq!(inh, "0000000000000000");
+        assert_eq!(prm, "0000000000000000");
+        assert_eq!(eff, "0000000000001000");
+        assert_eq!(amb, "0000000000000000");
+        assert!(parse_proc_status_caps("CapEff:\t1\n").is_none());
+    }
+
+    #[test]
+    fn check_config_records_attribution_notes_without_loading_bpf() {
+        let path = write_temp_config("attr-ok", &enabled_config("/var/lib/netledger"));
+        let probe = AttributedProbe {
+            facts: AttributionFacts {
+                kernel_release: "6.8.0".to_string(),
+                kernel_ok: true,
+                cgroup_v2: true,
+                ifindex: Some(2),
+                cap_inh: "0000000000000000".to_string(),
+                cap_prm: "0000000000000000".to_string(),
+                cap_eff: "0000000000000000".to_string(),
+                cap_amb: "0000000000000000".to_string(),
+                unprivileged_bpf_disabled: Some("2".to_string()),
+                bpf_jit_enable: Some("1".to_string()),
+                btf_present: true,
+            },
+        };
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+
+        assert!(report.ok);
+        assert!(report.warnings.is_empty());
+        assert!(report.errors.is_empty());
+        let text = report.render_text();
+        assert!(text.contains("kernel: 6.8.0 (>= 5.10)"));
+        assert!(text.contains("cgroup: unified v2"));
+        assert!(text.contains("primary ifindex: eth0=2"));
+        assert!(text.contains("CapEff=0000000000000000"));
+        assert!(text.contains("capability hint: this command does not call bpf(2)"));
+        assert!(text.contains("unprivileged_bpf_disabled=2"));
+        assert!(text.contains("bpf_jit_enable=1"));
+        assert!(text.contains("btf=present"));
+        assert!(text.contains("status: OK\n"));
+        let parsed: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(parsed["attribution"]["kernel_ok"], true);
+        assert_eq!(parsed["attribution"]["ifindex"], 2);
+        assert_eq!(parsed["notes"][0], "unprivileged_bpf_disabled=2");
+        assert_eq!(parsed["notes"][2], "btf=present");
+    }
+
+    #[test]
+    fn check_config_warns_when_attribution_prerequisites_are_missing() {
+        let path = write_temp_config("attr-warn", &enabled_config("/var/lib/netledger"));
+        let probe = AttributedProbe {
+            facts: AttributionFacts {
+                kernel_release: "4.19.0".to_string(),
+                kernel_ok: false,
+                cgroup_v2: false,
+                ifindex: None,
+                cap_inh: "unreadable".to_string(),
+                cap_prm: "unreadable".to_string(),
+                cap_eff: "unreadable".to_string(),
+                cap_amb: "unreadable".to_string(),
+                unprivileged_bpf_disabled: None,
+                bpf_jit_enable: None,
+                btf_present: false,
+            },
+        };
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+
+        assert!(report.ok, "probe gaps are warnings, not config errors");
+        assert!(report.errors.is_empty());
+        assert_eq!(report.warnings.len(), 3);
+        let text = report.render_text();
+        assert!(text.contains("kernel 4.19.0 is below 5.10"));
+        assert!(text.contains("cgroup v2 unified hierarchy is not mounted"));
+        assert!(text.contains("primary interface 'eth0' ifindex is not readable"));
+        assert!(text.contains("status: OK (with warnings)"));
+        assert!(text.contains("unprivileged_bpf_disabled=unreadable"));
+        assert!(text.contains("btf=absent"));
+        assert!(text.contains("primary ifindex: eth0 unreadable"));
+        assert!(text.contains("kernel: 4.19.0 (below 5.10)"));
+    }
+
+    #[test]
+    fn unreadable_kernel_is_not_labeled_below_5_10() {
+        let path = write_temp_config("attr-kernel", &enabled_config("/var/lib/netledger"));
+        let report = run_check(
+            &path,
+            &AttributedProbe {
+                facts: AttributionFacts::unprobed(),
+            },
+        );
+        let _ = fs::remove_file(&path);
+        let text = report.render_text();
+        assert!(text.contains("\n  kernel: unreadable\n"));
+        assert!(!text.contains("kernel: unreadable (below 5.10)"));
+    }
+
+    #[test]
+    fn host_attribution_probe_reads_proc_and_does_not_panic() {
+        let facts = read_host_attribution("lo");
+        assert!(!facts.kernel_release.is_empty());
+        assert!(!facts.cap_eff.is_empty());
+        let path = write_temp_config("attr-host", &enabled_config("/tmp/netledger-check-host"));
+        let report = run_check(&path, &LinuxEnvProbe);
+        let _ = fs::remove_file(&path);
+        assert!(report.errors.iter().all(|err| !err.contains("bpf")));
+        assert!(report.attribution.is_some());
+        let notes = report.notes.join("\n");
+        assert!(notes.contains("unprivileged_bpf_disabled="));
+        assert!(notes.contains("bpf_jit_enable="));
+        assert!(notes.contains("btf="));
+        assert!(report.render_text().contains("does not call bpf(2)"));
     }
 }

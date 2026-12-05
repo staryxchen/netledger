@@ -69,6 +69,10 @@
   - 内核用 `bpf_skb_cgroup_id` 读取这个包所属套接字的 cgroup。不用 `bpf_get_current_cgroup_id`。后者读的是当前正在运行的任务。收发包时，当前任务经常不是这个套接字所属的服务。用它来记账会记到错误的服务上。用户态用 `name_to_handle_at` 返回的 handle 字节得到同一个 cgroup id。不调用 `open_by_handle_at`。系统 unit 先找 `system.slice/<name>.service`。找不到时，再在 cgroup 根下按 unit 名查找。查找的层数和访问的目录数都有上限。不调用 `systemctl`。写入账本的键仍是配置里的 `*.service` 字符串。
   - 一个 unit 下面的子 cgroup 都记到这个 unit 的同一笔账上。从 unit 目录向下最多 8 层。每个 unit 最多保留 64 个 cgroup id。最多配置 32 个 unit。一个已配置 unit 的目录位于另一个已配置 unit 里面时，目录更深的那个拥有重叠的 id。同一个包只进入一个服务。unit 目录的 cgroup id 变了，表示这个服务的目录重建过。处理顺序是固定的。先用旧 id 和旧的累计字节调用 `sample_once`，把上次采样之后新增的字节写入账本。然后把这个 unit 的计数清零。之后只把新 id 下面重新从 0 累加的字节入账。
   - 查询时按方向相减。`unattributed_rx = primary_rx - Σ unit_rx`。`unattributed_tx` 用同样的办法计算。`Σ unit_rx` 是各服务接收字节之和。结果可以是负数。禁止把负数改成 0。`unattributed` 只在查询时计算。它不写入 `services`，也不写入日桶。
+  - `status` 和 `history` 只在查看主网卡且 `services.enabled = true` 时展示服务段。`status` 按今天和本月分别列出各 unit 与带符号的 `unattributed`。`history` 默认仍是网卡表。加上 `--by-service` 后，每个周期才列出主网卡、各 unit 和 `unattributed`。归属关闭时，这个选项退出码为 1。`-i` 指向非主网卡时不附服务段。
+  - 某一期的日桶里没有 `services` 时，JSON 省略 `services` 和 `unattributed`，文本也不打印服务段。关闭归属时，`status` 和 `history` 的 JSON 与只统计网卡时相同。
+  - `collect-health.json` 的 `bpf` 为 `degraded` 或 `off` 时，查询在服务段位置打印 `reason`。这一期没有真实服务字节时，不编造全 0 的服务账。
+  - `check-config` 在归属打开时只读检查 cgroup v2、内核是否至少 5.10、主网卡 ifindex，以及当前进程的能力位。能力位只作提示。`unprivileged_bpf_disabled`、`bpf_jit_enable` 和 BTF 记为 notes。这条命令不调用 `bpf(2)`。
   - 账本不把这些差额补回去。主网卡计数是链路层长度，包含以太网头。eBPF 使用的 `skb->len` 通常是网络层长度，不含这个以太网头。只看同一批包时，主网卡往往更大，`unattributed` 为正。VLAN 标签会多出额外字节。GSO 是内核先按一个大包计长度，再拆成多个小包发出。拆包前后的长度也不一样。没有套接字的内核包留在差额里。没有列入 `services.units` 的进程也留在差额里。eBPF 还没挂上时经过的流量同样留在差额里。服务如果记入了主网卡没有的字节，差额就是负数。把 `lo` 上的回环记进服务就是这种情形。
 - **原因与取舍**：Phase 1 的键和日桶字段已经能放下服务字节，所以 `schema_version` 保持 1。`unattributed` 表示主网卡字节和服务字节对不上的部分。网卡多出来的以太网头通常让差额为正。服务多记了主网卡里没有的字节时，差额为负。两种结果都直接显示。账本里只保存实际读到的计数。
 - **接受的代价**：各服务的字节加起来，不会和主网卡的字节逐字节相等。一个进程只在一个 cgroup 里。不能按 SNI 把一个前端进程拆成多本账。SNI 是 TLS 里的目标主机名。
