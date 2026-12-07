@@ -389,6 +389,8 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
     }
 }
 
+const EBPF_BINARY_WARNING: &str = "services.enabled is true, but this binary was built without the ebpf feature; collect will enter degraded and keep sampling configured interfaces";
+
 fn attribution_check(
     cfg: &Config,
     probe: &dyn EnvProbe,
@@ -396,6 +398,9 @@ fn attribution_check(
 ) -> (Option<AttributionCheck>, Vec<String>) {
     if !cfg.services.enabled {
         return (None, Vec::new());
+    }
+    if !cfg!(feature = "ebpf") {
+        warnings.push(EBPF_BINARY_WARNING.to_string());
     }
     let primary = cfg.primary_interface().name.as_str();
     let facts = probe.attribution_facts(primary);
@@ -807,9 +812,16 @@ CapAmb:\t0000000000000000\n";
         let _ = fs::remove_file(&path);
 
         assert!(report.ok);
-        assert!(report.warnings.is_empty());
         assert!(report.errors.is_empty());
         let text = report.render_text();
+        if cfg!(feature = "ebpf") {
+            assert!(report.warnings.is_empty());
+            assert!(text.contains("status: OK\n"));
+        } else {
+            assert_eq!(report.warnings, vec![EBPF_BINARY_WARNING.to_string()]);
+            assert!(text.contains(EBPF_BINARY_WARNING));
+            assert!(text.contains("status: OK (with warnings)"));
+        }
         assert!(text.contains("kernel: 6.8.0 (>= 5.10)"));
         assert!(text.contains("cgroup: unified v2"));
         assert!(text.contains("primary ifindex: eth0=2"));
@@ -818,12 +830,16 @@ CapAmb:\t0000000000000000\n";
         assert!(text.contains("unprivileged_bpf_disabled=2"));
         assert!(text.contains("bpf_jit_enable=1"));
         assert!(text.contains("btf=present"));
-        assert!(text.contains("status: OK\n"));
         let parsed: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
         assert_eq!(parsed["attribution"]["kernel_ok"], true);
         assert_eq!(parsed["attribution"]["ifindex"], 2);
         assert_eq!(parsed["notes"][0], "unprivileged_bpf_disabled=2");
         assert_eq!(parsed["notes"][2], "btf=present");
+        if cfg!(feature = "ebpf") {
+            assert!(parsed["warnings"].as_array().unwrap().is_empty());
+        } else {
+            assert_eq!(parsed["warnings"][0], EBPF_BINARY_WARNING);
+        }
     }
 
     #[test]
@@ -849,7 +865,15 @@ CapAmb:\t0000000000000000\n";
 
         assert!(report.ok, "probe gaps are warnings, not config errors");
         assert!(report.errors.is_empty());
-        assert_eq!(report.warnings.len(), 3);
+        let mut expected = vec![
+            "kernel 4.19.0 is below 5.10".to_string(),
+            "cgroup v2 unified hierarchy is not mounted".to_string(),
+            "primary interface 'eth0' ifindex is not readable".to_string(),
+        ];
+        if !cfg!(feature = "ebpf") {
+            expected.insert(0, EBPF_BINARY_WARNING.to_string());
+        }
+        assert_eq!(report.warnings, expected);
         let text = report.render_text();
         assert!(text.contains("kernel 4.19.0 is below 5.10"));
         assert!(text.contains("cgroup v2 unified hierarchy is not mounted"));
