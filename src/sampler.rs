@@ -234,11 +234,19 @@ pub fn sample_once_with(
     }
 
     let prev_state = store.read_current()?.unwrap_or_else(CurrentState::empty);
+    // `commit` must not reread `current.json` to learn this. A saturated seq cannot order
+    // the next flush against the archive.
+    let next_seq = prev_state.seq.checked_add(1).ok_or_else(|| {
+        SamplerError::State(
+            "refusing to sample: persisted current.json seq is u64::MAX and cannot advance"
+                .to_string(),
+        )
+    })?;
     let tz = config.timezone();
     let curr_date = snap.wall_time.to_zoned(tz.clone()).date();
 
     let mut next_state = prev_state.clone();
-    next_state.seq = prev_state.seq.saturating_add(1);
+    next_state.seq = next_seq;
     next_state.updated_at = Some(snap.wall_time.to_string());
 
     let mut flushed_days: BTreeMap<Date, DayBucket> = BTreeMap::new();
@@ -252,7 +260,7 @@ pub fn sample_once_with(
                 prev_active
             } else {
                 if prev_date > curr_date {
-                    sample_anomalies.clock_jumps += 1;
+                    sample_anomalies.clock_jumps = sample_anomalies.clock_jumps.saturating_add(1);
                     clock_jump_recorded = true;
                 }
                 if !prev_active.is_empty() {
@@ -313,7 +321,7 @@ pub fn sample_once_with(
         };
 
         if jumped && !clock_jump_recorded {
-            sample_anomalies.clock_jumps += 1;
+            sample_anomalies.clock_jumps = sample_anomalies.clock_jumps.saturating_add(1);
             clock_jump_recorded = true;
         }
 
@@ -361,11 +369,26 @@ pub fn sample_once_with(
         })
         .collect();
     next_state.active_day = Some(active_day);
-    next_state.anomalies.reboots += sample_anomalies.reboots;
-    next_state.anomalies.generation_changes += sample_anomalies.generation_changes;
-    next_state.anomalies.counter_wraps += sample_anomalies.counter_wraps;
-    next_state.anomalies.counter_resets += sample_anomalies.counter_resets;
-    next_state.anomalies.clock_jumps += sample_anomalies.clock_jumps;
+    next_state.anomalies.reboots = next_state
+        .anomalies
+        .reboots
+        .saturating_add(sample_anomalies.reboots);
+    next_state.anomalies.generation_changes = next_state
+        .anomalies
+        .generation_changes
+        .saturating_add(sample_anomalies.generation_changes);
+    next_state.anomalies.counter_wraps = next_state
+        .anomalies
+        .counter_wraps
+        .saturating_add(sample_anomalies.counter_wraps);
+    next_state.anomalies.counter_resets = next_state
+        .anomalies
+        .counter_resets
+        .saturating_add(sample_anomalies.counter_resets);
+    next_state.anomalies.clock_jumps = next_state
+        .anomalies
+        .clock_jumps
+        .saturating_add(sample_anomalies.clock_jumps);
 
     let flushed_count = flushed_days.values().filter(|b| !b.is_empty()).count();
     store.commit(&lock, &flushed_days, &next_state)?;
@@ -397,7 +420,7 @@ fn compute_entity_delta(
     let rebooted = snap.boot_id != prev.boot_id || snap.boot_time_ns < prev.boot_time_ns;
     if rebooted {
         if !*host_reboot_recorded {
-            anomalies.reboots += 1;
+            anomalies.reboots = anomalies.reboots.saturating_add(1);
             *host_reboot_recorded = true;
         }
         let delta = TrafficBytes::new(curr.rx_bytes, curr.tx_bytes);
@@ -430,7 +453,7 @@ fn compute_entity_delta(
         };
 
     if curr.generation_id != prev.generation_id {
-        anomalies.generation_changes += 1;
+        anomalies.generation_changes = anomalies.generation_changes.saturating_add(1);
         return Ok((
             TrafficBytes::new(curr.rx_bytes, curr.tx_bytes),
             interval_start,
@@ -443,8 +466,12 @@ fn compute_entity_delta(
     for d in [rx, tx] {
         match d {
             CounterDelta::Normal(_) => {}
-            CounterDelta::Wrap(_) => anomalies.counter_wraps += 1,
-            CounterDelta::Reset(_) => anomalies.counter_resets += 1,
+            CounterDelta::Wrap(_) => {
+                anomalies.counter_wraps = anomalies.counter_wraps.saturating_add(1);
+            }
+            CounterDelta::Reset(_) => {
+                anomalies.counter_resets = anomalies.counter_resets.saturating_add(1);
+            }
         }
     }
 
@@ -576,6 +603,13 @@ mod tests {
         assert_eq!(
             compute_u64_delta(100_000_000, 4096, 60_000_000_000),
             CounterDelta::Reset(4096)
+        );
+        // 10 TiB dropping by 1 byte is not a wrap: the distance is ~u64::MAX, above the
+        // 100 Gbps guard, so ADR-6 records Reset(curr) rather than a full-range wrap.
+        let ten_tib = 10_u64 << 40;
+        assert_eq!(
+            compute_u64_delta(ten_tib, ten_tib - 1, 1_000_000_000),
+            CounterDelta::Reset(ten_tib - 1)
         );
     }
 
@@ -1234,5 +1268,273 @@ mod tests {
         assert!(!state.cursors.services["app.service"].missing);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_three_days_and_a_23_hour_spring_forward_day() {
+        let utc = TimeZone::UTC;
+        let start: Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+        let end: Timestamp = "2026-12-03T12:00:00Z".parse().unwrap();
+        let parts = split_across_days(start, end, &utc, TrafficBytes::new(60, 120)).unwrap();
+        assert_eq!(
+            parts,
+            vec![
+                (Date::constant(2026, 12, 1), TrafficBytes::new(24, 48)),
+                (Date::constant(2026, 12, 2), TrafficBytes::new(24, 48)),
+                (Date::constant(2026, 12, 3), TrafficBytes::new(12, 24)),
+            ]
+        );
+
+        // America/New_York springs forward on 2026-03-08, so that local day is 23h.
+        // 2026-03-08 00:00 EST -> 2026-03-09 01:00 EDT is 23h + 1h.
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let spring_start: Timestamp = "2026-03-08T05:00:00Z".parse().unwrap();
+        let spring_end: Timestamp = "2026-03-09T05:00:00Z".parse().unwrap();
+        let spring =
+            split_across_days(spring_start, spring_end, &ny, TrafficBytes::new(2400, 4800))
+                .unwrap();
+        assert_eq!(
+            spring,
+            vec![
+                (Date::constant(2026, 3, 8), TrafficBytes::new(2300, 4600)),
+                (Date::constant(2026, 3, 9), TrafficBytes::new(100, 200)),
+            ]
+        );
+    }
+
+    #[test]
+    fn same_boot_id_with_earlier_boot_time_counts_the_full_counter_once() {
+        let dir = temp_dir("boot-time-regress");
+        let cfg = single_iface_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let clock = MockClock::new("2026-12-04T01:00:00Z", 5_000, "boot-1");
+        let source = MockSource::new(vec![iface_sample("eth0", 5_000, 8_000, 2)]);
+        sample_once(&cfg, &source, &clock, &store).unwrap();
+
+        clock.set("2026-12-04T01:01:00Z", 30, "boot-1");
+        source.set(vec![iface_sample("eth0", 700, 900, 2)]);
+        let outcome = sample_once(&cfg, &source, &clock, &store).unwrap();
+        assert_eq!(outcome.anomalies.reboots, 1);
+        assert_eq!(outcome.anomalies.counter_resets, 0);
+        assert_eq!(outcome.anomalies.counter_wraps, 0);
+        assert_eq!(
+            outcome.deltas[&EntityKey::Interface("eth0".to_string())],
+            TrafficBytes::new(700, 900)
+        );
+        let day = Date::constant(2026, 12, 4);
+        let range = store.read_range(day, day).unwrap();
+        assert_eq!(range[&day].interfaces["eth0"], TrafficBytes::new(700, 900));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_day_sample_rejects_max_seq_without_touching_ledger_files() {
+        use crate::ledger::YearLedger;
+
+        let dir = temp_dir("seq-max");
+        let cfg = single_iface_config(&dir);
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let d3 = Date::constant(2026, 12, 3);
+        let mut state = CurrentState::empty();
+        state.seq = u64::MAX;
+        state.updated_at = Some("2026-12-03T00:00:00Z".to_string());
+        state.active_day = Some({
+            let mut active = DayBucket::new(d3);
+            active.add_traffic(
+                &EntityKey::Interface("eth0".to_string()),
+                TrafficBytes::new(40, 50),
+            );
+            active
+        });
+        state.cursors.insert(
+            EntityKey::Interface("eth0".to_string()),
+            EntityCursor {
+                boot_id: "boot-1".to_string(),
+                generation_id: 2,
+                boot_time_ns: 1_000 * 1_000_000_000,
+                wall_time: "2026-12-03T00:00:00Z".to_string(),
+                rx_bytes: 1_000,
+                tx_bytes: 2_000,
+                missing: false,
+            },
+        );
+        let mut year = YearLedger::empty(2026);
+        year.last_flush_seq = 7;
+        let mut archived = DayBucket::new(d3);
+        archived.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(9, 8),
+        );
+        year.days.insert(d3.to_string(), archived);
+        fs::write(
+            store.current_path(),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            store.year_path(2026),
+            serde_json::to_vec_pretty(&year).unwrap(),
+        )
+        .unwrap();
+        let current_before = fs::read(store.current_path()).unwrap();
+        let year_before = fs::read(store.year_path(2026)).unwrap();
+
+        let clock = MockClock::new("2026-12-04T00:00:00Z", 1_060, "boot-1");
+        let source = MockSource::new(vec![iface_sample("eth0", 1_500, 2_500, 2)]);
+        let err = sample_once(&cfg, &source, &clock, &store).unwrap_err();
+        assert!(err.to_string().contains("u64::MAX"), "{err}");
+        assert_eq!(fs::read(store.current_path()).unwrap(), current_before);
+        assert_eq!(fs::read(store.year_path(2026)).unwrap(), year_before);
+        assert!(!store.pending_path().exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_anomaly_counters_saturate_at_u64_max() {
+        let dir = temp_dir("anomaly-sat");
+        let cfg = single_iface_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let ten_tib = 10_u64 << 40;
+        let clock = MockClock::new("2026-12-04T00:00:00Z", 1_000, "boot-1");
+        let source = MockSource::new(vec![iface_sample("eth0", ten_tib, u64::MAX - 1_000, 2)]);
+        sample_once(&cfg, &source, &clock, &store).unwrap();
+
+        let mut state = store.read_current().unwrap().unwrap();
+        state.anomalies = AnomalyCounts {
+            reboots: u64::MAX,
+            generation_changes: u64::MAX,
+            counter_wraps: u64::MAX,
+            counter_resets: u64::MAX,
+            clock_jumps: u64::MAX,
+        };
+        fs::write(
+            store.current_path(),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+
+        clock.set("2026-12-04T00:01:00Z", 1_060, "boot-1");
+        source.set(vec![iface_sample("eth0", ten_tib - 1, 500, 2)]);
+        let reset = sample_once(&cfg, &source, &clock, &store).unwrap();
+        assert_eq!(reset.anomalies.counter_resets, 1);
+        assert_eq!(reset.anomalies.counter_wraps, 1);
+
+        clock.set("2026-12-04T00:02:00Z", 1_120, "boot-1");
+        source.set(vec![iface_sample("eth0", 10, 10, 9)]);
+        let generation = sample_once(&cfg, &source, &clock, &store).unwrap();
+        assert_eq!(generation.anomalies.generation_changes, 1);
+
+        clock.set("2026-12-04T00:07:01Z", 1_120, "boot-1");
+        source.set(vec![iface_sample("eth0", 10, 10, 9)]);
+        let jump = sample_once(&cfg, &source, &clock, &store).unwrap();
+        assert_eq!(jump.anomalies.clock_jumps, 1);
+
+        clock.set("2026-12-04T00:08:01Z", 10, "boot-1");
+        source.set(vec![iface_sample("eth0", 20, 20, 9)]);
+        let reboot = sample_once(&cfg, &source, &clock, &store).unwrap();
+        assert_eq!(reboot.anomalies.reboots, 1);
+
+        let persisted = store.read_current().unwrap().unwrap().anomalies;
+        assert_eq!(persisted.reboots, u64::MAX);
+        assert_eq!(persisted.generation_changes, u64::MAX);
+        assert_eq!(persisted.counter_wraps, u64::MAX);
+        assert_eq!(persisted.counter_resets, u64::MAX);
+        assert_eq!(persisted.clock_jumps, u64::MAX);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_samples_and_bad_cursor_wall_time_do_not_write() {
+        let dir = temp_dir("dup-sample");
+        let cfg = single_iface_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let clock = MockClock::new("2026-12-04T00:00:00Z", 1_000, "boot-1");
+        let source = MockSource::new(vec![
+            iface_sample("eth0", 10, 20, 2),
+            iface_sample("eth0", 11, 21, 2),
+        ]);
+        let err = sample_once(&cfg, &source, &clock, &store).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate counter sample"),
+            "{err}"
+        );
+        assert!(!store.current_path().exists());
+        assert!(!store.year_path(2026).exists());
+        let _ = fs::remove_dir_all(&dir);
+
+        let dir = temp_dir("bad-wall");
+        let cfg = single_iface_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let clock = MockClock::new("2026-12-03T00:00:00Z", 1_000, "boot-1");
+        let source = MockSource::new(vec![iface_sample("eth0", 1_000, 2_000, 2)]);
+        sample_once(&cfg, &source, &clock, &store).unwrap();
+        clock.set("2026-12-03T00:01:00Z", 1_060, "boot-1");
+        source.set(vec![iface_sample("eth0", 1_400, 2_500, 2)]);
+        sample_once(&cfg, &source, &clock, &store).unwrap();
+
+        let mut state = store.read_current().unwrap().unwrap();
+        state.cursors.interfaces.get_mut("eth0").unwrap().wall_time = "not-a-timestamp".to_string();
+        fs::write(
+            store.current_path(),
+            serde_json::to_vec_pretty(&state).unwrap(),
+        )
+        .unwrap();
+        let current_before = fs::read(store.current_path()).unwrap();
+        let year_before = store.year_path(2026).exists();
+
+        clock.set("2026-12-04T00:00:00Z", 1_120, "boot-1");
+        source.set(vec![iface_sample("eth0", 1_900, 3_000, 2)]);
+        let err = sample_once(&cfg, &source, &clock, &store).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid cursor wall_time"),
+            "{err}"
+        );
+        assert_eq!(fs::read(store.current_path()).unwrap(), current_before);
+        assert_eq!(store.year_path(2026).exists(), year_before);
+        assert!(!store.pending_path().exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clock_drift_of_300s_splits_the_day_and_301s_is_a_jump() {
+        let run = |end: &str| {
+            let dir = temp_dir("drift");
+            let cfg = single_iface_config(&dir);
+            let store = LedgerStore::new(&dir);
+            let clock = MockClock::new("2026-12-03T23:55:00Z", 1_000, "boot-1");
+            let source = MockSource::new(vec![iface_sample("eth0", 1_000, 2_000, 2)]);
+            sample_once(&cfg, &source, &clock, &store).unwrap();
+            clock.set(end, 1_000, "boot-1");
+            source.set(vec![iface_sample("eth0", 1_600, 2_600, 2)]);
+            let outcome = sample_once(&cfg, &source, &clock, &store).unwrap();
+            let d3 = Date::constant(2026, 12, 3);
+            let d4 = Date::constant(2026, 12, 4);
+            let all = store.read_range(d3, d4).unwrap();
+            let on = |day: Date| {
+                all.get(&day)
+                    .and_then(|bucket| bucket.interfaces.get("eth0"))
+                    .copied()
+                    .unwrap_or(TrafficBytes::ZERO)
+            };
+            let jumps = outcome.anomalies.clock_jumps;
+            let _ = fs::remove_dir_all(&dir);
+            (jumps, on(d3), on(d4))
+        };
+
+        let (jumps_300, dec3, dec4) = run("2026-12-04T00:00:00Z");
+        assert_eq!(jumps_300, 0);
+        assert_eq!(dec3, TrafficBytes::new(600, 600));
+        assert_eq!(dec4, TrafficBytes::ZERO);
+
+        let (jumps_301, dec3, dec4) = run("2026-12-04T00:00:01Z");
+        assert_eq!(jumps_301, 1);
+        assert_eq!(dec3, TrafficBytes::ZERO);
+        assert_eq!(dec4, TrafficBytes::new(600, 600));
     }
 }

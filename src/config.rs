@@ -546,4 +546,141 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn trims_fields_and_rejects_blank_timezone() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [general]
+            data_dir = "  /srv/netledger  "
+            timezone = "  Asia/Shanghai  "
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.general.data_dir, PathBuf::from("/srv/netledger"));
+        assert_eq!(cfg.general.timezone, "Asia/Shanghai");
+        assert_eq!(cfg.timezone(), TimeZone::get("Asia/Shanghai").unwrap());
+
+        let err = Config::from_toml_str(
+            r#"
+            [general]
+            timezone = "   "
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("timezone must not be empty"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn checks_interface_length_primary_default_and_duplicate_units() {
+        let ok = Config::from_toml_str(
+            r#"
+            [[interfaces]]
+            name = "abcdefghijklmno"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(ok.primary_interface().name, "abcdefghijklmno");
+        assert!(ok.primary_interface().primary);
+
+        let omitted = Config::from_toml_str(
+            r#"
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            "#,
+        )
+        .unwrap();
+        assert!(omitted.interfaces[0].primary);
+        assert!(!omitted.interfaces[1].primary);
+
+        let err = Config::from_toml_str(
+            r#"
+            [[interfaces]]
+            name = "eth0"
+
+            [[interfaces]]
+            name = "wg0"
+            "#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("found 0"), "{err}");
+
+        for bad in [".", "äth0"] {
+            let err = Config::from_toml_str(&format!(
+                r#"
+                [[interfaces]]
+                name = "{bad}"
+                "#
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid characters"),
+                "{bad}: {err}"
+            );
+        }
+
+        let enabled = Config::from_toml_str(
+            r#"
+            [[interfaces]]
+            name = "eth0"
+
+            [services]
+            enabled = true
+            "#,
+        )
+        .unwrap();
+        assert!(enabled.services.enabled);
+        assert!(enabled.services.units.is_empty());
+
+        let err = Config::from_toml_str(
+            r#"
+            [[interfaces]]
+            name = "eth0"
+
+            [services]
+            units = ["app.service", "app.service"]
+            "#,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("duplicate systemd unit 'app.service'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn loads_a_config_file_and_reports_io_errors() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("netledger-config-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        fs::write(&path, "[[interfaces]]\nname = \"eth0\"\n").unwrap();
+        let cfg = Config::load(&path).unwrap();
+        assert_eq!(cfg.primary_interface().name, "eth0");
+        assert_eq!(cfg.general.timezone, "UTC");
+
+        let missing = dir.join("missing.toml");
+        let err = Config::load(&missing).unwrap_err();
+        assert!(matches!(err, ConfigError::Io { .. }));
+        assert!(err.to_string().contains("failed to read config"));
+        assert!(err.to_string().contains("missing.toml"));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

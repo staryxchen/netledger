@@ -1344,6 +1344,35 @@ mod tests {
         assert!(gone.slots.is_empty());
         assert_eq!(gone.samples[0].generation_id, 10);
         assert_eq!(gone.samples[0].rx_bytes, 400);
+
+        let zero = UnitSlot {
+            unit: "app.service".to_string(),
+            generation_id: 0,
+            rx_bytes: 1,
+            tx_bytes: 2,
+        };
+        let err = flush_then_reset(&[zero], &[]).unwrap_err();
+        assert!(err.to_string().contains("cgroup id 0"), "{err}");
+
+        let duplicate = [
+            UnitSlot {
+                unit: "app.service".to_string(),
+                generation_id: 1,
+                rx_bytes: 1,
+                tx_bytes: 1,
+            },
+            UnitSlot {
+                unit: "app.service".to_string(),
+                generation_id: 2,
+                rx_bytes: 3,
+                tx_bytes: 4,
+            },
+        ];
+        let err = flush_then_reset(&[], &duplicate).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate unit 'app.service'"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -358,6 +358,7 @@ impl LedgerStore {
         })?;
         validate_schema_version(pending.schema_version, &path)?;
         validate_schema_version(pending.next_state.schema_version, &path)?;
+        validate_pending_days(&pending)?;
         Ok(Some(pending))
     }
 
@@ -377,6 +378,7 @@ impl LedgerStore {
                 ledger.year
             )));
         }
+        validate_archive_days(year, &ledger.days)?;
         Ok(Some(ledger))
     }
 
@@ -404,6 +406,10 @@ impl LedgerStore {
             .filter(|(_, bucket)| !bucket.is_empty())
             .map(|(date, bucket)| (date.to_string(), bucket.clone()))
             .collect();
+        validate_day_map(&non_empty)?;
+        if let Some(active) = &next_state.active_day {
+            active.parsed_date()?;
+        }
 
         if non_empty.is_empty() {
             return atomic_write_json(&self.current_path(), next_state);
@@ -415,39 +421,82 @@ impl LedgerStore {
             flushed_days: non_empty,
             next_state: next_state.clone(),
         };
+        validate_pending_days(&pending)?;
+        let by_year = pending_years(&pending)?;
+        // Validate every target archive before the commit intent exists, so a corrupt
+        // later year cannot leave `pending.json` stuck for the next sample.
+        // The same map is reused for the write so the files are not read twice.
+        let archives = self.load_archives(by_year.keys().copied())?;
         atomic_write_json(&self.pending_path(), &pending)?;
-        self.apply_pending(lock, &pending)
+        self.finish_pending(lock, &pending, &by_year, archives)
     }
 
-    fn apply_pending(&self, _lock: &FileLock, pending: &PendingCommit) -> Result<(), LedgerError> {
-        let mut by_year: BTreeMap<i16, Vec<(Date, &DayBucket)>> = BTreeMap::new();
-        for bucket in pending.flushed_days.values() {
-            if !bucket.is_empty() {
-                let date = bucket.parsed_date()?;
-                by_year.entry(date.year()).or_default().push((date, bucket));
-            }
-        }
-
-        for (year, buckets) in by_year {
-            let mut year_ledger = self
+    fn load_archives(
+        &self,
+        years: impl IntoIterator<Item = i16>,
+    ) -> Result<BTreeMap<i16, YearLedger>, LedgerError> {
+        let mut archives = BTreeMap::new();
+        for year in years {
+            let ledger = self
                 .read_year(year)?
                 .unwrap_or_else(|| YearLedger::empty(year));
-            if year_ledger.last_flush_seq >= pending.seq {
-                continue;
-            }
-            for (date, bucket) in buckets {
-                let key = date.to_string();
-                year_ledger
-                    .days
-                    .entry(key)
-                    .or_insert_with(|| DayBucket::new(date))
-                    .merge_from(bucket);
-            }
-            year_ledger.last_flush_seq = pending.seq;
-            atomic_write_json(&self.year_path(year), &year_ledger)?;
+            archives.insert(year, ledger);
+        }
+        Ok(archives)
+    }
+
+    fn apply_pending(&self, lock: &FileLock, pending: &PendingCommit) -> Result<(), LedgerError> {
+        validate_pending_days(pending)?;
+        let by_year = pending_years(pending)?;
+        let archives = self.load_archives(by_year.keys().copied())?;
+        self.finish_pending(lock, pending, &by_year, archives)
+    }
+
+    fn finish_pending(
+        &self,
+        _lock: &FileLock,
+        pending: &PendingCommit,
+        by_year: &FlushedByYear<'_>,
+        mut archives: BTreeMap<i16, YearLedger>,
+    ) -> Result<(), LedgerError> {
+        let current_seq = self.read_current()?.map(|c| c.seq).unwrap_or(0);
+        // Both sides already at `u64::MAX` cannot order a new flush. Rewriting a behind
+        // archive would merge the day again while `current.json` stays on the old active day.
+        // If every target archive already reached this seq, only the journal needs cleanup.
+        let skip_archive_writes = current_seq == u64::MAX && pending.seq == u64::MAX;
+        if skip_archive_writes
+            && archives
+                .values()
+                .any(|year| year.last_flush_seq < pending.seq)
+        {
+            return Err(LedgerError::new(
+                "refusing to replay: current.json seq is u64::MAX and a target archive is behind pending seq",
+            ));
         }
 
-        let current_seq = self.read_current()?.map(|c| c.seq).unwrap_or(0);
+        if !skip_archive_writes {
+            for (year, buckets) in by_year {
+                let Some(year_ledger) = archives.get_mut(year) else {
+                    return Err(LedgerError::new(format!(
+                        "missing loaded archive for {year}"
+                    )));
+                };
+                if year_ledger.last_flush_seq >= pending.seq {
+                    continue;
+                }
+                for (date, bucket) in buckets {
+                    let key = date.to_string();
+                    year_ledger
+                        .days
+                        .entry(key)
+                        .or_insert_with(|| DayBucket::new(*date))
+                        .merge_from(bucket);
+                }
+                year_ledger.last_flush_seq = pending.seq;
+                atomic_write_json(&self.year_path(*year), year_ledger)?;
+            }
+        }
+
         if current_seq < pending.seq {
             atomic_write_json(&self.current_path(), &pending.next_state)?;
         }
@@ -553,8 +602,8 @@ fn merge_snapshot(
     let mut merged: BTreeMap<Date, DayBucket> = BTreeMap::new();
 
     for ledger in year_ledgers.values() {
-        for bucket in ledger.days.values() {
-            let date = bucket.parsed_date()?;
+        for (key, bucket) in &ledger.days {
+            let date = validate_bucket_key(key, bucket)?;
             if date >= start && date <= end {
                 merged
                     .entry(date)
@@ -566,8 +615,8 @@ fn merge_snapshot(
 
     if let Some(pending) = pending {
         // Apply any pending flushed days for years that have not yet committed `pending.seq`.
-        for bucket in pending.flushed_days.values() {
-            let date = bucket.parsed_date()?;
+        for (key, bucket) in &pending.flushed_days {
+            let date = validate_bucket_key(key, bucket)?;
             if date < start || date > end {
                 continue;
             }
@@ -605,6 +654,64 @@ fn merge_snapshot(
     }
 
     Ok(merged)
+}
+
+fn validate_bucket_key(key: &str, bucket: &DayBucket) -> Result<Date, LedgerError> {
+    let date = bucket.parsed_date()?;
+    if key != bucket.date {
+        return Err(LedgerError::new(format!(
+            "day bucket key '{key}' does not match date '{}'",
+            bucket.date
+        )));
+    }
+    Ok(date)
+}
+
+fn validate_day_map(days: &BTreeMap<String, DayBucket>) -> Result<(), LedgerError> {
+    for (key, bucket) in days {
+        validate_bucket_key(key, bucket)?;
+    }
+    Ok(())
+}
+
+fn validate_archive_days(year: i16, days: &BTreeMap<String, DayBucket>) -> Result<(), LedgerError> {
+    for (key, bucket) in days {
+        let date = validate_bucket_key(key, bucket)?;
+        if date.year() != year {
+            return Err(LedgerError::new(format!(
+                "day bucket date {date} does not match archive year {year}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_pending_days(pending: &PendingCommit) -> Result<(), LedgerError> {
+    if pending.seq != pending.next_state.seq {
+        return Err(LedgerError::new(format!(
+            "pending seq {} does not match next_state seq {}",
+            pending.seq, pending.next_state.seq
+        )));
+    }
+    validate_day_map(&pending.flushed_days)?;
+    if let Some(active) = &pending.next_state.active_day {
+        active.parsed_date()?;
+    }
+    Ok(())
+}
+
+type FlushedByYear<'a> = BTreeMap<i16, Vec<(Date, &'a DayBucket)>>;
+
+fn pending_years(pending: &PendingCommit) -> Result<FlushedByYear<'_>, LedgerError> {
+    let mut by_year: FlushedByYear<'_> = BTreeMap::new();
+    for (key, bucket) in &pending.flushed_days {
+        if bucket.is_empty() {
+            continue;
+        }
+        let date = validate_bucket_key(key, bucket)?;
+        by_year.entry(date.year()).or_default().push((date, bucket));
+    }
+    Ok(by_year)
 }
 
 fn validate_schema_version(version: u32, path: &Path) -> Result<(), LedgerError> {
@@ -854,6 +961,368 @@ mod tests {
         let d1 = Date::constant(2026, 12, 5);
         let d2 = Date::constant(2026, 12, 4);
         assert!(store.read_range(d1, d2).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn write_json(path: &Path, value: &impl Serialize) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+    }
+
+    fn file_bytes(path: &Path) -> Option<Vec<u8>> {
+        match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => panic!("read {}: {err}", path.display()),
+        }
+    }
+
+    fn iface_bucket(date: Date, rx: u64, tx: u64) -> DayBucket {
+        let mut bucket = DayBucket::new(date);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(rx, tx),
+        );
+        bucket
+    }
+
+    #[test]
+    fn read_range_rejects_mismatched_and_invalid_day_buckets() {
+        let dir = temp_dir("bad-days");
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let start = Date::constant(2026, 12, 1);
+        let end = Date::constant(2026, 12, 31);
+
+        let mut mismatch = DayBucket::new(Date::constant(2026, 12, 2));
+        mismatch.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(5, 6),
+        );
+        let mut year = YearLedger::empty(2026);
+        year.days.insert("2026-12-01".to_string(), mismatch);
+        write_json(&store.year_path(2026), &year);
+        let year_before = file_bytes(&store.year_path(2026));
+        let err = store.read_range(start, end).unwrap_err();
+        assert!(err.to_string().contains("does not match"));
+        assert_eq!(file_bytes(&store.year_path(2026)), year_before);
+
+        let invalid = DayBucket {
+            date: "2026-02-31".to_string(),
+            interfaces: BTreeMap::from([("eth0".to_string(), TrafficBytes::new(1, 2))]),
+            services: BTreeMap::new(),
+        };
+        let mut bad_date = YearLedger::empty(2026);
+        bad_date.days.insert("2026-02-31".to_string(), invalid);
+        write_json(&store.year_path(2026), &bad_date);
+        let err = store.read_range(start, end).unwrap_err();
+        assert!(err.to_string().contains("invalid bucket date"));
+
+        fs::remove_file(store.year_path(2026)).unwrap();
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.active_day = Some(DayBucket {
+            date: "not-a-date".to_string(),
+            interfaces: BTreeMap::new(),
+            services: BTreeMap::new(),
+        });
+        write_json(&store.current_path(), &state);
+        let err = store.read_range(start, end).unwrap_err();
+        assert!(err.to_string().contains("invalid bucket date"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_and_reads_reject_bad_schema_year_and_pending_days() {
+        let dir = temp_dir("recover-errors");
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock = store.lock_exclusive().unwrap();
+        let start = Date::constant(2026, 12, 1);
+        let end = Date::constant(2026, 12, 31);
+
+        let mut next = CurrentState::empty();
+        next.seq = 1;
+        let pending_schema = PendingCommit {
+            schema_version: 2,
+            seq: 1,
+            flushed_days: BTreeMap::new(),
+            next_state: next.clone(),
+        };
+        write_json(&store.pending_path(), &pending_schema);
+        let pending_before = file_bytes(&store.pending_path());
+        let err = store.recover_pending(&lock).unwrap_err();
+        assert!(err.to_string().contains("unsupported schema_version"));
+        assert_eq!(file_bytes(&store.pending_path()), pending_before);
+        assert!(store.read_range(start, end).is_err());
+
+        let mut bad_next = CurrentState::empty();
+        bad_next.schema_version = 9;
+        bad_next.seq = 1;
+        let pending_next = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: 1,
+            flushed_days: BTreeMap::new(),
+            next_state: bad_next,
+        };
+        write_json(&store.pending_path(), &pending_next);
+        let err = store.read_pending().unwrap_err();
+        assert!(err.to_string().contains("unsupported schema_version"));
+
+        next.seq = 4;
+        let mut mismatched = DayBucket::new(Date::constant(2026, 12, 2));
+        mismatched.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(3, 4),
+        );
+        let pending_mismatch = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: 4,
+            flushed_days: BTreeMap::from([("2026-12-01".to_string(), mismatched)]),
+            next_state: next.clone(),
+        };
+        write_json(&store.pending_path(), &pending_mismatch);
+        let before = file_bytes(&store.pending_path());
+        let err = store.recover_pending(&lock).unwrap_err();
+        assert!(err.to_string().contains("does not match"));
+        assert_eq!(file_bytes(&store.pending_path()), before);
+        assert!(
+            store
+                .read_range(start, end)
+                .unwrap_err()
+                .to_string()
+                .contains("does not match")
+        );
+
+        let pending_invalid = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: 4,
+            flushed_days: BTreeMap::from([(
+                "2026-02-31".to_string(),
+                DayBucket {
+                    date: "2026-02-31".to_string(),
+                    interfaces: BTreeMap::new(),
+                    services: BTreeMap::new(),
+                },
+            )]),
+            next_state: next.clone(),
+        };
+        write_json(&store.pending_path(), &pending_invalid);
+        let err = store.recover_pending(&lock).unwrap_err();
+        assert!(err.to_string().contains("invalid bucket date"));
+        assert!(store.pending_path().exists());
+
+        let flushed = iface_bucket(Date::constant(2026, 12, 3), 7, 8);
+        let pending_ok = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: 4,
+            flushed_days: BTreeMap::from([(flushed.date.clone(), flushed)]),
+            next_state: next,
+        };
+        write_json(&store.pending_path(), &pending_ok);
+        let mut wrong_year = YearLedger::empty(2025);
+        wrong_year.year = 2025;
+        write_json(&store.year_path(2026), &wrong_year);
+        let year_before = file_bytes(&store.year_path(2026));
+        let current_before = file_bytes(&store.current_path());
+        let err = store.recover_pending(&lock).unwrap_err();
+        assert!(err.to_string().contains("year mismatch"));
+        assert_eq!(file_bytes(&store.year_path(2026)), year_before);
+        assert_eq!(file_bytes(&store.current_path()), current_before);
+        assert!(store.pending_path().exists());
+        drop(lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_range_rejects_a_day_from_another_archive_year() {
+        let dir = temp_dir("archive-year");
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let stray = iface_bucket(Date::constant(2025, 12, 31), 9, 8);
+        let mut year = YearLedger::empty(2026);
+        year.days.insert(stray.date.clone(), stray);
+        write_json(&store.year_path(2026), &year);
+        let before = file_bytes(&store.year_path(2026));
+
+        let err = store
+            .read_range(Date::constant(2025, 12, 1), Date::constant(2026, 1, 1))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("does not match archive year"),
+            "{err}"
+        );
+        assert_eq!(file_bytes(&store.year_path(2026)), before);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_rejects_pending_seq_mismatch_without_writes() {
+        let dir = temp_dir("seq-mismatch");
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock = store.lock_exclusive().unwrap();
+        let mut current = CurrentState::empty();
+        current.seq = 3;
+        write_json(&store.current_path(), &current);
+        let archived = iface_bucket(Date::constant(2026, 12, 1), 1, 1);
+        let mut year = YearLedger::empty(2026);
+        year.days.insert(archived.date.clone(), archived);
+        write_json(&store.year_path(2026), &year);
+
+        let mut next = CurrentState::empty();
+        next.seq = 4;
+        let pending = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: 5,
+            flushed_days: BTreeMap::from([(
+                "2026-12-02".to_string(),
+                iface_bucket(Date::constant(2026, 12, 2), 6, 7),
+            )]),
+            next_state: next,
+        };
+        write_json(&store.pending_path(), &pending);
+        let pending_before = file_bytes(&store.pending_path());
+        let current_before = file_bytes(&store.current_path());
+        let year_before = file_bytes(&store.year_path(2026));
+
+        let err = store.recover_pending(&lock).unwrap_err();
+        assert!(err.to_string().contains("next_state seq"), "{err}");
+        assert_eq!(file_bytes(&store.pending_path()), pending_before);
+        assert_eq!(file_bytes(&store.current_path()), current_before);
+        assert_eq!(file_bytes(&store.year_path(2026)), year_before);
+        drop(lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn max_state(seq: u64) -> CurrentState {
+        let mut state = CurrentState::empty();
+        state.seq = seq;
+        state
+    }
+
+    #[test]
+    fn max_seq_replay_rejects_a_behind_archive_and_clears_a_finished_one() {
+        let dir = temp_dir("max-replay");
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock = store.lock_exclusive().unwrap();
+        let day = iface_bucket(Date::constant(2026, 12, 3), 4, 5);
+
+        write_json(&store.current_path(), &max_state(u64::MAX));
+        let mut behind = YearLedger::empty(2026);
+        behind.last_flush_seq = 1;
+        write_json(&store.year_path(2026), &behind);
+        let pending = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: u64::MAX,
+            flushed_days: BTreeMap::from([(day.date.clone(), day.clone())]),
+            next_state: max_state(u64::MAX),
+        };
+        write_json(&store.pending_path(), &pending);
+        let current_before = file_bytes(&store.current_path());
+        let year_before = file_bytes(&store.year_path(2026));
+        let pending_before = file_bytes(&store.pending_path());
+        let err = store.recover_pending(&lock).unwrap_err();
+        assert!(err.to_string().contains("u64::MAX"), "{err}");
+        assert!(err.to_string().contains("behind"), "{err}");
+        assert_eq!(file_bytes(&store.current_path()), current_before);
+        assert_eq!(file_bytes(&store.year_path(2026)), year_before);
+        assert_eq!(file_bytes(&store.pending_path()), pending_before);
+
+        let mut caught_up = YearLedger::empty(2026);
+        caught_up.last_flush_seq = u64::MAX;
+        caught_up.days.insert(
+            day.date.clone(),
+            iface_bucket(Date::constant(2026, 12, 3), 1, 1),
+        );
+        write_json(&store.year_path(2026), &caught_up);
+        let year_done = file_bytes(&store.year_path(2026));
+        assert!(store.recover_pending(&lock).unwrap());
+        assert!(!store.pending_path().exists());
+        assert_eq!(file_bytes(&store.current_path()), current_before);
+        assert_eq!(file_bytes(&store.year_path(2026)), year_done);
+
+        let mut previous = max_state(u64::MAX - 1);
+        previous.active_day = Some(DayBucket::new(Date::constant(2026, 12, 2)));
+        write_json(&store.current_path(), &previous);
+        let mut fresh = YearLedger::empty(2026);
+        fresh.last_flush_seq = 0;
+        write_json(&store.year_path(2026), &fresh);
+        let advanced = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: u64::MAX,
+            flushed_days: BTreeMap::from([(day.date.clone(), day)]),
+            next_state: max_state(u64::MAX),
+        };
+        write_json(&store.pending_path(), &advanced);
+        assert!(store.recover_pending(&lock).unwrap());
+        assert!(!store.pending_path().exists());
+        assert_eq!(store.read_current().unwrap().unwrap().seq, u64::MAX);
+        assert_eq!(
+            store.read_year(2026).unwrap().unwrap().last_flush_seq,
+            u64::MAX
+        );
+        assert_eq!(
+            store.read_year(2026).unwrap().unwrap().days["2026-12-03"].interfaces["eth0"],
+            TrafficBytes::new(4, 5)
+        );
+        drop(lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_year_flush_validates_every_archive_before_writing() {
+        let dir = temp_dir("two-year");
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock = store.lock_exclusive().unwrap();
+        let dec31 = Date::constant(2026, 12, 31);
+        let jan1 = Date::constant(2027, 1, 1);
+        let mut corrupt = YearLedger::empty(2027);
+        corrupt.days.insert(
+            "2027-01-01".to_string(),
+            iface_bucket(Date::constant(2027, 1, 2), 9, 9),
+        );
+        write_json(&store.year_path(2027), &corrupt);
+        let corrupt_before = file_bytes(&store.year_path(2027));
+
+        let mut state = CurrentState::empty();
+        state.seq = 2;
+        state.active_day = Some(DayBucket::new(Date::constant(2027, 1, 2)));
+        let mut flushed = BTreeMap::new();
+        flushed.insert(dec31, iface_bucket(dec31, 1, 2));
+        flushed.insert(jan1, iface_bucket(jan1, 3, 4));
+        let err = store.commit(&lock, &flushed, &state).unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert!(file_bytes(&store.pending_path()).is_none());
+        assert!(file_bytes(&store.year_path(2026)).is_none());
+        assert!(file_bytes(&store.current_path()).is_none());
+        assert_eq!(file_bytes(&store.year_path(2027)), corrupt_before);
+
+        let pending = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: 2,
+            flushed_days: BTreeMap::from([
+                (dec31.to_string(), iface_bucket(dec31, 1, 2)),
+                (jan1.to_string(), iface_bucket(jan1, 3, 4)),
+            ]),
+            next_state: state,
+        };
+        write_json(&store.pending_path(), &pending);
+        let pending_before = file_bytes(&store.pending_path());
+        let err = store.recover_pending(&lock).unwrap_err();
+        assert!(err.to_string().contains("does not match"), "{err}");
+        assert_eq!(file_bytes(&store.pending_path()), pending_before);
+        assert!(file_bytes(&store.year_path(2026)).is_none());
+        assert_eq!(file_bytes(&store.year_path(2027)), corrupt_before);
+        drop(lock);
 
         let _ = fs::remove_dir_all(&dir);
     }

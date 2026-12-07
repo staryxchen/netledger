@@ -178,8 +178,9 @@ jobs:
     permissions:
       contents: read
     outputs:
-      head: ${{ steps.head.outputs.cov }}
-      base: ${{ steps.base.outputs.cov }}
+      head: ${{ steps.summarize.outputs.head }}
+      base: ${{ steps.summarize.outputs.base }}
+      files: ${{ steps.summarize.outputs.files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -194,26 +195,71 @@ jobs:
         with:
           tool: cargo-llvm-cov
           fallback: none
-      - id: head
+      - name: Measure head coverage
         run: |
           set -euo pipefail
-          pct=$(cargo llvm-cov --locked --summary-only --json | jq -r '.data[0].totals.lines.percent')
-          cov=$(awk -v p="$pct" 'BEGIN { printf "%.1f%%", p }')
-          test -n "$cov"
-          echo "cov=${cov}" >> "$GITHUB_OUTPUT"
+          # Keep the head formatter outside the worktree. The base checkout below replaces it.
+          cargo llvm-cov --locked --summary-only --json > "$RUNNER_TEMP/cov-head.json"
+          if [ -f scripts/coverage-file-table.sh ]; then
+            cp scripts/coverage-file-table.sh "$RUNNER_TEMP/coverage-file-table.sh"
+          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
-      - id: base
+      - name: Measure base coverage
         run: |
           set -euo pipefail
-          if [ -f Cargo.toml ]; then
-            pct=$(cargo llvm-cov --locked --summary-only --json | jq -r '.data[0].totals.lines.percent')
-            cov=$(awk -v p="$pct" 'BEGIN { printf "%.1f%%", p }')
-          else
-            cov="0.0%"
+          if [ ! -f "$RUNNER_TEMP/coverage-file-table.sh" ] && [ -f scripts/coverage-file-table.sh ]; then
+            cp scripts/coverage-file-table.sh "$RUNNER_TEMP/coverage-file-table.sh"
           fi
-          echo "cov=${cov}" >> "$GITHUB_OUTPUT"
+          if [ -f Cargo.toml ]; then
+            cargo llvm-cov --locked --summary-only --json > "$RUNNER_TEMP/cov-base.json"
+          else
+            printf '%s\n' '{"data":[{"files":[],"totals":{"lines":{"percent":0}}}]}' > "$RUNNER_TEMP/cov-base.json"
+          fi
+      - name: Publish coverage summary
+        id: summarize
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          out="${RUNNER_TEMP}/cov-summary"
+          bash "$RUNNER_TEMP/coverage-file-table.sh" \
+            "$RUNNER_TEMP/cov-head.json" \
+            "$RUNNER_TEMP/cov-base.json" \
+            "$GITHUB_WORKSPACE" \
+            "$out"
+          head_pct="$(cat "${out}/head.pct")"
+          base_pct="$(cat "${out}/base.pct")"
+          test -n "$head_pct"
+          test -n "$base_pct"
+          delta="$(awk -v h="$head_pct" -v b="$base_pct" 'BEGIN { gsub("%","",h); gsub("%","",b); printf "%+.1f%%", h-b }')"
+          {
+            printf '%s\n' '## Coverage'
+            printf '%s\n' ''
+            printf '%s\n' '| Commit | Lines |'
+            printf '%s\n' '| --- | --- |'
+            printf '| main `%s` | %s |\n' "${BASE_SHA:0:7}" "$base_pct"
+            printf '| head `%s` | %s |\n' "${HEAD_SHA:0:7}" "$head_pct"
+            printf '| Difference | %s |\n' "$delta"
+            printf '%s\n' ''
+            printf '%s\n' '<details>'
+            printf '%s\n' '<summary>Per-file line coverage (`src/*.rs`)</summary>'
+            printf '%s\n' ''
+            cat "${out}/table.md"
+            printf '%s\n' ''
+            printf '%s\n' '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+          delim="NLCOV_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+          {
+            printf 'head=%s\n' "$head_pct"
+            printf 'base=%s\n' "$base_pct"
+            printf 'files<<%s\n' "$delim"
+            cat "${out}/table.md"
+            printf '%s\n' "$delim"
+          } >> "$GITHUB_OUTPUT"
 
   coverage-comment:
     name: coverage-comment
@@ -230,30 +276,37 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD: ${{ needs.coverage.outputs.head }}
           BASE: ${{ needs.coverage.outputs.base }}
+          FILES: ${{ needs.coverage.outputs.files }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
-          delta=$(awk -v h="$HEAD" -v b="$BASE" 'BEGIN { gsub("%","",h); gsub("%","",b); printf "%+.1f%%", h-b }')
-          marker='<!-- netledger-coverage -->'
-          body=$(cat <<EOF
-          ${marker}
-          ## Coverage
-
-          | Commit | Lines |
-          | --- | --- |
-          | main \`${BASE_SHA:0:7}\` | ${BASE} |
-          | head \`${HEAD_SHA:0:7}\` | ${HEAD} |
-          | Difference | ${delta} |
-
-          Measured with \`cargo llvm-cov --locked --summary-only --json\`. A new push reruns the workflow and updates this comment.
-          EOF
-          )
-          body=$(printf '%s\n' "$body" | sed 's/^          //')
-          id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments?per_page=100" --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- netledger-coverage -->")))][0].id // empty')
+          export LC_ALL=C
+          delta="$(awk -v h="$HEAD" -v b="$BASE" 'BEGIN { gsub("%","",h); gsub("%","",b); printf "%+.1f%%", h-b }')"
+          body_file="${RUNNER_TEMP}/coverage-comment.md"
+          {
+            printf '%s\n' '<!-- netledger-coverage -->'
+            printf '%s\n' '## Coverage'
+            printf '%s\n' ''
+            printf '%s\n' '| Commit | Lines |'
+            printf '%s\n' '| --- | --- |'
+            printf '| main `%s` | %s |\n' "${BASE_SHA:0:7}" "$BASE"
+            printf '| head `%s` | %s |\n' "${HEAD_SHA:0:7}" "$HEAD"
+            printf '| Difference | %s |\n' "$delta"
+            printf '%s\n' ''
+            printf '%s\n' '<details>'
+            printf '%s\n' '<summary>Per-file line coverage (`src/*.rs`)</summary>'
+            printf '%s\n' ''
+            printf '%s\n' "$FILES"
+            printf '%s\n' ''
+            printf '%s\n' '</details>'
+            printf '%s\n' ''
+            printf '%s\n' 'Measured with `cargo llvm-cov --locked --summary-only --json`. A new push reruns the workflow and updates this comment.'
+          } > "$body_file"
+          id="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments?per_page=100" --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- netledger-coverage -->")))][0].id // empty')"
           if [ -n "$id" ]; then
-            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" --raw-field body="$body" >/dev/null
+            gh api --method PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" --raw-field body="$(cat "$body_file")" >/dev/null
           else
-            gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --raw-field body="$body" >/dev/null
+            gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --raw-field body="$(cat "$body_file")" >/dev/null
           fi
