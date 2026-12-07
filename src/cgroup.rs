@@ -139,6 +139,8 @@ pub struct CgroupRollup {
     pub id_to_slot: BTreeMap<u64, u16>,
     /// Units that dropped ids past [`MAX_IDS_PER_UNIT`] or the walk budget.
     pub truncated: BTreeMap<String, Truncation>,
+    /// Units whose fallback search hit [`MAX_RESOLVE_NODES`] and were left unresolved.
+    pub search_limited: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,9 +527,18 @@ pub fn rollup_units(tree: &dyn CgroupTree, units: &[&str]) -> Result<CgroupRollu
     }
 
     let mut resolved = Vec::with_capacity(units.len());
+    let mut search_limited = Vec::new();
     for (index, unit) in units.iter().enumerate() {
         let slot = u16::try_from(index).expect("unit index fits in u16 after the 32-unit cap");
-        resolved.push((slot, (*unit).to_string(), resolve_system_unit(tree, unit)?));
+        let found = match resolve_system_unit(tree, unit) {
+            Ok(found) => found,
+            Err(CgroupError::SearchLimit { .. }) => {
+                search_limited.push((*unit).to_string());
+                None
+            }
+            Err(err) => return Err(err),
+        };
+        resolved.push((slot, (*unit).to_string(), found));
     }
 
     let mut candidates = Vec::with_capacity(resolved.len());
@@ -617,6 +628,7 @@ pub fn rollup_units(tree: &dyn CgroupTree, units: &[&str]) -> Result<CgroupRollu
         units: rolled,
         id_to_slot,
         truncated,
+        search_limited,
     })
 }
 
@@ -1055,6 +1067,17 @@ mod tests {
             CgroupError::SearchLimit { limit, .. } => assert_eq!(limit, MAX_RESOLVE_NODES),
             other => panic!("expected search limit, got {other:?}"),
         }
+
+        crowded.insert("system.slice/live.service", 9_001).unwrap();
+        let rollup = rollup_units(&crowded, &["missing.service", "live.service"]).unwrap();
+        assert_eq!(rollup.units[0].unit, "missing.service");
+        assert_eq!(rollup.units[0].generation_id, None);
+        assert!(rollup.units[0].cgroup_ids.is_empty());
+        assert_eq!(rollup.units[1].unit, "live.service");
+        assert_eq!(rollup.units[1].generation_id, Some(9_001));
+        assert_eq!(rollup.units[1].cgroup_ids, vec![9_001]);
+        assert_eq!(rollup.id_to_slot.get(&9_001), Some(&1));
+        assert_eq!(rollup.search_limited, vec!["missing.service".to_string()]);
     }
 
     #[test]

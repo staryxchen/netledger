@@ -892,4 +892,38 @@ CapAmb:\t0000000000000000\n";
         assert!(notes.contains("btf="));
         assert!(report.render_text().contains("does not call bpf(2)"));
     }
+
+    #[test]
+    fn reports_error_when_services_units_exceeds_limit() {
+        let units = (0..=crate::cgroup::MAX_UNITS)
+            .map(|i| format!("\"u{i}.service\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let path = write_temp_config(
+            "too-many-units",
+            &format!(
+                r#"
+                [general]
+                data_dir = "/var/lib/netledger"
+                timezone = "UTC"
+
+                [[interfaces]]
+                name = "eth0"
+
+                [services]
+                enabled = true
+                units = [{units}]
+                "#
+            ),
+        );
+        let probe = MockProbe {
+            proc_ok: Ok(()),
+            existing_ifaces: HashSet::from(["eth0".to_string()]),
+            data_dir_status: DataDirStatus::Writable,
+        };
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+        assert!(!report.ok);
+        assert!(report.errors.iter().any(|err| err.contains("32")));
+    }
 }

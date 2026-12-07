@@ -1,10 +1,10 @@
 use std::fmt;
 use std::io;
 
-const PR_CAPBSET_READ: i32 = 23;
-const PR_CAPBSET_DROP: i32 = 24;
-const PR_CAP_AMBIENT: i32 = 47;
-const PR_CAP_AMBIENT_CLEAR_ALL: i32 = 4;
+const PR_CAPBSET_READ: std::ffi::c_int = 23;
+const PR_CAPBSET_DROP: std::ffi::c_int = 24;
+const PR_CAP_AMBIENT: std::ffi::c_int = 47;
+const PR_CAP_AMBIENT_CLEAR_ALL: std::ffi::c_ulong = 4;
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 const EINVAL: i32 = 22;
 const EPERM: i32 = 1;
@@ -23,14 +23,8 @@ struct CapUserData {
 }
 
 unsafe extern "C" {
-    fn prctl(
-        option: i32,
-        arg2: std::ffi::c_ulong,
-        arg3: std::ffi::c_ulong,
-        arg4: std::ffi::c_ulong,
-        arg5: std::ffi::c_ulong,
-    ) -> i32;
-    fn capset(header: *mut CapUserHeader, data: *mut CapUserData) -> i32;
+    fn prctl(option: std::ffi::c_int, ...) -> std::ffi::c_int;
+    fn capset(header: *mut CapUserHeader, data: *mut CapUserData) -> std::ffi::c_int;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,9 +57,10 @@ pub trait CapabilitySyscalls {
 
 /// Drop every capability when service attribution is off.
 ///
-/// Ambient clear and bounding-set drops need `CAP_SETPCAP`. They run before the
-/// zero `capset`, which removes that capability. An enabled collector calls none
-/// of them.
+/// Bounding-set drops need `CAP_SETPCAP`, so they run before the zero `capset`
+/// removes that capability. Clearing ambient capabilities and zeroing
+/// `effective`/`permitted`/`inheritable` fail closed on error. An enabled
+/// collector calls none of them.
 pub fn apply_capability_policy(
     enabled: bool,
     sys: &mut dyn CapabilitySyscalls,
@@ -82,31 +77,48 @@ pub fn apply_capability_policy(
     Ok(())
 }
 
+fn check_clear_ambient(rc: std::ffi::c_int, err: io::Error) -> Result<(), CapsError> {
+    if rc == 0 {
+        return Ok(());
+    }
+    Err(CapsError::new(format!(
+        "prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL) failed: {err}"
+    )))
+}
+
+fn check_capset_zero(rc: std::ffi::c_int, err: io::Error) -> Result<(), CapsError> {
+    if rc == 0 {
+        return Ok(());
+    }
+    Err(CapsError::new(format!("capset failed: {err}")))
+}
+
+fn check_drop_bounding(cap: u32, rc: std::ffi::c_int, err: io::Error) -> Result<(), CapsError> {
+    if rc == 0 || err.raw_os_error() == Some(EPERM) {
+        return Ok(());
+    }
+    Err(CapsError::new(format!(
+        "prctl(PR_CAPBSET_DROP, {cap}) failed: {err}"
+    )))
+}
+
 #[derive(Debug, Default)]
 pub struct LinuxCaps;
 
 impl CapabilitySyscalls for LinuxCaps {
     fn clear_ambient(&mut self) -> Result<(), CapsError> {
-        // SAFETY: PR_CAP_AMBIENT_CLEAR_ALL takes no pointer. The remaining args are unused.
+        // SAFETY: variadic `prctl` receives four `c_ulong` arguments; `PR_CAP_AMBIENT_CLEAR_ALL`
+        // takes no pointers.
         let rc = unsafe {
             prctl(
                 PR_CAP_AMBIENT,
-                PR_CAP_AMBIENT_CLEAR_ALL as std::ffi::c_ulong,
-                0,
-                0,
-                0,
+                PR_CAP_AMBIENT_CLEAR_ALL,
+                0 as std::ffi::c_ulong,
+                0 as std::ffi::c_ulong,
+                0 as std::ffi::c_ulong,
             )
         };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(EPERM) {
-                return Ok(());
-            }
-            return Err(CapsError::new(format!(
-                "prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL) failed: {err}"
-            )));
-        }
-        Ok(())
+        check_clear_ambient(rc, io::Error::last_os_error())
     }
 
     fn capset_zero(&mut self) -> Result<(), CapsError> {
@@ -129,21 +141,23 @@ impl CapabilitySyscalls for LinuxCaps {
         // SAFETY: header and data are valid, aligned, and live for the call.
         // Version 3 takes two data records. Both are zero.
         let rc = unsafe { capset(&mut header, data.as_mut_ptr()) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(EPERM) {
-                return Ok(());
-            }
-            return Err(CapsError::new(format!("capset failed: {err}")));
-        }
-        Ok(())
+        check_capset_zero(rc, io::Error::last_os_error())
     }
 
     fn last_cap(&mut self) -> Result<u32, CapsError> {
         let mut last = None;
         for cap in 0..256u32 {
-            // SAFETY: PR_CAPBSET_READ reads one capability index and writes nothing.
-            let rc = unsafe { prctl(PR_CAPBSET_READ, cap as std::ffi::c_ulong, 0, 0, 0) };
+            // SAFETY: variadic `prctl` receives four `c_ulong` arguments; `PR_CAPBSET_READ`
+            // reads one capability index and writes nothing.
+            let rc = unsafe {
+                prctl(
+                    PR_CAPBSET_READ,
+                    cap as std::ffi::c_ulong,
+                    0 as std::ffi::c_ulong,
+                    0 as std::ffi::c_ulong,
+                    0 as std::ffi::c_ulong,
+                )
+            };
             if rc < 0 {
                 let err = io::Error::last_os_error();
                 if err.raw_os_error() == Some(EINVAL) {
@@ -159,18 +173,18 @@ impl CapabilitySyscalls for LinuxCaps {
     }
 
     fn drop_bounding(&mut self, cap: u32) -> Result<(), CapsError> {
-        // SAFETY: PR_CAPBSET_DROP takes a capability index and no pointer.
-        let rc = unsafe { prctl(PR_CAPBSET_DROP, cap as std::ffi::c_ulong, 0, 0, 0) };
-        if rc != 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(EPERM) {
-                return Ok(());
-            }
-            return Err(CapsError::new(format!(
-                "prctl(PR_CAPBSET_DROP, {cap}) failed: {err}"
-            )));
-        }
-        Ok(())
+        // SAFETY: variadic `prctl` receives four `c_ulong` arguments; `PR_CAPBSET_DROP`
+        // takes a capability index and no pointers.
+        let rc = unsafe {
+            prctl(
+                PR_CAPBSET_DROP,
+                cap as std::ffi::c_ulong,
+                0 as std::ffi::c_ulong,
+                0 as std::ffi::c_ulong,
+                0 as std::ffi::c_ulong,
+            )
+        };
+        check_drop_bounding(cap, rc, io::Error::last_os_error())
     }
 }
 
@@ -258,5 +272,21 @@ mod tests {
         let last = caps.last_cap().unwrap();
         assert!(last >= 8);
         assert!(last < 64);
+    }
+
+    #[test]
+    fn clear_ambient_and_capset_fail_closed_on_eperm_while_bounding_drop_allows_it() {
+        let eperm = || io::Error::from_raw_os_error(EPERM);
+        let einval = || io::Error::from_raw_os_error(EINVAL);
+
+        assert!(check_clear_ambient(0, eperm()).is_ok());
+        assert!(check_clear_ambient(-1, eperm()).is_err());
+
+        assert!(check_capset_zero(0, eperm()).is_ok());
+        assert!(check_capset_zero(-1, eperm()).is_err());
+
+        assert!(check_drop_bounding(0, 0, einval()).is_ok());
+        assert!(check_drop_bounding(0, -1, eperm()).is_ok());
+        assert!(check_drop_bounding(0, -1, einval()).is_err());
     }
 }
