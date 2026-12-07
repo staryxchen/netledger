@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Optional real-host smoke for the eBPF collector. Not part of default CI.
+# Real-host smoke for the eBPF collector. ci.yml, nightly.yml, and release.yml
+# run this script in the ebpf-smoke job. --self-test is the offline check.
 # Requires root, or CAP_BPF + CAP_PERFMON + CAP_NET_ADMIN, plus python3.
-# The BPF half also needs bpftool, tc, systemd-run, a cgroup v2 mount, and a
-# binary built by scripts/build-release.sh --ebpf. Loopback is not a valid NIC.
+# systemctl and systemd-run also need root and a running systemd.
+# The BPF half also needs bpftool, tc, a cgroup v2 mount, and a binary built
+# by scripts/build-release.sh --ebpf. Loopback is not a valid NIC.
 set -euo pipefail
 
 if [[ "${1:-}" == "--self-test" ]]; then
@@ -15,11 +17,11 @@ else
   self_test=0
 fi
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+caller_pwd="$(pwd -P)"
 if ((self_test == 0)); then
   case "$1" in
     /*) bin_path="$1" ;;
-    *) bin_path="${repo_root}/$1" ;;
+    *) bin_path="${caller_pwd}/$1" ;;
   esac
   if [[ ! -x "$bin_path" ]]; then
     echo "error: netledger binary is missing or not executable: ${bin_path}" >&2

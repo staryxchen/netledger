@@ -37,14 +37,21 @@ jobs:
           tool: cargo-audit
           fallback: none
       - run: cargo fmt --check
+      - name: Check BPF crate formatting
+        run: cargo fmt --check --manifest-path netledger-ebpf/Cargo.toml
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo-audit audit
+      - run: cargo-audit audit -f netledger-ebpf/Cargo.lock
       - run: for f in scripts/*.sh; do bash -n "$f"; done
       - env:
           NETLEDGER_VERSION: ${{ github.ref_name }}
           NETLEDGER_COMMIT: ${{ github.sha }}
         run: ./scripts/build-release.sh --ebpf --smoke dist
+      - name: Clippy with ebpf feature
+        env:
+          NETLEDGER_BPF_ELF: target/bpfel-unknown-none/release/netledger-ebpf
+        run: cargo clippy --all-targets --locked --features ebpf -- -D warnings
       - name: Verify embedded eBPF
         run: ./scripts/verify-ebpf-embed.sh dist target/bpfel-unknown-none/release/netledger-ebpf
       - run: ./scripts/verify-e2e.sh dist/netledger-linux-amd64

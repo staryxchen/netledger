@@ -67,8 +67,8 @@ netledger collect
 netledger collect --quiet
 ```
 
-- 每 60 秒把主网卡计数写入数据文件。`services.enabled = true` 且 BPF 已挂上时，同一次写入服务计数。
-- `services.enabled = false` 时，进程先放弃全部 capabilities，只采主网卡。主进程的 `CapEff`、`CapPrm`、`CapAmb`、`CapInh` 为空。
+- 每 60 秒把已配置的全部 `[[interfaces]]` 计数写入数据文件。`services.enabled = true` 且 BPF 已挂上时，同一次写入主网卡上的服务计数。
+- `services.enabled = false` 时，进程先放弃全部 capabilities，只统计已配置网卡，不加载 eBPF。主进程的 `CapEff`、`CapPrm`、`CapAmb`、`CapInh` 为空。
 - 修改 `enabled` 或 `units` 后执行 `systemctl restart netledger.service`。没有 reload。
 - 收到 `SIGTERM` 时先写完当前增量，再退出。`netledger.service` 用这个信号代替关机补采。
 - 打开归属后，`collect-health.json` 的 `bpf` 应为 `ok`。部署、能力字段和真机冒烟见 [部署指南](deploy.md)。
