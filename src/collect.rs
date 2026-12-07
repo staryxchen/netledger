@@ -2235,6 +2235,62 @@ mod tests {
     }
 
     #[test]
+    fn socket_unit_watch_paths_follow_generation_beside_a_service() {
+        let dir = temp_dir("socket-paths");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+
+            [services]
+            enabled = true
+            units = ["ssh.socket", "haproxy.service"]
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let mut live = crate::cgroup::MemoryCgroupTree::default();
+        live.insert("system.slice/ssh.socket", 20).unwrap();
+        live.insert("system.slice/ssh.socket/child", 21).unwrap();
+        live.insert("system.slice/haproxy.service", 30).unwrap();
+        let rollup = service_rollup(&cfg, &live).unwrap();
+        assert_eq!(rollup.units[0].cgroup_ids, vec![20, 21]);
+        let paths = cgroup_watch_paths(Some(&rollup));
+        let socket = PathBuf::from("/sys/fs/cgroup/system.slice/ssh.socket");
+        let service = PathBuf::from("/sys/fs/cgroup/system.slice/haproxy.service");
+        assert_eq!(paths.get(&socket).copied(), Some(Some(20)));
+        assert_eq!(paths.get(&service).copied(), Some(Some(30)));
+        assert!(!paths.keys().any(|path| path.ends_with("child")));
+
+        let mut recreated = crate::cgroup::MemoryCgroupTree::default();
+        recreated.insert("system.slice/ssh.socket", 22).unwrap();
+        recreated
+            .insert("system.slice/haproxy.service", 30)
+            .unwrap();
+        let next_paths = cgroup_watch_paths(Some(&service_rollup(&cfg, &recreated).unwrap()));
+        let (remove, add) = watch_diff(&paths, &next_paths);
+        assert_eq!(remove, vec![socket.clone()]);
+        assert_eq!(add, vec![socket.clone()]);
+        assert_eq!(next_paths.get(&service).copied(), Some(Some(30)));
+
+        let mut gone = crate::cgroup::MemoryCgroupTree::default();
+        gone.insert("system.slice/haproxy.service", 30).unwrap();
+        let gone_rollup = service_rollup(&cfg, &gone).unwrap();
+        assert_eq!(gone_rollup.units[0].generation_id, None);
+        assert_eq!(gone_rollup.units[1].generation_id, Some(30));
+        let gone_paths = cgroup_watch_paths(Some(&gone_rollup));
+        let (remove, add) = watch_diff(&next_paths, &gone_paths);
+        assert!(!gone_paths.contains_key(&socket));
+        assert_eq!(remove, vec![socket]);
+        assert!(add.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn destroyed_unit_flushes_the_live_map_total() {
         let mut tracked = vec![Tracked {
             slot: 0,

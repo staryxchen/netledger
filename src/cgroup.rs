@@ -1,9 +1,9 @@
-//! User-space cgroup v2 identity for systemd service attribution.
+//! User-space cgroup v2 identity for systemd unit attribution.
 //!
 //! Cgroup ids are parsed from `name_to_handle_at` file-handle bytes. This module never calls
 //! `open_by_handle_at` (that needs `CAP_DAC_READ_SEARCH`; the id is already in the handle) and
-//! never calls `systemctl`. The ledger key stays the configured `*.service` string.
-//! `generation_id` is the unit directory id, not a descendant id.
+//! never calls `systemctl`. The ledger key stays the configured `*.service` or `*.socket`
+//! string, one directory each. `generation_id` is that directory's id, not a descendant id.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -56,12 +56,12 @@ impl fmt::Display for CgroupError {
         match self {
             Self::InvalidHandle(msg) => write!(f, "invalid cgroup file handle: {msg}"),
             Self::InvalidPath(msg) => write!(f, "invalid cgroup path: {msg}"),
-            Self::InvalidUnit(unit) => write!(f, "invalid systemd service unit '{unit}'"),
+            Self::InvalidUnit(unit) => write!(f, "invalid systemd unit '{unit}'"),
             Self::DuplicateUnit(unit) => write!(f, "duplicate systemd unit '{unit}'"),
             Self::TooManyUnits { found, limit } => {
                 write!(
                     f,
-                    "at most {limit} service units are supported, found {found}"
+                    "at most {limit} systemd units are supported, found {found}"
                 )
             }
             Self::SearchLimit { visited, limit } => {
@@ -87,11 +87,11 @@ pub struct NormalizedCgroupPath {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CgroupPathClass {
-    /// Exactly `system.slice/<unit>.service`.
+    /// Exactly `system.slice/<unit>` for a `*.service` or `*.socket` unit.
     SystemUnit {
         unit: String,
     },
-    /// A descendant of `system.slice/<unit>.service` (scope, delegated child, nested unit).
+    /// A descendant of that unit directory (scope, delegated child, nested unit).
     SystemUnitDescendant {
         unit: String,
     },
@@ -102,7 +102,7 @@ pub enum CgroupPathClass {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedUnit {
-    /// Ledger key: the configured `*.service` string, never a `user@` rewrite.
+    /// Ledger key: the configured `*.service` or `*.socket` string, never a `user@` rewrite.
     pub unit: String,
     pub rel_path: String,
     pub cgroup_id: u64,
@@ -240,10 +240,15 @@ pub fn check_unit_limit(count: usize) -> Result<(), CgroupError> {
     }
 }
 
-/// Same character rules as config validation for `services.units`.
+/// Suffixes accepted in `services.units`. Each name is one cgroup directory.
+const TRACKED_UNIT_SUFFIXES: [&str; 2] = [".service", ".socket"];
+
+/// `services.units` entry: `*.service` or `*.socket` with a non-empty stem.
+///
+/// Rejects an empty stem (`.service`, `.socket`), `/`, `..`, a non-graphic byte, and any other
+/// suffix. Config validation calls this function.
 pub fn validate_unit_name(unit: &str) -> Result<(), CgroupError> {
-    if !unit.ends_with(".service")
-        || unit.len() <= ".service".len()
+    if tracked_unit_suffix(unit).is_none()
         || unit.contains('/')
         || unit.contains("..")
         || !unit.bytes().all(|b| b.is_ascii_graphic())
@@ -251,6 +256,12 @@ pub fn validate_unit_name(unit: &str) -> Result<(), CgroupError> {
         return Err(CgroupError::InvalidUnit(unit.to_string()));
     }
     Ok(())
+}
+
+fn tracked_unit_suffix(name: &str) -> Option<&'static str> {
+    TRACKED_UNIT_SUFFIXES
+        .into_iter()
+        .find(|suffix| name.ends_with(suffix) && name.len() > suffix.len())
 }
 
 /// Parse a cgroup id from the bytes `name_to_handle_at` writes into `struct file_handle`.
@@ -368,9 +379,7 @@ fn classify_components(components: &[String]) -> CgroupPathClass {
     if components.first().map(String::as_str) == Some("user.slice") {
         return CgroupPathClass::UserSlice;
     }
-    if components.len() >= 2
-        && components[0] == "system.slice"
-        && is_service_component(&components[1])
+    if components.len() >= 2 && components[0] == "system.slice" && is_unit_component(&components[1])
     {
         let unit = components[1].clone();
         if components.len() == 2 {
@@ -381,8 +390,8 @@ fn classify_components(components: &[String]) -> CgroupPathClass {
     CgroupPathClass::Other
 }
 
-fn is_service_component(name: &str) -> bool {
-    name.ends_with(".service") && name.len() > ".service".len() && !name.contains("..")
+fn is_unit_component(name: &str) -> bool {
+    tracked_unit_suffix(name).is_some() && !name.contains("..")
 }
 
 pub fn system_unit_rel_path(unit: &str) -> Result<String, CgroupError> {
@@ -1335,6 +1344,214 @@ mod tests {
         assert!(gone.slots.is_empty());
         assert_eq!(gone.samples[0].generation_id, 10);
         assert_eq!(gone.samples[0].rx_bytes, 400);
+    }
+
+    #[test]
+    fn validate_unit_name_accepts_service_and_socket() {
+        for unit in [
+            "ssh.socket",
+            "ssh.service",
+            "a.socket",
+            "edge-proxy.service",
+            "ssh@.socket",
+            "user@1000.service",
+            "foo.socket.service",
+        ] {
+            assert!(validate_unit_name(unit).is_ok(), "{unit}");
+        }
+    }
+
+    #[test]
+    fn validate_unit_name_rejects_empty_stem_unknown_suffix_and_separators() {
+        for unit in [
+            "",
+            ".socket",
+            ".service",
+            "ssh",
+            "socket",
+            "ssh.sock",
+            "ssh.SOCKET",
+            "ssh.scope",
+            "ssh.slice",
+            "ssh.mount",
+            "ssh.target",
+            "ssh.timer",
+            "ssh.path",
+            "system.slice/ssh.socket",
+            "ssh/socket.service",
+            "..socket",
+            "foo..socket",
+            "ssh..service",
+            "ssh.socket/extra",
+            "ssh.socket ",
+            "ssh .socket",
+            "ssh.socket\n",
+            "ssh中.socket",
+        ] {
+            let err = validate_unit_name(unit).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid systemd unit"),
+                "{unit}: {err}"
+            );
+        }
+        assert_eq!(
+            rollup_units(&MemoryCgroupTree::default(), &["ssh.socket", "ssh.socket"]).unwrap_err(),
+            CgroupError::DuplicateUnit("ssh.socket".to_string())
+        );
+    }
+
+    #[test]
+    fn classifies_socket_directories_beside_service_directories() {
+        let socket = normalize_cgroup_path("/sys/fs/cgroup/system.slice/./ssh.socket/").unwrap();
+        assert_eq!(socket.rel, "system.slice/ssh.socket");
+        assert_eq!(
+            socket.class,
+            CgroupPathClass::SystemUnit {
+                unit: "ssh.socket".to_string()
+            }
+        );
+
+        let child = normalize_cgroup_path("system.slice/ssh.socket/child.scope").unwrap();
+        assert_eq!(
+            child.class,
+            CgroupPathClass::SystemUnitDescendant {
+                unit: "ssh.socket".to_string()
+            }
+        );
+
+        let service = normalize_cgroup_path("system.slice/haproxy.service").unwrap();
+        assert_eq!(
+            service.class,
+            CgroupPathClass::SystemUnit {
+                unit: "haproxy.service".to_string()
+            }
+        );
+        assert_eq!(
+            normalize_cgroup_path("system.slice/foo.scope")
+                .unwrap()
+                .class,
+            CgroupPathClass::Other
+        );
+        assert_eq!(
+            normalize_cgroup_path("system.slice/foo..socket")
+                .unwrap()
+                .class,
+            CgroupPathClass::Other
+        );
+    }
+
+    #[test]
+    fn rollup_keeps_sibling_socket_and_service_as_separate_rows() {
+        let both = tree(&[
+            ("system.slice/ssh.service", 10),
+            ("system.slice/ssh.service/worker.scope", 11),
+            ("system.slice/ssh.socket", 20),
+            ("system.slice/ssh.socket/child", 21),
+            ("system.slice/haproxy.service", 30),
+            ("custom.slice/ssh.socket", 99),
+        ]);
+        let rollup =
+            rollup_units(&both, &["ssh.service", "ssh.socket", "haproxy.service"]).unwrap();
+        assert_eq!(rollup.units[0].unit, "ssh.service");
+        assert_eq!(rollup.units[0].generation_id, Some(10));
+        assert_eq!(
+            rollup.units[0].rel_path.as_deref(),
+            Some("system.slice/ssh.service")
+        );
+        assert_eq!(rollup.units[0].cgroup_ids, vec![10, 11]);
+        assert_eq!(rollup.units[1].unit, "ssh.socket");
+        assert_eq!(rollup.units[1].generation_id, Some(20));
+        assert_eq!(
+            rollup.units[1].rel_path.as_deref(),
+            Some("system.slice/ssh.socket")
+        );
+        assert_eq!(rollup.units[1].cgroup_ids, vec![20, 21]);
+        assert_eq!(rollup.units[2].cgroup_ids, vec![30]);
+        assert_eq!(rollup.id_to_slot[&20], 1);
+        assert_eq!(rollup.id_to_slot[&10], 0);
+        assert!(!rollup.id_to_slot.contains_key(&99));
+
+        let service_only = rollup_units(&both, &["ssh.service"]).unwrap();
+        assert_eq!(service_only.units[0].cgroup_ids, vec![10, 11]);
+        assert!(!service_only.id_to_slot.contains_key(&20));
+        let socket_only = rollup_units(&both, &["ssh.socket"]).unwrap();
+        assert_eq!(socket_only.units[0].cgroup_ids, vec![20, 21]);
+        assert!(!socket_only.id_to_slot.contains_key(&10));
+
+        let nested = tree(&[
+            ("system.slice/app.service", 1),
+            ("system.slice/app.service/helper.socket", 2),
+            ("system.slice/app.service/helper.socket/inner", 3),
+        ]);
+        let owned = rollup_units(&nested, &["app.service", "helper.socket"]).unwrap();
+        assert_eq!(owned.units[0].cgroup_ids, vec![1]);
+        assert_eq!(owned.units[1].generation_id, Some(2));
+        assert_eq!(
+            owned.units[1].rel_path.as_deref(),
+            Some("system.slice/app.service/helper.socket")
+        );
+        assert_eq!(owned.units[1].cgroup_ids, vec![2, 3]);
+        let parent_only = rollup_units(&nested, &["app.service"]).unwrap();
+        assert_eq!(parent_only.units[0].cgroup_ids, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn socket_unit_recreation_and_disappearance_follow_generation_id() {
+        let live = tree(&[
+            ("system.slice/ssh.socket", 30),
+            ("system.slice/ssh.service", 40),
+        ]);
+        let rollup = rollup_units(&live, &["ssh.socket", "ssh.service"]).unwrap();
+        assert_eq!(rollup.units[0].generation_id, Some(30));
+        assert_eq!(rollup.units[1].generation_id, Some(40));
+
+        let service_only = tree(&[("system.slice/ssh.service", 40)]);
+        let gone = rollup_units(&service_only, &["ssh.socket", "ssh.service"]).unwrap();
+        assert_eq!(gone.units[0].unit, "ssh.socket");
+        assert_eq!(gone.units[0].generation_id, None);
+        assert!(gone.units[0].cgroup_ids.is_empty());
+        assert_eq!(gone.units[0].rel_path, None);
+        assert_eq!(gone.units[1].generation_id, Some(40));
+        assert_eq!(gone.units[1].cgroup_ids, vec![40]);
+
+        let recreated = tree(&[
+            ("system.slice/ssh.socket", 31),
+            ("system.slice/ssh.service", 40),
+        ]);
+        let again = rollup_units(&recreated, &["ssh.socket", "ssh.service"]).unwrap();
+        assert_eq!(again.units[0].generation_id, Some(31));
+        assert_eq!(again.units[0].cgroup_ids, vec![31]);
+        assert_eq!(again.units[1].generation_id, Some(40));
+
+        let previous = [UnitSlot {
+            unit: "ssh.socket".to_string(),
+            generation_id: 30,
+            rx_bytes: 100,
+            tx_bytes: 8,
+        }];
+        let observed = [UnitSlot {
+            unit: "ssh.socket".to_string(),
+            generation_id: 31,
+            rx_bytes: 140,
+            tx_bytes: 9,
+        }];
+        let planned = flush_then_reset(&previous, &observed).unwrap();
+        assert_eq!(
+            planned.samples[0].entity,
+            EntityKey::Service("ssh.socket".to_string())
+        );
+        assert_eq!(planned.samples[0].generation_id, 30);
+        assert_eq!(planned.samples[0].rx_bytes, 140);
+        assert_eq!(planned.slots[0].generation_id, 31);
+        assert_eq!(planned.slots[0].rx_bytes, 0);
+        assert_eq!(planned.slots[0].tx_bytes, 0);
+
+        let dropped = flush_then_reset(&previous, &[]).unwrap();
+        assert!(dropped.slots.is_empty());
+        assert_eq!(dropped.samples.len(), 1);
+        assert_eq!(dropped.samples[0].generation_id, 30);
+        assert_eq!(dropped.samples[0].rx_bytes, 100);
+        assert_eq!(dropped.samples[0].tx_bytes, 8);
     }
 
     #[test]

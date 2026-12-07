@@ -97,7 +97,7 @@ pid="$(systemctl show -p MainPID --value netledger.service)"
 grep -E '^(CapInh|CapPrm|CapEff|CapAmb):' "/proc/${pid}/status"
 ```
 
-打开服务归属时，把 `enabled` 改成 `true` 并写上要统计的 unit（例如 `edge-proxy.service`、`app.service`），然后执行 `systemctl restart netledger.service`。没有 reload。重启后 `bpf` 应为 `ok`，`netledger status` 在主网卡表后面给出各服务与 `unattributed`。挂载失败时 `bpf` 为 `degraded`，进程继续只统计已配置网卡，不会因为挂载失败而退出。
+打开服务归属时，把 `enabled` 改成 `true` 并写上要统计的 unit（例如 `edge-proxy.service`、`app.service`；Ubuntu 24.04 上 ssh 的流量在 `ssh.socket`，与 `ssh.service` 各占一行），然后执行 `systemctl restart netledger.service`。没有 reload。重启后 `bpf` 应为 `ok`，`netledger status` 在主网卡表后面给出各 unit 与 `unattributed`。挂载失败时 `bpf` 为 `degraded`，进程继续只统计已配置网卡，不会因为挂载失败而退出。
 
 > [!NOTE]
 > `netledger status` 与 `netledger history` 为无锁只读操作，只要 `/var/lib/netledger` 保持 `0755`（单元内已设置 `StateDirectoryMode=0755` 与 `UMask=0022`），普通用户与巡检脚本均可零特权直接查询。

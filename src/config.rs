@@ -34,6 +34,7 @@ pub struct InterfaceConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ServicesConfig {
     pub enabled: bool,
+    /// `*.service` or `*.socket`, one cgroup directory each.
     pub units: Vec<String>,
 }
 
@@ -242,17 +243,8 @@ fn validate_interface_name(name: &str) -> Result<(), ConfigError> {
 }
 
 fn validate_service_unit(unit: &str) -> Result<(), ConfigError> {
-    if !unit.ends_with(".service")
-        || unit.len() <= ".service".len()
-        || unit.contains('/')
-        || unit.contains("..")
-        || !unit.bytes().all(|b| b.is_ascii_graphic())
-    {
-        return Err(ConfigError::Validation(format!(
-            "invalid systemd service unit '{unit}' in services.units"
-        )));
-    }
-    Ok(())
+    crate::cgroup::validate_unit_name(unit)
+        .map_err(|err| ConfigError::Validation(format!("{err} in services.units")))
 }
 
 #[cfg(test)]
@@ -509,6 +501,49 @@ mod tests {
             ))
             .unwrap_err();
             assert!(err.to_string().contains("32"));
+        }
+    }
+
+    #[test]
+    fn accepts_socket_units_beside_services_and_rejects_invalid_names() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [[interfaces]]
+            name = "eth0"
+
+            [services]
+            enabled = true
+            units = ["haproxy.service", "ssh.socket"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.services.units, ["haproxy.service", "ssh.socket"]);
+
+        for unit in [
+            ".socket",
+            ".service",
+            "ssh",
+            "ssh.scope",
+            "system.slice/ssh.socket",
+            "foo..socket",
+            "ssh.socket ",
+        ] {
+            let err = Config::from_toml_str(&format!(
+                r#"
+                [[interfaces]]
+                name = "eth0"
+
+                [services]
+                enabled = true
+                units = ["{unit}"]
+                "#
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("invalid systemd unit")
+                    && err.to_string().contains("services.units"),
+                "{unit}: {err}"
+            );
         }
     }
 }
