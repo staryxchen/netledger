@@ -77,7 +77,7 @@ su -s /bin/sh netledger -c '/usr/local/bin/netledger check-config'
 - `AmbientCapabilities` 与 `CapabilityBoundingSet` 只有 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`。
 - `NoNewPrivileges=yes`，`ProtectControlGroups=no`，`MemoryDenyWriteExecute=yes`。
 - `RestrictAddressFamilies=AF_NETLINK`。出口 clsact 要通过 netlink 安装；不放行 `AF_INET` 与 `AF_INET6`，进程不监听、不对外连接。
-- 资源限额为 `MemoryHigh=32M`、`MemoryMax=64M`、`CPUQuota=10%`。
+- 资源限额为 `MemoryHigh=32M`、`MemoryMax=64M`、`CPUQuota=10%`、`LimitMEMLOCK=8M`。Linux 5.10 把 BPF 内存记在 `RLIMIT_MEMLOCK`，非 root 默认 64 KiB 会让加载失败；限额保持 8 MiB，不用无限。5.11 起 BPF 内存改记 memcg。
 - `KillSignal=SIGTERM`，`TimeoutStopSec=15`。收到 `SIGTERM` 后先把当前增量写完再退出。
 
 安装并启用：

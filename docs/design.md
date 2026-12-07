@@ -22,8 +22,8 @@
 
 - **决策**：周期采样只由一直运行的 `netledger.service` 执行，不再使用 `systemd timer`，也不再单独设置关机前补采单元。网卡与服务在同一次采样中写入，共用一把 `flock` 和一个 `seq`。手动 `netledger sample` 仍是单次采样，不进入常驻循环。
 - **原因与取舍**：Phase 2 的 eBPF 程序必须留在内核里，cgroup 创建或销毁时计数也要跟着更新。timer 拉起的进程一旦退出，这些挂载就消失，所以改成常驻服务。是否统计服务、以及是否放弃能力，都在启动时决定；能力一旦清空，这个进程就不能再把程序挂进内核，运行中也不重新读取配置。正常关机时，常驻进程会先把未落盘的增量写完再退出，因此不再依赖单独的补采单元。采样间隔仍是 60 秒。
-- **接受的代价**：常驻进程持续占用少量内存与 CPU（systemd 限额为 `MemoryHigh=32M`、`MemoryMax=64M`、`CPUQuota=10%`）。硬断电会丢掉最后一段尚未写盘的流量；进程崩溃时，eBPF map 里的服务累计值也会丢掉。网卡计数在 `/proc/net/dev`，下次采样可以接上。仍不做亚秒级实时速率，留给 Phase 3 的独立命令。
-- **重估条件**：若这台机器的内存或 CPU 配额不够，只调整这一个单元的限额，不把周期采样再拆成多个单元。
+- **接受的代价**：常驻进程持续占用少量内存与 CPU（systemd 限额为 `MemoryHigh=32M`、`MemoryMax=64M`、`CPUQuota=10%`、`LimitMEMLOCK=8M`）。`LimitMEMLOCK` 保持有界，不用 `infinity`：Linux 5.10 把 BPF 内存记在 `RLIMIT_MEMLOCK`，非 root 默认 64 KiB 会让加载失败；5.11 起改记 memcg，这一限额仍然不放成无限。硬断电会丢掉最后一段尚未写盘的流量；进程崩溃时，eBPF map 里的服务累计值也会丢掉。网卡计数在 `/proc/net/dev`，下次采样可以接上。仍不做亚秒级实时速率，留给 Phase 3 的独立命令。
+- **重估条件**：若这台机器的内存、CPU 或 5.10 上的锁页配额不够，只调整这一个单元的限额，不把周期采样再拆成多个单元。
 
 ## ADR-4 采用纯 Rust 两层 JSON 与 POSIX 原子替换，不引入 SQLite
 
@@ -45,10 +45,11 @@
   - `netledger.service` 的 bounding set 只有 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`。单元只放行 `AF_NETLINK`，不放行 `AF_INET` 与 `AF_INET6`。
   - `services.enabled = false` 时，进程读完配置就清空 ambient、effective、permitted、inheritable；持有 `CAP_SETPCAP` 时同时清空 bounding。`netledger.service` 不授予 `CAP_SETPCAP`。配合 `NoNewPrivileges=yes`，这些能力无法再恢复。之后不能加载 eBPF，只读 `/proc/net/dev`。
   - `services.enabled = true` 时保留上述三项，用来把计数程序挂进内核。
+  - `netledger.service` 设置有界 `LimitMEMLOCK=8M`，不使用 `infinity`，也不提高主机默认的 memlock。
   - `status`、`history`、`check-config`、`sample` 不持有这些能力，也不调用 `bpf(2)`。
-- **原因与取舍**：`netledger` 会长期在公网 VPS 上自行运行，因此高权限只给常驻采集进程。把程序挂到 cgroup 上，以及在主网卡出口挂上 clsact，都需要 `CAP_NET_ADMIN`。只给 `CAP_BPF` 和 `CAP_PERFMON` 完成不了这些挂载。clsact 的 qdisc 操作走 netlink，所以单元必须放行 `AF_NETLINK`；`RestrictAddressFamilies=none` 会让这次套接字创建失败，出口挂载一直停在 degraded。关闭服务统计后，进程清掉 ambient、effective、permitted 与 inheritable。查询命令只读数据文件，不需要这些能力。
-- **接受的代价**：采集进程比只读查询多持有 `CAP_NET_ADMIN`。关闭服务统计后，可用能力被清空；没有 `CAP_SETPCAP` 时 bounding 可能仍保留单元里的三项，但进程不能再使用。
-- **重估条件**：只有目标机器不能用 systemd 限制进程能力时，再另找办法收紧权限。
+- **原因与取舍**：`netledger` 会长期在公网 VPS 上自行运行，因此高权限只给常驻采集进程。把程序挂到 cgroup 上，以及在主网卡出口挂上 clsact，都需要 `CAP_NET_ADMIN`。只给 `CAP_BPF` 和 `CAP_PERFMON` 完成不了这些挂载。clsact 的 qdisc 操作走 netlink，所以单元必须放行 `AF_NETLINK`；`RestrictAddressFamilies=none` 会让这次套接字创建失败，出口挂载一直停在 degraded。关闭服务统计后，进程清掉 ambient、effective、permitted 与 inheritable。查询命令只读数据文件，不需要这些能力。Linux 5.11 起 BPF 内存记入 memcg；5.10 仍记入 `RLIMIT_MEMLOCK`。单元以非 root 运行，默认 64 KiB 会让加载返回 `EPERM`。把 8 MiB 限额留在这个单元上，既能在 5.10 加载小 map，又不把主机锁页放成无限。
+- **接受的代价**：采集进程比只读查询多持有 `CAP_NET_ADMIN`。关闭服务统计后，可用能力被清空；没有 `CAP_SETPCAP` 时 bounding 可能仍保留单元里的三项，但进程不能再使用。在 5.10 上，该进程最多锁住 8 MiB。
+- **重估条件**：若 5.10 上的 map 超过 8 MiB 锁定额度，只提高这一单元的 `LimitMEMLOCK`，或放弃 5.10。只有目标机器不能用 systemd 限制进程能力时，再另找办法收紧权限。
 
 ## ADR-6 计数器容错模型、单一 IEC 展示口径与离线确定性测试
 

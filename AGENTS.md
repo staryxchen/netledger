@@ -24,6 +24,7 @@
    - Phase 2 的高权限只放在 `netledger.service` 上。它的 bounding set 只有 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`。
    - `services.enabled = false` 时，进程启动后自己丢掉全部 capabilities。
    - `netledger.service` 只放行 `AF_NETLINK`（clsact 需要 netlink），不放行 `AF_INET` 与 `AF_INET6`，不监听端口。
+   - `netledger.service` 设置有界 `LimitMEMLOCK=8M`，不用 `infinity`。Linux 5.10 把 BPF 内存记在 `RLIMIT_MEMLOCK`，非 root 默认 64 KiB 会让加载失败。
    - `status`、`history`、`check-config`、`sample` 不持有这些能力，也不调用 `bpf(2)`。
 4. **统计准确性与原子落盘**：
    - 仅面向 64 位 Linux（`u64` 计数器），必须正确处理 64 位计数器回绕/异常归零、主机重启归零、网卡重建/短暂缺失与 NTP 墙上时钟跳变（采样间隔基于 `CLOCK_BOOTTIME`，归档分桶基于显式时区墙上时钟）。
