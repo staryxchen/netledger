@@ -34,6 +34,8 @@ MemoryDenyWriteExecute=yes
 MemoryHigh=32M
 MemoryMax=64M
 CPUQuota=10%
+# Linux 5.10 charges BPF bytes to RLIMIT_MEMLOCK. Keep this bounded.
+LimitMEMLOCK=8M
 
 [Install]
 WantedBy=multi-user.target

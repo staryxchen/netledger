@@ -11,8 +11,14 @@ TARGETS=(
   "linux/arm64:aarch64-unknown-linux-musl"
 )
 
+usage() {
+  echo "usage: $0 [--smoke] [--ebpf] [OUT_DIR]" >&2
+  echo "usage: $0 --self-test" >&2
+}
+
 smoke=false
 ebpf=false
+self_test=false
 while (($# > 0)); do
   case "$1" in
     --smoke)
@@ -23,12 +29,16 @@ while (($# > 0)); do
       ebpf=true
       shift
       ;;
+    --self-test)
+      self_test=true
+      shift
+      ;;
     --)
       shift
       break
       ;;
     -*)
-      echo "usage: $0 [--smoke] [--ebpf] [OUT_DIR]" >&2
+      usage
       exit 1
       ;;
     *)
@@ -37,8 +47,13 @@ while (($# > 0)); do
   esac
 done
 
+if [[ "$self_test" == true && ( "$smoke" == true || "$ebpf" == true || $# -ne 0 ) ]]; then
+  usage
+  exit 1
+fi
+
 if (( $# > 1 )); then
-  echo "usage: $0 [--smoke] [--ebpf] [OUT_DIR]" >&2
+  usage
   exit 1
 fi
 
@@ -49,7 +64,7 @@ else
 fi
 
 if [[ -z "$out_dir" || "$out_dir" == -* ]]; then
-  echo "usage: $0 [--smoke] [--ebpf] [OUT_DIR]" >&2
+  usage
   exit 1
 fi
 
@@ -131,14 +146,18 @@ install_bpf_linker() {
     echo "error: zstd is required to unpack bpf-linker ${BPF_LINKER_VERSION}" >&2
     exit 1
   fi
-  local tmp
-  tmp="$(mktemp)"
-  curl -fsSL -o "$tmp" "$BPF_LINKER_URL"
-  echo "${BPF_LINKER_SHA256}  ${tmp}" | sha256_check -
+  if [[ -z "${stage_dir:-}" || ! -d "$stage_dir" ]]; then
+    echo "error: stage directory is not available for the bpf-linker download" >&2
+    exit 1
+  fi
+  # A partial download stays in stage_dir so the EXIT trap can remove it.
+  local archive="${stage_dir}/bpf-linker-${BPF_LINKER_VERSION}.tar.zst"
+  curl -fsSL -o "$archive" "$BPF_LINKER_URL"
+  echo "${BPF_LINKER_SHA256}  ${archive}" | sha256_check -
   rm -rf "$dest_dir"
   mkdir -p "$dest_dir"
-  zstd -d -c "$tmp" | tar -x -C "$dest_dir"
-  rm -f "$tmp"
+  zstd -d -c "$archive" | tar -x -C "$dest_dir"
+  rm -f "$archive"
   chmod 0755 "$bin"
   if [[ ! -x "$bin" ]]; then
     echo "error: bpf-linker archive did not contain an executable bpf-linker" >&2
@@ -146,6 +165,102 @@ install_bpf_linker() {
   fi
   BPF_LINKER_BIN="$bin"
 }
+
+self_test_install_bpf_linker_tmpdir() {
+  local parent original_stage fakebin archive rc leftovers trap_cmd
+  original_stage="${stage_dir:-}"
+  parent="$(mktemp -d)"
+  if [[ -n "$original_stage" ]]; then
+    printf -v trap_cmd 'rm -rf %q %q' "$parent" "$original_stage"
+  else
+    printf -v trap_cmd 'rm -rf %q' "$parent"
+  fi
+  trap "$trap_cmd" EXIT
+  fakebin="${parent}/bin"
+  mkdir -p "$fakebin" "${parent}/stage" "${parent}/repo"
+  stage_dir="${parent}/stage"
+  repo_root="${parent}/repo"
+
+  cat > "${fakebin}/curl" <<'EOF'
+#!/bin/sh
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then
+    out=$arg
+    prev=""
+    continue
+  fi
+  case "$arg" in
+    -o*)
+      out=${arg#-o}
+      ;;
+  esac
+  prev=$arg
+done
+case "$out" in
+  "$NETLEDGER_SELF_TEST_STAGE"/*)
+    ;;
+  *)
+    printf 'error: bpf-linker download path is outside the stage directory: %s\n' "$out" >&2
+    exit 3
+    ;;
+esac
+printf partial > "$out"
+exit 1
+EOF
+  cat > "${fakebin}/zstd" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+  chmod 0755 "${fakebin}/curl" "${fakebin}/zstd"
+
+  # A conditional around the function disables set -e for the whole call.
+  # Run it in a subshell that turns set -e back on, and drop the EXIT trap
+  # so the subshell does not delete the partial download before we inspect it.
+  set +e
+  (
+    trap - EXIT
+    set -euo pipefail
+    NETLEDGER_SELF_TEST_STAGE="$stage_dir" PATH="${fakebin}:${PATH}" install_bpf_linker
+  )
+  rc=$?
+  set -e
+  if (( rc == 0 )); then
+    echo "error: self-test expected install_bpf_linker to fail" >&2
+    exit 1
+  fi
+  if (( rc == 3 )); then
+    echo "error: self-test download path escaped the stage directory" >&2
+    exit 1
+  fi
+  archive="${stage_dir}/bpf-linker-${BPF_LINKER_VERSION}.tar.zst"
+  if [[ ! -f "$archive" ]]; then
+    echo "error: self-test partial download was not kept in the stage directory" >&2
+    exit 1
+  fi
+  if [[ "$(cat "$archive")" != "partial" ]]; then
+    echo "error: self-test partial download contents were unexpected" >&2
+    exit 1
+  fi
+  leftovers="$(find "$parent" -type f ! -path "${fakebin}/*" -print)"
+  if [[ "$leftovers" != "$archive" ]]; then
+    echo "error: self-test found unexpected download artifacts" >&2
+    printf '%s\n' "$leftovers" >&2
+    exit 1
+  fi
+  cleanup
+  if [[ -e "$archive" || -d "$stage_dir" ]]; then
+    echo "error: self-test stage directory survived cleanup" >&2
+    exit 1
+  fi
+}
+
+if [[ "$self_test" == true ]]; then
+  self_test_install_bpf_linker_tmpdir
+  echo "build-release: self-test OK"
+  exit 0
+fi
 
 ensure_ebpf_nightly() {
   local toolchains components
