@@ -1799,4 +1799,194 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn status_rejects_invalid_cursor_wall_time() {
+        let dir = temp_dir("bad-wall");
+        let cfg = test_config(&dir, "UTC");
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b".to_string(),
+                generation_id: 1,
+                boot_time_ns: 1,
+                wall_time: "not-a-timestamp".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+        let now: Timestamp = "2026-12-04T00:00:00Z".parse().unwrap();
+        let err = build_status(&cfg, None, now, &store).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid cursor wall_time"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_collect_health_is_surfaced() {
+        let dir = temp_dir("health-bad");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("collect-health.json"), b"{").unwrap();
+        let now: Timestamp = "2026-12-04T00:00:00Z".parse().unwrap();
+        let report = build_status(&cfg, None, now, &store).unwrap();
+        let health = report.collect_health.as_ref().unwrap();
+        assert_eq!(health.bpf, "unreadable");
+        assert!(report.render_table(&cfg.timezone()).contains("unreadable"));
+        assert!(report.render_compact().contains("bpf=unreadable"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dst_day_length_and_estimate_clamp() {
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let spring = Date::constant(2026, 3, 8);
+        let spring_obs: Timestamp = "2026-03-08T06:00:00Z".parse().unwrap();
+        let (elapsed, total) = day_elapsed_secs(spring, Some(spring_obs), &ny)
+            .unwrap()
+            .unwrap();
+        assert_eq!(elapsed, 3_600);
+        assert_eq!(total, 23 * 3_600);
+
+        let fall = Date::constant(2026, 11, 1);
+        let fall_obs: Timestamp = "2026-11-01T05:00:00Z".parse().unwrap();
+        let (elapsed, total) = day_elapsed_secs(fall, Some(fall_obs), &ny)
+            .unwrap()
+            .unwrap();
+        assert_eq!(elapsed, 3_600);
+        assert_eq!(total, 25 * 3_600);
+
+        assert_eq!(linear_estimate(u64::MAX, 1, 86_400), Some(u64::MAX));
+        assert_eq!(linear_estimate(10, 0, 86_400), None);
+
+        let dir = temp_dir("dst-estimate");
+        let cfg = test_config(&dir, "America/New_York");
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let mut bucket = DayBucket::new(spring);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 0),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.active_day = Some(bucket);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b".to_string(),
+                generation_id: 2,
+                boot_time_ns: 1,
+                wall_time: "2026-03-08T06:00:00Z".to_string(),
+                rx_bytes: 1_000,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+        let report = build_status(&cfg, None, spring_obs, &store).unwrap();
+        // 1h into a 23h day, not a 24h day: 1000 * 23 = 23000.
+        assert_eq!(report.today.estimated_bytes, Some(23_000));
+
+        let clamp_dir = temp_dir("estimate-clamp");
+        let clamp_cfg = test_config(&clamp_dir, "UTC");
+        let clamp_store = LedgerStore::new(&clamp_dir);
+        let lock = clamp_store.lock_exclusive().unwrap();
+        let today = Date::constant(2026, 12, 4);
+        let mut bucket = DayBucket::new(today);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(u64::MAX, 0),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.active_day = Some(bucket);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b".to_string(),
+                generation_id: 2,
+                boot_time_ns: 1,
+                wall_time: "2026-12-04T00:00:01Z".to_string(),
+                rx_bytes: u64::MAX,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        clamp_store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+        let now: Timestamp = "2026-12-04T00:00:01Z".parse().unwrap();
+        let clamped = build_status(&clamp_cfg, None, now, &clamp_store).unwrap();
+        assert_eq!(clamped.today.estimated_bytes, Some(u64::MAX));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&clamp_dir);
+    }
+
+    #[test]
+    fn history_accepts_exact_day_and_month_limits() {
+        let dir = temp_dir("history-bounds");
+        let cfg = test_config(&dir, "UTC");
+        let store = LedgerStore::new(&dir);
+        let now: Timestamp = "2026-06-15T12:00:00Z".parse().unwrap();
+
+        let days = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Daily,
+            MAX_HISTORY_DAYS,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert!(days.rows.is_empty());
+        let err = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Daily,
+            MAX_HISTORY_DAYS + 1,
+            now,
+            &store,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("3650"), "{err}");
+
+        let months = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Monthly,
+            MAX_HISTORY_MONTHS,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert!(months.rows.is_empty());
+        let err = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Monthly,
+            MAX_HISTORY_MONTHS + 1,
+            now,
+            &store,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("120"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

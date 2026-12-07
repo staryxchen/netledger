@@ -342,4 +342,24 @@ mod tests {
         maps.account_ingress(9, &Packet::new(3, 2, 1));
         assert_eq!(maps.per_cpu[0][4].rx, 0);
     }
+
+    #[test]
+    fn clear_slot_zeroes_an_in_range_slot_and_ignores_out_of_range() {
+        let mut maps = ServiceCounters::new(2, 2);
+        maps.insert_cgroup(10, 0).unwrap();
+        maps.insert_cgroup(11, 1).unwrap();
+        maps.account_ingress(0, &Packet::new(5, 2, 10));
+        maps.account_egress(1, &Packet::new(7, 2, 11));
+        assert_eq!(maps.per_cpu[0][0].rx, 5);
+        assert_eq!(maps.per_cpu[1][1].tx, 7);
+
+        maps.clear_slot(0);
+        assert_eq!(maps.per_cpu[0][0], SlotCounters::default());
+        assert_eq!(maps.per_cpu[1][0], SlotCounters::default());
+        assert_eq!(maps.per_cpu[1][1].tx, 7);
+
+        maps.clear_slot(SLOT_LEN);
+        maps.clear_slot(usize::MAX);
+        assert_eq!(maps.per_cpu[1][1].tx, 7);
+    }
 }
