@@ -198,7 +198,7 @@ pub fn sample_once(
 
 /// Executes one crash-consistent sampling cycle.
 ///
-/// [`SamplePurpose::Manual`] does not put configured service units on the expected list, so a
+/// [`SamplePurpose::Manual`] does not put configured units on the expected list, so a
 /// manual sample cannot mark an existing service cursor missing. [`SamplePurpose::Collect`] does
 /// when `config.services.enabled` is true.
 pub fn sample_once_with(

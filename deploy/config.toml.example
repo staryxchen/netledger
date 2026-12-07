@@ -12,7 +12,9 @@ primary = true
 # primary = false
 
 # Service attribution is off by default. Set enabled = true, then
-# systemctl restart netledger.service. Unit names below are placeholders.
+# systemctl restart netledger.service. Each unit is one cgroup directory
+# and one row: *.service or *.socket. On Ubuntu 24.04, sshd traffic stays
+# on ssh.socket. Names below are placeholders.
 # [services]
 # enabled = false
-# units = ["edge-proxy.service", "app.service"]
+# units = ["edge-proxy.service", "ssh.socket"]

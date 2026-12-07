@@ -21,13 +21,16 @@ primary = true
 # primary = false
 
 # 服务归属默认关闭。改成 true 后执行 systemctl restart netledger.service。
+# units 接受 *.service 与 *.socket，与 cgroup 目录一一对应，各占一行。
+# Ubuntu 24.04 上 sshd 由 ssh.socket 激活，流量在 ssh.socket，不在 ssh.service。
 # [services]
 # enabled = false
-# units = ["edge-proxy.service", "app.service"]
+# units = ["edge-proxy.service", "ssh.socket"]
 ```
 
 - `general.timezone`：必须为合法 IANA 时区名称（如 `UTC`、`Asia/Shanghai`），决定自然日与自然月切分边界。
 - `[[interfaces]]`：单网卡时可省略 `primary`；多网卡时必须有且仅有一张 `primary = true`。禁用未知键名（`deny_unknown_fields`），拼写错误会在配置校验时直接报错。
+- `services.units` 只接受 `*.service` 与 `*.socket`。名称须有非空词干，且不能含 `/` 或 `..`；其他后缀会被拒绝。`ssh.socket` 与 `ssh.service` 是两行。只写后者不会计入前者的流量。Ubuntu 24.04 的 ssh 应写 `ssh.socket`。
 
 ## 2. 常用命令
 

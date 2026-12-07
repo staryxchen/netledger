@@ -65,14 +65,14 @@
 ## ADR-7 Phase 2（cgroup v2 / eBPF）归属、差额与查询时核对
 
 - **决策**：
-  - 服务字节继续写入 Phase 1 已有的 `EntityKey::Service`、`cursors.services` 与日桶 `services`，`schema_version` 保持 1。网卡的 `generation_id` 是 `ifindex`。服务重启或目录重建沿用 Phase 1 的计数归零模型，服务 `generation_id` 仅取 unit 目录自身的 cgroup id，而不取子目录 id。落盘键是配置里的 `*.service` 字符串。
+  - 服务字节继续写入 Phase 1 已有的 `EntityKey::Service`、`cursors.services` 与日桶 `services`，`schema_version` 保持 1。网卡的 `generation_id` 是 `ifindex`。unit 重启或目录重建沿用 Phase 1 的计数归零模型。`generation_id` 只取该 unit 目录自身的 cgroup id，不取子目录 id。落盘键是配置里的 unit 字符串：`*.service` 与 `*.socket` 都接受，各占一行。目录解析优先 `system.slice/<unit>`；该路径没有 id 时，按目录名在 cgroup 树里做有界回退，取最浅的同名目录，因此目录可以不在 `system.slice/` 下。不把 `<name>.socket` 并进 `<name>.service`。
   - 主机总量以主网卡的 `/proc/net/dev` 为准。服务只统计经过这块主网卡的流量。`lo` 上的回环不记入服务，也不记入主网卡。
   - 内核用 `bpf_skb_cgroup_id` 读取包所属套接字的 cgroup，不用 `bpf_get_current_cgroup_id`。用户态用 `name_to_handle_at` 返回的 handle 得到同一个 cgroup id，不调用 `open_by_handle_at`，也不调用 `systemctl`。
   - 一个 unit 下的子 cgroup 都归到这个 unit。已配置的 unit 互相嵌套时，目录更深的那个拥有重叠的 id，同一个包只进入一个服务。
   - `unattributed` 只在查询时按方向计算：`unattributed_rx = primary_rx - Σ unit_rx`，`unattributed_tx` 同样计算。结果可以是负数，禁止改成 0。它不写回 `services`，也不写入日桶。
-- **原因与取舍**：Phase 1 的键和日桶已经能放下服务字节，所以不升 `schema_version`。`bpf_get_current_cgroup_id` 读的是当前任务；收发包时，当前任务经常不是套接字所属的服务。回环流量会在两端各记一次，若再记进服务，主网卡减去各服务就会得到负数，因此排除 `lo`。数据文件只保存实际读到的计数。主网卡计数是链路层长度，含以太网头；eBPF 使用的 `skb->len` 通常是网络层长度。同一批包上，主网卡往往更大，`unattributed` 为正。VLAN 的额外字节、GSO 在拆包前后的长度差、没有套接字的内核包、未列入 `services.units` 的进程，以及 eBPF 尚未挂上时经过的流量，都留在这个差额里。服务若记入了主网卡没有的字节，差额为负。
-- **接受的代价**：各服务字节之和不会和主网卡逐字节相等。一个进程只在一个 cgroup 里，不能按 SNI 把同一个前端进程拆开。用户态扫描与内核 map 均有上限；未进入 map 且内核回溯祖先也未命中的 cgroup，对应流量才会留在 `unattributed`。
-- **重估条件**：若要按 SNI 或按用户拆开同一个进程的流量，去读这个代理自己的计数器，不要放进 cgroup eBPF。
+- **原因与取舍**：Phase 1 的键和日桶已经能放下服务字节，所以不升 `schema_version`。`bpf_get_current_cgroup_id` 读的是当前任务；收发包时，当前任务经常不是套接字所属的服务。回环流量会在两端各记一次，若再记进服务，主网卡减去各服务就会得到负数，因此排除 `lo`。数据文件只保存实际读到的计数。主网卡计数是链路层长度，含以太网头；eBPF 使用的 `skb->len` 通常是网络层长度。同一批包上，主网卡往往更大，`unattributed` 为正。VLAN 的额外字节、GSO 在拆包前后的长度差、没有套接字的内核包、未列入 `services.units` 的进程，以及 eBPF 尚未挂上时经过的流量，都留在这个差额里。服务若记入了主网卡没有的字节，差额为负。socket activation（如 Ubuntu 24.04 的 `ssh.socket`）通常把监听套接字放在 `system.slice/<name>.socket`。内核克隆已接受连接时（`sk_clone_lock` / `cgroup_sk_clone`）让子套接字继承监听套接字的 cgroup，流量因此留在 `.socket` 目录。`.socket` 与 `.service` 共用同一解析，不另写一套路径：优先路径已有 id 时，不再采用树里其余同名目录。两边各自重启，`generation_id` 不会互相归零。把 `.socket` 折进同名 `.service` 会把两条生命周期合成一行：socket 往往比 service 活得更久，无法决定该用哪一个目录 id，也和 `ss --cgroup` 对不上。
+- **接受的代价**：各服务字节之和不会和主网卡逐字节相等。一个进程只在一个 cgroup 里，不能按 SNI 把同一个前端进程拆开。用户态扫描与内核 map 均有上限；未进入 map 且内核回溯祖先也未命中的 cgroup，对应流量才会留在 `unattributed`。统计 socket activation 的流量必须显式写入对应的 `*.socket`。只配置 `ssh.service` 时，这部分字节留在 `unattributed`。同名 `.service` 与 `.socket` 同时配置时各占一行，查询结果不会自动相加。有界回退找不到目录或超出搜索上限时，该 unit 本轮没有 id，对应流量留在 `unattributed`。优先路径已有 id 时，更深处的同名目录不参与。
+- **重估条件**：若要按 SNI 或按用户拆开同一个进程的流量，去读这个代理自己的计数器，不要放进 cgroup eBPF。若需要把同名 `.socket` 与 `.service` 合成一行，再单独规定两边独立重启时的 `generation_id`。在此之前保持一行对应一个解析到的目录。若有界回退经常选错目录，再改为只认 `system.slice/<unit>`。
 
 ## ADR-8 服务计数的 eBPF 字节码嵌进 musl 二进制
 
