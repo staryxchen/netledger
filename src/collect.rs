@@ -4,7 +4,7 @@
 //! slot table. Ledger writes stay inside `sample_once`. `collect-health.json` is a
 //! separate file and does not advance ledger `seq`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -146,16 +146,9 @@ pub enum AttachDecision {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClsactDetach {
-    RemoveFilterOnly,
-    RemoveFilterAndQdisc,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CollectWake {
     Tick,
     Rescan,
-    Overflow,
     Sigterm,
 }
 
@@ -171,9 +164,6 @@ pub struct Step {
     pub service_samples: Vec<RawCounterSample>,
     pub next_tracked: Vec<Tracked>,
     pub zero_slots: Vec<u32>,
-    pub full_rescan: bool,
-    pub detach: bool,
-    pub exit: bool,
 }
 
 pub fn kernel_at_least(release: &str, major: u64, minor: u64) -> bool {
@@ -243,18 +233,6 @@ pub fn decide_attach(
     AttachDecision::Attach { ifindex }
 }
 
-pub fn clsact_created_by_us(already_present: bool) -> bool {
-    !already_present
-}
-
-pub fn clsact_detach(created_by_us: bool, other_filters: usize) -> ClsactDetach {
-    if created_by_us && other_filters == 0 {
-        ClsactDetach::RemoveFilterAndQdisc
-    } else {
-        ClsactDetach::RemoveFilterOnly
-    }
-}
-
 /// Join `err` with each [`std::error::Error::source`] using `": "`.
 ///
 /// An empty source, or one whose text is already a suffix of the message so
@@ -281,23 +259,10 @@ pub fn plan(
     wake: CollectWake,
     observed: &[Tracked],
 ) -> Result<Step, CollectError> {
-    if wake == CollectWake::Overflow {
-        return Ok(Step {
-            flush: false,
-            service_samples: Vec::new(),
-            next_tracked: tracked.to_vec(),
-            zero_slots: Vec::new(),
-            full_rescan: true,
-            detach: false,
-            exit: false,
-        });
-    }
-
     let changed = generations_changed(tracked, observed);
     let flush = match wake {
         CollectWake::Tick | CollectWake::Sigterm => true,
         CollectWake::Rescan => attached && changed,
-        CollectWake::Overflow => false,
     };
     if !flush {
         return Ok(Step {
@@ -305,9 +270,6 @@ pub fn plan(
             service_samples: Vec::new(),
             next_tracked: tracked.to_vec(),
             zero_slots: Vec::new(),
-            full_rescan: false,
-            detach: false,
-            exit: false,
         });
     }
 
@@ -326,9 +288,6 @@ pub fn plan(
         service_samples: flushed.samples,
         next_tracked: flushed.tracked,
         zero_slots: flushed.zero_slots,
-        full_rescan: false,
-        detach: wake == CollectWake::Sigterm,
-        exit: wake == CollectWake::Sigterm,
     })
 }
 
@@ -487,9 +446,6 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
     } else {
         None
     };
-    if let Some(watch) = watches.as_mut() {
-        watch.rewatch(config);
-    }
 
     let store = LedgerStore::new(&config.general.data_dir);
     let ifaces: Vec<String> = config
@@ -510,8 +466,12 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
     let mut tracked = Vec::new();
     let mut pending_zero_slots = BTreeSet::new();
     let mut baseline = false;
+    let startup = load_service_rollup(config, &FsCgroupTree);
+    if let Some(watch) = watches.as_mut() {
+        sync_watches(watch, &startup);
+    }
     let mut health = if config.services.enabled {
-        match open_link(config) {
+        match open_enabled(config, &startup) {
             Opened::Ready {
                 link: opened,
                 search_limited,
@@ -529,15 +489,18 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
     } else {
         fresh_health(clock, BpfHealth::Off, "services disabled")?
     };
-    write_health(&config.general.data_dir, &health)?;
+    persist_health(&config.general.data_dir, &health);
     if baseline {
-        flush_best_effort(
+        log_attached_rollup_error(&link, &startup);
+        flush_with(
             &env,
+            &FsCgroupTree,
             &mut link,
             &mut tracked,
             &mut pending_zero_slots,
             &mut health,
             CollectWake::Tick,
+            RollupInput::Prepared(&startup),
         )?;
         baseline = false;
     }
@@ -547,7 +510,7 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
 
     loop {
         let timeout = wait_timeout(config.services.enabled, next_tick, next_rescan);
-        let event = signal.wait(watches.as_ref(), timeout)?;
+        let event = signal.wait(watches.as_mut(), timeout)?;
         if event.signal {
             flush_best_effort(
                 &env,
@@ -567,31 +530,35 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
         if !tick_due && !rescan_due && !event.overflow {
             continue;
         }
+        let prepared = load_service_rollup(config, &FsCgroupTree);
         if let Some(watch) = watches.as_mut() {
-            watch.rewatch(config);
+            sync_watches(watch, &prepared);
         }
+        log_attached_rollup_error(&link, &prepared);
 
         if tick_due && let Some(bound) = link.bound_ifindex() {
             let current = read_ifindex(&config.primary_interface().name);
             if current != bound {
-                flush_best_effort(
+                flush_with(
                     &env,
+                    &FsCgroupTree,
                     &mut link,
                     &mut tracked,
                     &mut pending_zero_slots,
                     &mut health,
                     CollectWake::Tick,
+                    RollupInput::Prepared(&prepared),
                 )?;
                 link.shutdown();
                 tracked.clear();
                 pending_zero_slots.clear();
                 health = fresh_health(clock, BpfHealth::Degraded, "primary interface changed")?;
-                write_health(&config.general.data_dir, &health)?;
+                persist_health(&config.general.data_dir, &health);
             }
         }
 
         if config.services.enabled && !link.is_live() && (tick_due || event.overflow) {
-            match open_link(config) {
+            match open_enabled(config, &prepared) {
                 Opened::Ready {
                     link: opened,
                     search_limited,
@@ -605,13 +572,13 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
                         let _ = writeln!(io::stderr(), "warning: {reason}");
                     }
                     health = fresh_health(clock, BpfHealth::Ok, &reason)?;
-                    write_health(&config.general.data_dir, &health)?;
+                    persist_health(&config.general.data_dir, &health);
                 }
                 Opened::Degraded(reason) => {
                     baseline = false;
                     if health.bpf != BpfHealth::Degraded || health.reason != reason {
                         health = fresh_health(clock, BpfHealth::Degraded, &reason)?;
-                        write_health(&config.general.data_dir, &health)?;
+                        persist_health(&config.general.data_dir, &health);
                     }
                 }
             }
@@ -623,13 +590,15 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
             CollectWake::Rescan
         };
         baseline = false;
-        flush_best_effort(
+        flush_with(
             &env,
+            &FsCgroupTree,
             &mut link,
             &mut tracked,
             &mut pending_zero_slots,
             &mut health,
             wake,
+            RollupInput::Prepared(&prepared),
         )?;
         if tick_due {
             next_tick = Instant::now() + FLUSH_INTERVAL;
@@ -712,14 +681,153 @@ fn flush_best_effort_with(
     health: &mut CollectHealth,
     wake: CollectWake,
 ) -> Result<(), CollectError> {
-    let (snapshot, nic_only) =
-        match observe_with(env.config, tree, link, tracked, pending_zero_slots) {
-            Ok(snapshot) => (snapshot, false),
-            Err(err) => {
-                let _ = writeln!(io::stderr(), "error: {err}");
-                (ObservedSnapshot::empty(), true)
+    flush_with(
+        env,
+        tree,
+        link,
+        tracked,
+        pending_zero_slots,
+        health,
+        wake,
+        RollupInput::Resolve,
+    )
+}
+
+enum ServiceRollup {
+    Off,
+    Ready(CgroupRollup),
+    Failed(CollectError),
+}
+
+enum RollupInput<'a> {
+    /// Walk the cgroup tree while observing. Used when no rollup was prepared.
+    Resolve,
+    /// Use a rollup already loaded for this iteration. `Off` does not walk.
+    Prepared(&'a ServiceRollup),
+}
+
+fn load_service_rollup(config: &Config, tree: &dyn CgroupTree) -> ServiceRollup {
+    if !config.services.enabled {
+        return ServiceRollup::Off;
+    }
+    match service_rollup(config, tree) {
+        Ok(rollup) => ServiceRollup::Ready(rollup),
+        Err(err) => ServiceRollup::Failed(err),
+    }
+}
+
+fn service_rollup(config: &Config, tree: &dyn CgroupTree) -> Result<CgroupRollup, CollectError> {
+    let units = config
+        .services
+        .units
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    Ok(rollup_units(tree, &units)?)
+}
+
+fn log_attached_rollup_error(link: &impl SlotOps, rollup: &ServiceRollup) {
+    if let ServiceRollup::Failed(err) = rollup
+        && link.is_live()
+    {
+        let _ = writeln!(io::stderr(), "error: {err}");
+    }
+}
+
+fn cgroup_watch_paths(rollup: Option<&CgroupRollup>) -> BTreeMap<PathBuf, Option<u64>> {
+    let mut paths = BTreeMap::new();
+    // `system.slice` has no unit generation. `None` stays stable across rescans.
+    paths.insert(Path::new(CGROUP_MOUNT).join("system.slice"), None);
+    if let Some(rollup) = rollup {
+        for unit in &rollup.units {
+            if let Some(rel) = &unit.rel_path {
+                paths.insert(Path::new(CGROUP_MOUNT).join(rel), unit.generation_id);
             }
-        };
+        }
+    }
+    paths
+}
+
+/// Paths to drop and paths to add.
+///
+/// A path whose `generation_id` changed is in both lists: the old watch is on the
+/// deleted inode, and the recreated directory needs a new watch. `IN_Q_OVERFLOW` can
+/// drop the `IN_IGNORED` that would have cleared the stale descriptor. An unchanged
+/// path and generation produces an empty diff.
+fn watch_diff(
+    current: &BTreeMap<PathBuf, Option<u64>>,
+    desired: &BTreeMap<PathBuf, Option<u64>>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut remove = Vec::new();
+    let mut add = Vec::new();
+    for (path, generation) in current {
+        match desired.get(path) {
+            Some(next) if next == generation => {}
+            Some(_) => {
+                remove.push(path.clone());
+                add.push(path.clone());
+            }
+            None => remove.push(path.clone()),
+        }
+    }
+    for path in desired.keys() {
+        if !current.contains_key(path) {
+            add.push(path.clone());
+        }
+    }
+    remove.sort();
+    add.sort();
+    (remove, add)
+}
+
+fn sync_watches(watch: &mut CgroupWatch, rollup: &ServiceRollup) {
+    let paths = match rollup {
+        ServiceRollup::Ready(rollup) => cgroup_watch_paths(Some(rollup)),
+        ServiceRollup::Off | ServiceRollup::Failed(_) => cgroup_watch_paths(None),
+    };
+    watch.sync(&paths);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_with(
+    env: &FlushEnv<'_>,
+    tree: &dyn CgroupTree,
+    link: &mut dyn SlotOps,
+    tracked: &mut Vec<Tracked>,
+    pending_zero_slots: &mut BTreeSet<u32>,
+    health: &mut CollectHealth,
+    wake: CollectWake,
+    rollup: RollupInput<'_>,
+) -> Result<(), CollectError> {
+    let (snapshot, nic_only) = match rollup {
+        RollupInput::Resolve => {
+            match observe_with(env.config, tree, link, tracked, pending_zero_slots) {
+                Ok(snapshot) => (snapshot, false),
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "error: {err}");
+                    (ObservedSnapshot::empty(), true)
+                }
+            }
+        }
+        RollupInput::Prepared(ServiceRollup::Off) => (ObservedSnapshot::empty(), false),
+        RollupInput::Prepared(ServiceRollup::Ready(rollup)) => {
+            if !link.is_live() {
+                (ObservedSnapshot::empty(), false)
+            } else {
+                match snapshot_from_rollup(rollup, link, tracked, pending_zero_slots) {
+                    Ok(snapshot) => (snapshot, false),
+                    Err(err) => {
+                        let _ = writeln!(io::stderr(), "error: {err}");
+                        (ObservedSnapshot::empty(), true)
+                    }
+                }
+            }
+        }
+        RollupInput::Prepared(ServiceRollup::Failed(_)) => {
+            let nic_only = env.config.services.enabled && link.is_live();
+            (ObservedSnapshot::empty(), nic_only)
+        }
+    };
     finish_flush(
         env,
         link,
@@ -743,6 +851,25 @@ fn fresh_health(
     Ok(CollectHealth::new(bpf, reason, snap.wall_time.to_string()))
 }
 
+fn persist_health(data_dir: &Path, health: &CollectHealth) {
+    if let Err(err) = write_health(data_dir, health) {
+        let _ = writeln!(io::stderr(), "error: {err}");
+    }
+}
+
+/// Milliseconds to pass to `poll`.
+///
+/// `Duration::as_millis` truncates, so a positive remainder below 1 ms becomes 0 and
+/// `poll(..., 0)` returns immediately. Clamp that remainder to 1 ms. A true zero
+/// (deadline already reached) stays 0 so the collector does not sleep past a due tick.
+fn poll_timeout_millis(remaining: Duration) -> i32 {
+    if remaining.is_zero() {
+        return 0;
+    }
+    let millis = remaining.as_millis().max(1);
+    i32::try_from(millis).unwrap_or(i32::MAX)
+}
+
 fn wait_timeout(enabled: bool, next_tick: Instant, next_rescan: Instant) -> i32 {
     let mut deadline = next_tick;
     if enabled && next_rescan < deadline {
@@ -752,8 +879,7 @@ fn wait_timeout(enabled: bool, next_tick: Instant, next_rescan: Instant) -> i32 
     if deadline <= now {
         return 0;
     }
-    let millis = deadline.saturating_duration_since(now).as_millis();
-    i32::try_from(millis).unwrap_or(i32::MAX)
+    poll_timeout_millis(deadline.saturating_duration_since(now))
 }
 
 struct FlushEnv<'a> {
@@ -834,8 +960,8 @@ fn finish_flush(
                 );
             }
         }
-        if health_dirty && let Err(err) = write_health(&env.config.general.data_dir, health) {
-            let _ = writeln!(io::stderr(), "error: {err}");
+        if health_dirty {
+            persist_health(&env.config.general.data_dir, health);
         }
         return Ok(());
     }
@@ -925,19 +1051,15 @@ fn finish_flush(
             );
             let snap = outcome.sampled_at.to_string();
             health.updated_at = snap.clone();
-            if let Err(err) = write_health(&env.config.general.data_dir, health) {
-                let _ = writeln!(io::stderr(), "error: {err}");
-            }
+            persist_health(&env.config.general.data_dir, health);
             if !env.quiet {
                 let _ = writeln!(io::stdout(), "collected {snap}");
             }
         }
         Err(err) => {
             let _ = writeln!(io::stderr(), "error: {err}");
-            if health_dirty
-                && let Err(write_err) = write_health(&env.config.general.data_dir, health)
-            {
-                let _ = writeln!(io::stderr(), "error: {write_err}");
+            if health_dirty {
+                persist_health(&env.config.general.data_dir, health);
             }
         }
     }
@@ -1065,29 +1187,32 @@ fn observe_with(
     if !config.services.enabled || !link.is_live() {
         return Ok(ObservedSnapshot::empty());
     }
-    let units = config
-        .services
-        .units
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let rollup = rollup_units(tree, &units)?;
+    let rollup = service_rollup(config, tree)?;
+    snapshot_from_rollup(&rollup, link, tracked, pending_zero_slots)
+}
+
+fn snapshot_from_rollup(
+    rollup: &CgroupRollup,
+    link: &dyn SlotOps,
+    tracked: &[Tracked],
+    pending_zero_slots: &BTreeSet<u32>,
+) -> Result<ObservedSnapshot, CollectError> {
     let sums = link.sums().map_err(CollectError::new)?;
     let Some(sums) = sums else {
         return Ok(ObservedSnapshot::empty());
     };
-    let admitted_ids = admit_ids(&rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
-    let search_limited = rollup.search_limited;
+    let admitted_ids = admit_ids(rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
+    let search_limited = rollup.search_limited.clone();
     let mut observed = Vec::new();
     let mut preserved_slots = Vec::new();
     let mut pending_candidates = Vec::new();
-    for unit in rollup.units {
+    for unit in &rollup.units {
         let slot = u32::from(unit.slot);
         let index = usize::from(unit.slot);
         let counters = sums.get(index).copied().unwrap_or_default();
         if pending_zero_slots.contains(&slot) {
             if let Some(generation_id) = unit.generation_id {
-                pending_candidates.push((slot, unit.unit, generation_id));
+                pending_candidates.push((slot, unit.unit.clone(), generation_id));
             }
             continue;
         }
@@ -1095,7 +1220,7 @@ fn observe_with(
             observed.push(Tracked {
                 slot,
                 state: UnitSlot {
-                    unit: unit.unit,
+                    unit: unit.unit.clone(),
                     generation_id,
                     rx_bytes: counters.rx,
                     tx_bytes: counters.tx,
@@ -1112,7 +1237,7 @@ fn observe_with(
             observed.push(Tracked {
                 slot,
                 state: UnitSlot {
-                    unit: unit.unit,
+                    unit: unit.unit.clone(),
                     generation_id: prev.state.generation_id,
                     rx_bytes: counters.rx,
                     tx_bytes: counters.tx,
@@ -1138,7 +1263,15 @@ enum Opened {
     Degraded(String),
 }
 
-fn open_link(config: &Config) -> Opened {
+fn open_enabled(config: &Config, rollup: &ServiceRollup) -> Opened {
+    match rollup {
+        ServiceRollup::Ready(rollup) => open_attached(config, Ok(rollup)),
+        ServiceRollup::Failed(err) => open_attached(config, Err(err)),
+        ServiceRollup::Off => Opened::Degraded("services disabled".to_string()),
+    }
+}
+
+fn open_attached(config: &Config, rollup: Result<&CgroupRollup, &CollectError>) -> Opened {
     let release = read_text("/proc/sys/kernel/osrelease").unwrap_or_default();
     let self_cgroup = read_text("/proc/self/cgroup").unwrap_or_default();
     let controllers = Path::new(CGROUP_MOUNT).join("cgroup.controllers").is_file();
@@ -1147,7 +1280,11 @@ fn open_link(config: &Config) -> Opened {
     match decide_attach(cfg!(feature = "ebpf"), release.trim(), layout, ifindex) {
         AttachDecision::Degrade { reason } => Opened::Degraded(reason),
         AttachDecision::Attach { ifindex } => {
-            match load_attached(config, ifindex, release.trim()) {
+            let rollup = match rollup {
+                Ok(rollup) => rollup,
+                Err(err) => return Opened::Degraded(format!("attach failed: {err}")),
+            };
+            match load_attached(ifindex, release.trim(), rollup) {
                 Ok((link, search_limited)) => Opened::Ready {
                     link,
                     search_limited,
@@ -1356,19 +1493,12 @@ fn wait_linux_rcu_grace_period() -> Result<(), String> {
 }
 
 fn load_attached(
-    config: &Config,
     ifindex: u32,
     release: &str,
+    rollup: &CgroupRollup,
 ) -> Result<(Link, Vec<String>), String> {
-    let units = config
-        .services
-        .units
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let rollup = rollup_units(&FsCgroupTree, &units).map_err(|err| err.to_string())?;
-    let pairs = admit_ids(&rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
-    let search_limited = rollup.search_limited;
+    let pairs = admit_ids(rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
+    let search_limited = rollup.search_limited.clone();
     let hook = select_egress(false, release);
     #[cfg(feature = "ebpf")]
     {
@@ -1439,9 +1569,17 @@ impl SignalFd {
 
     fn wait(
         &self,
-        watches: Option<&CgroupWatch>,
+        watches: Option<&mut CgroupWatch>,
         timeout_ms: i32,
     ) -> Result<WaitEvent, CollectError> {
+        let watch_fd = watches.as_ref().map(|watch| watch.fd).unwrap_or(-1);
+        // A rescan or overflow saved while replacing watches must not wait out the
+        // full timeout. `poll` still runs so SIGTERM is observed without blocking.
+        let timeout_ms = if watches.as_ref().is_some_and(|watch| watch.has_pending()) {
+            0
+        } else {
+            timeout_ms
+        };
         let mut polls = [
             PollFd {
                 fd: self.fd,
@@ -1449,7 +1587,7 @@ impl SignalFd {
                 revents: 0,
             },
             PollFd {
-                fd: watches.map(|watch| watch.fd).unwrap_or(-1),
+                fd: watch_fd,
                 events: POLLIN,
                 revents: 0,
             },
@@ -1487,6 +1625,9 @@ impl SignalFd {
                 event.inotify = inotify;
                 event.overflow = overflow;
             }
+            let (pending_rescan, pending_overflow) = watch.take_pending();
+            event.inotify |= pending_rescan;
+            event.overflow |= pending_overflow;
         }
         Ok(event)
     }
@@ -1506,7 +1647,12 @@ struct WaitEvent {
 
 struct CgroupWatch {
     fd: i32,
-    wds: Vec<i32>,
+    /// Watch descriptor and the unit `generation_id` it was installed for.
+    /// `system.slice` uses `None`.
+    by_path: BTreeMap<PathBuf, (i32, Option<u64>)>,
+    /// Rescan or overflow seen while draining `IN_IGNORED` during [`Self::sync`].
+    pending_rescan: bool,
+    pending_overflow: bool,
 }
 
 impl CgroupWatch {
@@ -1517,31 +1663,58 @@ impl CgroupWatch {
         }
         Ok(Self {
             fd,
-            wds: Vec::new(),
+            by_path: BTreeMap::new(),
+            pending_rescan: false,
+            pending_overflow: false,
         })
     }
 
-    fn rewatch(&mut self, config: &Config) {
-        for wd in self.wds.drain(..) {
-            unsafe { inotify_rm_watch(self.fd, wd) };
-        }
-        self.add(Path::new(CGROUP_MOUNT).join("system.slice"));
-        let units = config
-            .services
-            .units
+    fn has_pending(&self) -> bool {
+        self.pending_rescan || self.pending_overflow
+    }
+
+    fn take_pending(&mut self) -> (bool, bool) {
+        let pending = (self.pending_rescan, self.pending_overflow);
+        self.pending_rescan = false;
+        self.pending_overflow = false;
+        pending
+    }
+
+    /// Add watches that are missing and drop watches whose path or generation left the set.
+    ///
+    /// An unchanged path and generation keeps its watch descriptor. A new `generation_id`
+    /// replaces the watch, including when `IN_Q_OVERFLOW` dropped `IN_IGNORED` for the
+    /// deleted inode. Removing a watch queues `IN_IGNORED`. Those events are drained before
+    /// new watches are added, so a reused descriptor is not mistaken for the watch that just
+    /// went away. A real create, delete, or overflow read by that drain is kept and reported
+    /// on the next wait. `IN_IGNORED` alone does not.
+    fn sync(&mut self, desired: &BTreeMap<PathBuf, Option<u64>>) {
+        let current: BTreeMap<PathBuf, Option<u64>> = self
+            .by_path
             .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        if let Ok(rollup) = rollup_units(&FsCgroupTree, &units) {
-            for unit in rollup.units {
-                if let Some(rel) = unit.rel_path {
-                    self.add(Path::new(CGROUP_MOUNT).join(rel));
-                }
+            .map(|(path, (_, generation))| (path.clone(), *generation))
+            .collect();
+        let (remove, add) = watch_diff(&current, desired);
+        if remove.is_empty() && add.is_empty() {
+            return;
+        }
+        for path in &remove {
+            if let Some((wd, _)) = self.by_path.remove(path) {
+                unsafe { inotify_rm_watch(self.fd, wd) };
             }
+        }
+        if !remove.is_empty() {
+            let (saw, overflow) = self.drain();
+            self.pending_rescan |= saw;
+            self.pending_overflow |= overflow;
+        }
+        for path in add {
+            let generation = desired.get(&path).copied().unwrap_or(None);
+            self.add(path, generation);
         }
     }
 
-    fn add(&mut self, path: PathBuf) {
+    fn add(&mut self, path: PathBuf, generation: Option<u64>) {
         let Some(text) = path.to_str() else {
             return;
         };
@@ -1550,11 +1723,11 @@ impl CgroupWatch {
         };
         let wd = unsafe { inotify_add_watch(self.fd, c_path.as_ptr(), WATCH_MASK) };
         if wd >= 0 {
-            self.wds.push(wd);
+            self.by_path.insert(path, (wd, generation));
         }
     }
 
-    fn drain(&self) -> (bool, bool) {
+    fn drain(&mut self) -> (bool, bool) {
         let mut saw = false;
         let mut overflow = false;
         let mut buf = [0u8; 4096];
@@ -1566,7 +1739,11 @@ impl CgroupWatch {
             let mut offset = 0usize;
             let len = n as usize;
             while offset + 16 <= len {
+                let wd = i32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap());
                 let mask = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
+                if mask & IN_IGNORED != 0 {
+                    self.by_path.retain(|_, (known, _)| *known != wd);
+                }
                 if inotify_wants_rescan(mask) {
                     saw = true;
                 }
@@ -1751,11 +1928,6 @@ mod tests {
         assert_eq!(select_egress(false, "6.8.0"), EgressHook::Clsact);
         assert_eq!(select_egress(true, "6.8.0"), EgressHook::Tcx);
         assert_eq!(select_egress(true, "5.15.0"), EgressHook::Clsact);
-        assert!(!clsact_created_by_us(true));
-        assert!(clsact_created_by_us(false));
-        assert_eq!(clsact_detach(true, 0), ClsactDetach::RemoveFilterAndQdisc);
-        assert_eq!(clsact_detach(true, 2), ClsactDetach::RemoveFilterOnly);
-        assert_eq!(clsact_detach(false, 0), ClsactDetach::RemoveFilterOnly);
 
         assert_eq!(
             decide_attach(false, "6.8.0", CgroupLayout::UnifiedV2, 2),
@@ -1778,18 +1950,288 @@ mod tests {
     }
 
     #[test]
-    fn overflow_requests_a_full_rescan_without_flushing() {
-        let step = plan(true, &[], CollectWake::Overflow, &[]).unwrap();
-        assert!(step.full_rescan);
-        assert!(!step.flush);
-        assert!(step.service_samples.is_empty());
-    }
-
-    #[test]
     fn ignored_inotify_events_do_not_request_a_rescan() {
         assert!(!inotify_wants_rescan(IN_IGNORED));
         assert!(inotify_wants_rescan(IN_DELETE));
         assert!(inotify_wants_rescan(IN_Q_OVERFLOW));
+    }
+
+    #[test]
+    fn positive_sub_millisecond_timeouts_wait_at_least_one_millisecond() {
+        assert_eq!(poll_timeout_millis(Duration::ZERO), 0);
+        assert_eq!(poll_timeout_millis(Duration::from_nanos(1)), 1);
+        assert_eq!(poll_timeout_millis(Duration::from_micros(999)), 1);
+        assert_eq!(poll_timeout_millis(Duration::from_millis(1)), 1);
+        assert_eq!(poll_timeout_millis(Duration::from_millis(5)), 5);
+        assert_eq!(poll_timeout_millis(Duration::from_secs(5)), 5_000);
+        assert_eq!(
+            poll_timeout_millis(Duration::from_millis(u64::try_from(i32::MAX).unwrap())),
+            i32::MAX
+        );
+        assert_eq!(
+            poll_timeout_millis(Duration::from_millis(u64::try_from(i32::MAX).unwrap() + 10)),
+            i32::MAX
+        );
+    }
+
+    #[test]
+    fn persist_health_keeps_running_when_the_data_dir_is_not_a_directory() {
+        let dir = temp_dir("health-block");
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-dir");
+        fs::write(&blocker, b"x").unwrap();
+        let health = CollectHealth::new(BpfHealth::Degraded, "busy", "2026-12-04T00:00:00Z");
+        persist_health(&blocker, &health);
+        assert!(read_health(&blocker).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct CountingTree<'a> {
+        inner: &'a crate::cgroup::MemoryCgroupTree,
+        calls: &'a std::cell::Cell<usize>,
+    }
+
+    impl CgroupTree for CountingTree<'_> {
+        fn cgroup_id(&self, rel_path: &str) -> Option<u64> {
+            self.calls.set(self.calls.get() + 1);
+            self.inner.cgroup_id(rel_path)
+        }
+
+        fn child_names(&self, rel_path: &str) -> Vec<String> {
+            self.calls.set(self.calls.get() + 1);
+            self.inner.child_names(rel_path)
+        }
+    }
+
+    #[test]
+    fn one_rollup_updates_watches_and_the_snapshot_without_a_second_walk() {
+        let dir = temp_dir("rollup-once");
+        let cfg = enabled_config(&dir);
+        let mut tree = crate::cgroup::MemoryCgroupTree::default();
+        tree.insert("system.slice/edge-proxy.service", 10).unwrap();
+        let calls = std::cell::Cell::new(0usize);
+        let counting = CountingTree {
+            inner: &tree,
+            calls: &calls,
+        };
+        let rollup = service_rollup(&cfg, &counting).unwrap();
+        let walked = calls.get();
+        assert!(walked > 0);
+
+        let paths = cgroup_watch_paths(Some(&rollup));
+        let slice = PathBuf::from("/sys/fs/cgroup/system.slice");
+        let unit = PathBuf::from("/sys/fs/cgroup/system.slice/edge-proxy.service");
+        assert_eq!(paths.get(&slice).copied(), Some(None));
+        assert_eq!(paths.get(&unit).copied(), Some(Some(10)));
+        assert!(!paths.keys().any(|path| path.ends_with("app.service")));
+        let (remove, add) = watch_diff(&paths, &paths);
+        assert!(remove.is_empty());
+        assert!(add.is_empty());
+
+        let mut narrowed = paths.clone();
+        narrowed.remove(&unit);
+        let (remove, add) = watch_diff(&paths, &narrowed);
+        assert_eq!(remove, vec![unit]);
+        assert!(add.is_empty());
+
+        let mut ops = MockSlotOps::new();
+        ops.totals[0] = SlotCounters { rx: 4, tx: 1 };
+        let snapshot = snapshot_from_rollup(&rollup, &ops, &[], &BTreeSet::new()).unwrap();
+        assert_eq!(snapshot.observed.len(), 1);
+        assert_eq!(snapshot.observed[0].state.unit, "edge-proxy.service");
+        assert_eq!(snapshot.observed[0].state.generation_id, 10);
+        assert_eq!(snapshot.observed[0].state.rx_bytes, 4);
+        assert_eq!(
+            calls.get(),
+            walked,
+            "snapshot and watch paths reuse the rollup"
+        );
+
+        let off = ServiceRollup::Off;
+        let failed = ServiceRollup::Failed(CollectError::new("cgroup walk failed"));
+        let ready = ServiceRollup::Ready(rollup);
+        fs::create_dir_all(&dir).unwrap();
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 0)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut health = CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:00:00Z");
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        flush_with(
+            &env,
+            &counting,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&off),
+        )
+        .unwrap();
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        flush_with(
+            &env,
+            &counting,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&failed),
+        )
+        .unwrap();
+        assert_eq!(
+            calls.get(),
+            walked,
+            "off and failed rollups do not walk again"
+        );
+        assert!(tracked.is_empty());
+        clock.set("2026-12-04T00:02:00Z", 1_120);
+        flush_with(
+            &env,
+            &counting,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&ready),
+        )
+        .unwrap();
+        assert_eq!(calls.get(), walked, "a prepared rollup is not walked again");
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].state.unit, "edge-proxy.service");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(
+            cgroup_watch_paths(None),
+            BTreeMap::from([(PathBuf::from("/sys/fs/cgroup/system.slice"), None)])
+        );
+    }
+
+    #[test]
+    fn unchanged_inotify_sync_keeps_the_watch_and_does_not_queue_a_rescan() {
+        let dir = temp_dir("inotify");
+        fs::create_dir_all(&dir).unwrap();
+        let mut watch = CgroupWatch::open().expect("inotify");
+        let paths = BTreeMap::from([(dir.clone(), None)]);
+        watch.sync(&paths);
+        let (wd, generation) = watch.by_path.get(&dir).copied().expect("watch added");
+        assert_eq!(generation, None);
+        watch.sync(&paths);
+        assert_eq!(watch.by_path.get(&dir).copied(), Some((wd, None)));
+        assert_eq!(watch.by_path.len(), 1);
+        let (saw, overflow) = watch.drain();
+        assert!(!saw);
+        assert!(!overflow);
+
+        let child = dir.join("unit.service");
+        fs::create_dir(&child).unwrap();
+        let (saw, overflow) = watch.drain();
+        assert!(saw);
+        assert!(!overflow);
+        assert_eq!(watch.by_path.get(&dir).copied(), Some((wd, None)));
+
+        let next = BTreeMap::from([(child.clone(), None)]);
+        watch.sync(&next);
+        assert!(!watch.by_path.contains_key(&dir));
+        assert!(watch.by_path.contains_key(&child));
+        let (saw, overflow) = watch.drain();
+        assert!(!saw, "IN_IGNORED from a removed watch is not a rescan");
+        assert!(!overflow);
+        assert!(watch.by_path.contains_key(&child));
+        assert!(
+            !watch.has_pending(),
+            "IN_IGNORED alone does not request another rescan"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_preserves_a_create_seen_while_removing_another_watch() {
+        let dir = temp_dir("inotify-pending");
+        let keep = dir.join("keep");
+        let drop_dir = dir.join("drop");
+        fs::create_dir_all(&keep).unwrap();
+        fs::create_dir_all(&drop_dir).unwrap();
+        let mut watch = CgroupWatch::open().expect("inotify");
+        let both = BTreeMap::from([(keep.clone(), None), (drop_dir.clone(), None)]);
+        watch.sync(&both);
+        assert!(!watch.has_pending());
+
+        let only_keep = BTreeMap::from([(keep.clone(), None)]);
+        watch.sync(&only_keep);
+        assert!(
+            !watch.has_pending(),
+            "removing a watch with no other events leaves no pending rescan"
+        );
+        assert_eq!(watch.take_pending(), (false, false));
+        assert!(!watch.by_path.contains_key(&drop_dir));
+
+        watch.sync(&both);
+        assert!(!watch.has_pending());
+        fs::create_dir(keep.join("child")).unwrap();
+        watch.sync(&only_keep);
+        assert!(watch.has_pending());
+        assert_eq!(watch.take_pending(), (true, false));
+        assert!(!watch.has_pending());
+        assert!(watch.by_path.contains_key(&keep));
+        assert!(!watch.by_path.contains_key(&drop_dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recreated_unit_directory_replaces_the_watch_when_generation_changes() {
+        let dir = temp_dir("inotify-gen");
+        let unit = dir.join("edge-proxy.service");
+        fs::create_dir_all(&unit).unwrap();
+        let mut watch = CgroupWatch::open().expect("inotify");
+        let mut desired = BTreeMap::from([(unit.clone(), Some(10u64))]);
+        watch.sync(&desired);
+        let (old_wd, generation) = watch.by_path.get(&unit).copied().expect("watched");
+        assert_eq!(generation, Some(10));
+
+        let current: BTreeMap<PathBuf, Option<u64>> = watch
+            .by_path
+            .iter()
+            .map(|(path, (_, generation))| (path.clone(), *generation))
+            .collect();
+        let (remove, add) = watch_diff(&current, &desired);
+        assert!(remove.is_empty());
+        assert!(add.is_empty());
+        watch.sync(&desired);
+        assert_eq!(watch.by_path.get(&unit).copied(), Some((old_wd, Some(10))));
+
+        // Recreate the directory at the same path and leave IN_IGNORED queued, as
+        // IN_Q_OVERFLOW would if it dropped that event before drain saw it.
+        fs::remove_dir(&unit).unwrap();
+        fs::create_dir(&unit).unwrap();
+        assert_eq!(watch.by_path.get(&unit).copied(), Some((old_wd, Some(10))));
+
+        desired.insert(unit.clone(), Some(11));
+        let (remove, add) = watch_diff(&current, &desired);
+        assert_eq!(remove, vec![unit.clone()]);
+        assert_eq!(add, vec![unit.clone()]);
+        watch.sync(&desired);
+
+        let (new_wd, generation) = watch.by_path.get(&unit).copied().expect("rewatched");
+        assert_eq!(generation, Some(11));
+        assert_ne!(new_wd, old_wd);
+        watch.sync(&desired);
+        assert_eq!(watch.by_path.get(&unit).copied(), Some((new_wd, Some(11))));
+
+        let child = unit.join("child");
+        fs::create_dir(&child).unwrap();
+        let (saw, overflow) = watch.drain();
+        assert!(saw, "the recreated directory is watched");
+        assert!(!overflow);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1999,7 +2441,7 @@ mod tests {
     }
 
     #[test]
-    fn sigterm_flushes_once_and_requests_detach() {
+    fn sigterm_flushes_once() {
         let dir = temp_dir("sigterm");
         let cfg = enabled_config(&dir);
         let clock = TestClock::new("2026-12-04T00:00:00Z", 2_000);
@@ -2036,8 +2478,6 @@ mod tests {
         clock.set("2026-12-04T00:01:00Z", 2_060);
         let step = plan(true, &tracked, CollectWake::Sigterm, &observed).unwrap();
         assert!(step.flush);
-        assert!(step.detach);
-        assert!(step.exit);
         let mut samples = vec![nic("eth0", 30, 20)];
         samples.extend(step.service_samples);
         let outcome = sample_once_with(

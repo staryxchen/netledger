@@ -46,6 +46,7 @@ netledger -c /path/to/config.toml check-config --json
 - 内核是否不低于 5.10
 - 主网卡 ifindex 是否可读
 - 当前进程的能力位。这条命令不需要 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`，结果只作提示
+- 当前二进制是否带 `ebpf` feature。未带时 `collect` 会进入 `degraded`，并继续只统计已配置网卡
 
 `unprivileged_bpf_disabled`、`bpf_jit_enable` 和 BTF 记在 notes 里。上述检查失败记为 warning，不阻止继续统计网卡流量。
 
