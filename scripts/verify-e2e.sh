@@ -6,13 +6,14 @@ if (( $# > 1 )); then
   exit 1
 fi
 
+caller_pwd="$(pwd -P)"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$repo_root"
 
 if (( $# == 1 )); then
   case "$1" in
     /*) bin_path="$1" ;;
-    *) bin_path="${repo_root}/$1" ;;
+    *) bin_path="${caller_pwd}/$1" ;;
   esac
 else
   cargo build --locked

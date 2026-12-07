@@ -104,8 +104,13 @@ if [[ ! "$build_time" =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}
 fi
 
 stage_dir="$(mktemp -d)"
+# Cleared after a successful rename. The EXIT trap removes a partial file if install or mv fails.
+pending_tmp=""
 cleanup() {
   rm -rf "$stage_dir"
+  if [[ -n "$pending_tmp" ]]; then
+    rm -f "$pending_tmp"
+  fi
 }
 trap cleanup EXIT
 
@@ -129,6 +134,30 @@ sha256_check() {
     echo "error: neither sha256sum nor shasum is installed" >&2
     exit 1
   fi
+}
+
+# Hosts that can execute the static binary they just built. Other machines
+# still receive both artifacts; only the version smoke is skipped.
+smoke_bin_name() {
+  local os="$1"
+  local machine="$2"
+  if [[ "$os" != "Linux" ]]; then
+    return 0
+  fi
+  case "$machine" in
+    x86_64) printf '%s\n' netledger-linux-amd64 ;;
+    aarch64 | arm64) printf '%s\n' netledger-linux-arm64 ;;
+  esac
+}
+
+stage_file() {
+  local mode="$1"
+  local src="$2"
+  local dest="$3"
+  pending_tmp="${dest%/*}/.${dest##*/}.tmp.$$"
+  install -m "$mode" "$src" "$pending_tmp"
+  mv -f "$pending_tmp" "$dest"
+  pending_tmp=""
 }
 
 install_bpf_linker() {
@@ -256,7 +285,137 @@ EOF
   fi
 }
 
+self_test_smoke_bin_name() {
+  local got
+  got="$(smoke_bin_name Linux x86_64)"
+  if [[ "$got" != "netledger-linux-amd64" ]]; then
+    echo "error: self-test x86_64 smoke binary was '${got}'" >&2
+    exit 1
+  fi
+  got="$(smoke_bin_name Linux aarch64)"
+  if [[ "$got" != "netledger-linux-arm64" ]]; then
+    echo "error: self-test aarch64 smoke binary was '${got}'" >&2
+    exit 1
+  fi
+  got="$(smoke_bin_name Linux arm64)"
+  if [[ "$got" != "netledger-linux-arm64" ]]; then
+    echo "error: self-test arm64 smoke binary was '${got}'" >&2
+    exit 1
+  fi
+  got="$(smoke_bin_name Linux riscv64)"
+  if [[ -n "$got" ]]; then
+    echo "error: self-test unexpected smoke binary for riscv64: '${got}'" >&2
+    exit 1
+  fi
+  got="$(smoke_bin_name Darwin aarch64)"
+  if [[ -n "$got" ]]; then
+    echo "error: self-test unexpected smoke binary for Darwin: '${got}'" >&2
+    exit 1
+  fi
+}
+
+self_test_stage_file_removes_partial() {
+  local parent
+  parent="$(mktemp -d)"
+  (
+    trap 'rm -rf "$parent"' EXIT
+    local rc leftovers
+    set +e
+  (
+    trap - EXIT
+    set -euo pipefail
+    stage_dir="${parent}/stage"
+    mkdir -p "$stage_dir" "${parent}/out"
+    pending_tmp=""
+    trap cleanup EXIT
+    install() {
+      local target="${@: -1}"
+      printf partial >"$target"
+      return 1
+    }
+    stage_file 0755 /dev/null "${parent}/out/netledger-linux-amd64"
+  )
+  rc=$?
+  set -e
+  if ((rc == 0)); then
+    echo "error: self-test expected stage_file install failure" >&2
+    exit 1
+  fi
+  leftovers="$(find "${parent}/out" -type f -print)"
+  if [[ -n "$leftovers" ]]; then
+    echo "error: self-test left partial install files after install failure" >&2
+    printf '%s\n' "$leftovers" >&2
+    exit 1
+  fi
+
+  printf kept >"${parent}/out/netledger-linux-amd64"
+  set +e
+  (
+    trap - EXIT
+    set -euo pipefail
+    stage_dir="${parent}/stage-mv"
+    mkdir -p "$stage_dir"
+    pending_tmp=""
+    trap cleanup EXIT
+    install() {
+      local target="${@: -1}"
+      printf partial >"$target"
+    }
+    mv() {
+      return 1
+    }
+    stage_file 0755 /dev/null "${parent}/out/netledger-linux-amd64"
+  )
+  rc=$?
+  set -e
+  if ((rc == 0)); then
+    echo "error: self-test expected stage_file mv failure" >&2
+    exit 1
+  fi
+  if [[ "$(cat "${parent}/out/netledger-linux-amd64")" != "kept" ]]; then
+    echo "error: self-test mv failure replaced the destination" >&2
+    exit 1
+  fi
+  leftovers="$(find "${parent}/out" -name '.*.tmp.*' -print)"
+  if [[ -n "$leftovers" ]]; then
+    echo "error: self-test left partial install files after mv failure" >&2
+    printf '%s\n' "$leftovers" >&2
+    exit 1
+  fi
+
+  rm -f "${parent}/out/netledger-linux-amd64"
+  (
+    trap - EXIT
+    set -euo pipefail
+    stage_dir="${parent}/stage-ok"
+    mkdir -p "$stage_dir"
+    pending_tmp=""
+    trap cleanup EXIT
+    install() {
+      local target="${@: -1}"
+      printf ok >"$target"
+    }
+    mv() {
+      command mv "$@"
+    }
+    stage_file 0644 /dev/null "${parent}/out/SHA256SUMS"
+  )
+  if [[ "$(cat "${parent}/out/SHA256SUMS")" != "ok" ]]; then
+    echo "error: self-test stage_file did not install the destination" >&2
+    exit 1
+  fi
+  leftovers="$(find "${parent}/out" -name '.*.tmp.*' -print)"
+  if [[ -n "$leftovers" ]]; then
+    echo "error: self-test left temporary files after a successful install" >&2
+    printf '%s\n' "$leftovers" >&2
+    exit 1
+  fi
+  )
+}
+
 if [[ "$self_test" == true ]]; then
+  self_test_smoke_bin_name
+  self_test_stage_file_removes_partial
   self_test_install_bpf_linker_tmpdir
   echo "build-release: self-test OK"
   exit 0
@@ -367,8 +526,12 @@ mapfile -t sorted_names < <(printf '%s\n' "${built_names[@]}" | LC_ALL=C sort)
   sha256_check SHA256SUMS >/dev/null
 )
 
-if [[ "$smoke" == true && "$(uname -s)" == "Linux" && "$(uname -m)" == "x86_64" ]]; then
-  smoke_bin="${stage_dir}/netledger-linux-amd64"
+smoke_name=""
+if [[ "$smoke" == true ]]; then
+  smoke_name="$(smoke_bin_name "$(uname -s)" "$(uname -m)")"
+fi
+if [[ -n "$smoke_name" ]]; then
+  smoke_bin="${stage_dir}/${smoke_name}"
   expected_version="netledger ${version} (commit ${commit}, built ${build_time})"
 
   got_flag="$("$smoke_bin" --version)"
@@ -407,14 +570,9 @@ mkdir -p "$out_dir_target"
 out_dir_abs="$(cd "$out_dir_target" && pwd -P)"
 
 for name in "${sorted_names[@]}"; do
-  tmp_dest="${out_dir_abs}/.${name}.tmp.$$"
-  install -m 0755 "${stage_dir}/${name}" "$tmp_dest"
-  mv -f "$tmp_dest" "${out_dir_abs}/${name}"
+  stage_file 0755 "${stage_dir}/${name}" "${out_dir_abs}/${name}"
 done
-
-tmp_sums="${out_dir_abs}/.SHA256SUMS.tmp.$$"
-install -m 0644 "${stage_dir}/SHA256SUMS" "$tmp_sums"
-mv -f "$tmp_sums" "${out_dir_abs}/SHA256SUMS"
+stage_file 0644 "${stage_dir}/SHA256SUMS" "${out_dir_abs}/SHA256SUMS"
 
 (
   cd "$out_dir_abs"

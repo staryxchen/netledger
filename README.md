@@ -19,7 +19,7 @@
 - **Phase 0**：仓库规范、ADR 文档、PR 模板、静态构建脚本与 CI/CD（已完成）。
 - **Phase 1（MVP）**：主网卡自然日/自然月流量统计（`check-config`、`sample`、`status`、`history`，已完成）。
 - **Phase 2**：基于 cgroup v2 按 systemd 服务分流统计，并与主网卡交叉核对（`collect`、单一 `netledger.service`，已完成）。
-- **Phase 3（可选）**：按需补齐自定义结算日/配额告警、终端实时速率视图与回环专用 Prometheus `/metrics`。
+- **Phase 3（可选）**：外部计数器接入的按用户代理流量统计（#11），以及自定义结算日/配额告警、终端实时速率视图与回环专用 Prometheus `/metrics`（#8）。
 
 ## 文档
 

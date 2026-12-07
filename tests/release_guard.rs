@@ -172,3 +172,123 @@ fn build_release_self_test_rejects_other_arguments() {
         );
     }
 }
+
+#[test]
+fn publish_release_self_test() {
+    let script = repo_root().join("scripts/publish-release.sh");
+    let output = run_bash(&script, &["--self-test"]);
+    assert_success(&output, "publish-release --self-test");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("publish-release: self-test OK"),
+        "unexpected self-test output:\n{stdout}"
+    );
+}
+
+#[test]
+fn publish_release_self_test_rejects_other_arguments() {
+    let script = repo_root().join("scripts/publish-release.sh");
+    let output = run_bash(&script, &["--self-test", "release"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "expected failure\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("usage:") && stderr.contains("--self-test"),
+        "expected self-test usage on stderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains("self-test OK"),
+        "self-test ran despite extra arguments"
+    );
+}
+
+fn remove_on_drop(path: &std::path::Path) -> impl Drop {
+    struct Guard(std::path::PathBuf);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _ = fs::create_dir_all(path);
+    Guard(path.to_path_buf())
+}
+
+fn assert_script_resolves_relative_binary(script_name: &str) {
+    let root = repo_root();
+    let scratch = std::env::temp_dir().join(format!(
+        "netledger-{script_name}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _guard = remove_on_drop(&scratch);
+    let physical = fs::canonicalize(&scratch).unwrap_or_else(|err| {
+        panic!("canonicalize {}: {err}", scratch.display());
+    });
+    let output = Command::new("bash")
+        .arg(root.join("scripts").join(script_name))
+        .arg("missing-bin")
+        .current_dir(&physical)
+        .output()
+        .unwrap_or_else(|err| panic!("run {script_name}: {err}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = physical.join("missing-bin");
+    assert!(
+        !output.status.success(),
+        "{script_name} should fail for a missing binary\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&expected.display().to_string()),
+        "{script_name} did not resolve the relative binary from the caller cwd.\nexpected: {}\nstderr:\n{stderr}",
+        expected.display()
+    );
+}
+
+fn assert_script_keeps_absolute_binary_path(script_name: &str) {
+    let root = repo_root();
+    let scratch = std::env::temp_dir().join(format!(
+        "netledger-{script_name}-abs-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let _guard = remove_on_drop(&scratch);
+    let missing = fs::canonicalize(&scratch)
+        .unwrap_or_else(|err| panic!("canonicalize {}: {err}", scratch.display()))
+        .join("no-such-netledger");
+    let output = Command::new("bash")
+        .arg(root.join("scripts").join(script_name))
+        .arg(&missing)
+        .current_dir(&root)
+        .output()
+        .unwrap_or_else(|err| panic!("run {script_name}: {err}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "{script_name} should fail for a missing absolute binary\n{stderr}"
+    );
+    assert!(
+        stderr.contains(&missing.display().to_string()),
+        "{script_name} rewrote an absolute binary path.\nexpected: {}\nstderr:\n{stderr}",
+        missing.display()
+    );
+}
+
+#[test]
+fn verify_scripts_resolve_relative_binaries_from_the_caller_cwd() {
+    assert_script_resolves_relative_binary("verify-e2e.sh");
+    assert_script_resolves_relative_binary("verify-ebpf.sh");
+}
+
+#[test]
+fn verify_scripts_keep_absolute_binary_paths() {
+    assert_script_keeps_absolute_binary_path("verify-e2e.sh");
+    assert_script_keeps_absolute_binary_path("verify-ebpf.sh");
+}
