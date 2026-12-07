@@ -195,6 +195,9 @@ impl Config {
             )));
         }
 
+        crate::cgroup::check_unit_limit(raw.services.units.len())
+            .map_err(|err| ConfigError::Validation(err.to_string()))?;
+
         let mut seen_units = HashSet::new();
         for unit in &raw.services.units {
             validate_service_unit(unit)?;
@@ -471,5 +474,41 @@ mod tests {
             )
             .is_err()
         );
+
+        let max_units = (0..crate::cgroup::MAX_UNITS)
+            .map(|i| format!("\"u{i}.service\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ok_cfg = Config::from_toml_str(&format!(
+            r#"
+            [[interfaces]]
+            name = "eth0"
+
+            [services]
+            enabled = true
+            units = [{max_units}]
+            "#
+        ))
+        .unwrap();
+        assert_eq!(ok_cfg.services.units.len(), crate::cgroup::MAX_UNITS);
+
+        let too_many_units = (0..=crate::cgroup::MAX_UNITS)
+            .map(|i| format!("\"u{i}.service\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        for enabled in [true, false] {
+            let err = Config::from_toml_str(&format!(
+                r#"
+                [[interfaces]]
+                name = "eth0"
+
+                [services]
+                enabled = {enabled}
+                units = [{too_many_units}]
+                "#
+            ))
+            .unwrap_err();
+            assert!(err.to_string().contains("32"));
+        }
     }
 }

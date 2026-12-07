@@ -29,6 +29,17 @@ fn error_chain(err: &impl std::error::Error) -> String {
     crate::collect::format_error_chain(err)
 }
 
+fn is_missing_key_error(err: &aya::maps::MapError) -> bool {
+    match err {
+        aya::maps::MapError::KeyNotFound | aya::maps::MapError::ElementNotFound => true,
+        aya::maps::MapError::SyscallError(syscall) => {
+            syscall.io_error.kind() == std::io::ErrorKind::NotFound
+        }
+        aya::maps::MapError::IoError(io_err) => io_err.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct MapCounters {
@@ -46,7 +57,7 @@ pub struct AttachHandle {
     ingress: Option<CgroupSkbLink>,
     egress: Option<SchedClassifierLink>,
     ifindex: u32,
-    known_ids: Vec<u64>,
+    known_ids: Vec<(u64, u32)>,
 }
 
 impl AttachHandle {
@@ -85,13 +96,52 @@ impl AttachHandle {
         self.ifindex
     }
 
-    pub fn sync_ids(&mut self, ids: &[(u64, u32)]) -> Result<(), String> {
-        let stale: Vec<u64> = self
-            .known_ids
-            .iter()
-            .copied()
-            .filter(|id| !ids.iter().any(|(key, _)| key == id))
-            .collect();
+    pub fn remove_stale_ids(
+        &mut self,
+        active_ids: &[(u64, u32)],
+        reset_slots: &[u32],
+        preserve_slots: &[u32],
+    ) -> Result<(), String> {
+        let (kept, failed) = {
+            let map = self
+                .ebpf
+                .map_mut("CGROUP_SLOTS")
+                .ok_or("missing CGROUP_SLOTS map")?;
+            let mut slots: HashMap<_, u64, u32> =
+                HashMap::try_from(map).map_err(|err| error_chain(&err))?;
+            let mut kept = Vec::with_capacity(self.known_ids.len());
+            let mut failed: Option<String> = None;
+            for &(id, slot) in &self.known_ids {
+                if preserve_slots.contains(&slot) && !reset_slots.contains(&slot) {
+                    kept.push((id, slot));
+                    continue;
+                }
+                let stale = !active_ids.contains(&(id, slot)) || reset_slots.contains(&slot);
+                if !stale {
+                    kept.push((id, slot));
+                    continue;
+                }
+                match slots.remove(&id) {
+                    Ok(()) => {}
+                    Err(err) if is_missing_key_error(&err) => {}
+                    Err(err) => {
+                        kept.push((id, slot));
+                        if failed.is_none() {
+                            failed = Some(error_chain(&err));
+                        }
+                    }
+                }
+            }
+            (kept, failed)
+        };
+        self.known_ids = kept;
+        match failed {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    pub fn insert_ids(&mut self, active_ids: &[(u64, u32)]) -> Result<(), String> {
         let (known, failed) = {
             let map = self
                 .ebpf
@@ -99,23 +149,21 @@ impl AttachHandle {
                 .ok_or("missing CGROUP_SLOTS map")?;
             let mut slots: HashMap<_, u64, u32> =
                 HashMap::try_from(map).map_err(|err| error_chain(&err))?;
-            let mut known: Vec<u64> = self
-                .known_ids
-                .iter()
-                .copied()
-                .filter(|id| !stale.contains(id))
-                .collect();
-            for id in &stale {
-                let _ = slots.remove(id);
-            }
+            let mut known = self.known_ids.clone();
             let mut failed = None;
-            for (id, slot) in ids {
-                if let Err(err) = slots.insert(id, slot, 0) {
+            for &(id, slot) in active_ids {
+                if known
+                    .iter()
+                    .any(|&(known_id, known_slot)| known_id == id && known_slot != slot)
+                {
+                    continue;
+                }
+                if let Err(err) = slots.insert(&id, &slot, 0) {
                     failed = Some(error_chain(&err));
                     break;
                 }
-                if !known.contains(id) {
-                    known.push(*id);
+                if !known.contains(&(id, slot)) {
+                    known.push((id, slot));
                 }
             }
             (known, failed)
@@ -144,7 +192,7 @@ pub fn attach(ifindex: u32, ids: &[(u64, u32)], hook: EgressHook) -> Result<Atta
         ingress: None,
         egress: None,
         ifindex,
-        known_ids: ids.iter().map(|(id, _)| *id).collect(),
+        known_ids: ids.to_vec(),
     };
     handle.ingress = Some(attach_ingress(&mut handle.ebpf)?);
     match hook {

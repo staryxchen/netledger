@@ -199,7 +199,8 @@ pub fn sample_once(
 /// Executes one crash-consistent sampling cycle.
 ///
 /// [`SamplePurpose::Manual`] does not put configured service units on the expected list, so a
-/// manual sample cannot mark an existing service cursor missing. [`SamplePurpose::Collect`] does.
+/// manual sample cannot mark an existing service cursor missing. [`SamplePurpose::Collect`] does
+/// when `config.services.enabled` is true.
 pub fn sample_once_with(
     config: &Config,
     source: &dyn CounterSource,
@@ -207,7 +208,7 @@ pub fn sample_once_with(
     store: &LedgerStore,
     purpose: SamplePurpose,
 ) -> Result<SampleOutcome, SamplerError> {
-    if purpose == SamplePurpose::Collect {
+    if purpose == SamplePurpose::Collect && config.services.enabled {
         if let Err(err) = crate::cgroup::check_unit_limit(config.services.units.len()) {
             return Err(SamplerError::State(err.to_string()));
         }
@@ -266,14 +267,14 @@ pub fn sample_once_with(
         None => DayBucket::new(curr_date),
     };
 
-    // Configured interfaces, plus (on the collect path) configured service units that had no
-    // sample this cycle. Keys the source did return are always included.
+    // Configured interfaces, plus (on the collect path with services enabled) configured service
+    // units that had no sample this cycle. Keys the source did return are always included.
     let mut expected_entities: Vec<EntityKey> = config
         .interfaces
         .iter()
         .map(|i| EntityKey::Interface(i.name.clone()))
         .collect();
-    if purpose == SamplePurpose::Collect {
+    if purpose == SamplePurpose::Collect && config.services.enabled {
         for unit in &config.services.units {
             let key = EntityKey::Service(unit.clone());
             if !expected_entities.contains(&key) {
@@ -921,7 +922,7 @@ mod tests {
             primary = false
 
             [services]
-            enabled = false
+            enabled = true
             units = [{joined}]
             "#,
             dir.display()
@@ -1172,9 +1173,10 @@ mod tests {
     #[test]
     fn collect_rejects_more_than_32_configured_units() {
         let dir = temp_dir("too-many-units");
-        let units: Vec<String> = (0..33).map(|i| format!("unit{i}.service")).collect();
+        let units: Vec<String> = (0..32).map(|i| format!("unit{i}.service")).collect();
         let refs: Vec<&str> = units.iter().map(String::as_str).collect();
-        let cfg = service_config(&dir, &refs);
+        let mut cfg = service_config(&dir, &refs);
+        cfg.services.units.push("unit32.service".to_string());
         let store = LedgerStore::new(&dir);
         let clock = MockClock::new("2026-12-04T00:00:00Z", 1_000, "boot-1");
         let source = MockSource::new(vec![iface_sample("eth0", 1, 1, 2)]);
@@ -1182,6 +1184,54 @@ mod tests {
             sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap_err();
         assert!(err.to_string().contains("32"));
         assert!(!store.current_path().exists());
+
+        cfg.services.enabled = false;
+        let outcome =
+            sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
+        assert!(
+            !outcome
+                .missing_entities
+                .iter()
+                .any(|entity| matches!(entity, EntityKey::Service(_)))
+        );
+        assert!(store.current_path().exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_with_services_disabled_keeps_nic_sampling_without_marking_services_missing() {
+        let dir = temp_dir("collect-disabled-services");
+        let mut cfg = service_config(&dir, &["app.service"]);
+        let store = LedgerStore::new(&dir);
+        let clock = MockClock::new("2026-12-04T00:00:00Z", 1_000, "boot-1");
+        let source = MockSource::new(vec![
+            iface_sample("eth0", 1_000, 2_000, 2),
+            iface_sample("wg0", 10, 20, 5),
+            service_sample("app.service", 100, 200, 10),
+        ]);
+        sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
+
+        cfg.services.enabled = false;
+        clock.set("2026-12-04T00:01:00Z", 1_060, "boot-1");
+        source.set(vec![
+            iface_sample("eth0", 1_500, 2_400, 2),
+            iface_sample("wg0", 15, 25, 5),
+        ]);
+        let outcome =
+            sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
+        assert!(
+            !outcome
+                .missing_entities
+                .iter()
+                .any(|entity| matches!(entity, EntityKey::Service(_)))
+        );
+        assert_eq!(
+            outcome.deltas[&EntityKey::Interface("eth0".to_string())],
+            TrafficBytes::new(500, 400)
+        );
+        let state = store.read_current().unwrap().unwrap();
+        assert!(!state.cursors.services["app.service"].missing);
 
         let _ = fs::remove_dir_all(&dir);
     }

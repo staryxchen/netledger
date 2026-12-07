@@ -4,6 +4,7 @@
 //! slot table. Ledger writes stay inside `sample_once`. `collect-health.json` is a
 //! separate file and does not advance ledger `seq`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -39,11 +40,32 @@ const IN_IGNORED: u32 = 0x0000_8000;
 const WATCH_MASK: u32 = IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVED_FROM | IN_MOVED_TO;
 
 const POLLIN: i16 = 0x1;
+const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
+const SHUTDOWN_SIGNALS: [i32; 2] = [SIGTERM, SIGINT];
 const SIG_BLOCK: i32 = 0;
 const SFD_CLOEXEC: i32 = 0x80000;
 const SFD_NONBLOCK: i32 = 0x800;
 const AT_FDCWD: i32 = -100;
+#[cfg(all(
+    any(test, feature = "ebpf"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const MEMBARRIER_CMD_GLOBAL: std::ffi::c_long = 1;
+#[cfg(all(
+    any(test, feature = "ebpf"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const EINVAL_ERRNO: i32 = 22;
+#[cfg(all(
+    any(test, feature = "ebpf"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+const ENOSYS_ERRNO: i32 = 38;
+#[cfg(all(any(test, feature = "ebpf"), target_arch = "x86_64"))]
+const SYS_MEMBARRIER: std::ffi::c_long = 324;
+#[cfg(all(any(test, feature = "ebpf"), target_arch = "aarch64"))]
+const SYS_MEMBARRIER: std::ffi::c_long = 283;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectError {
@@ -486,13 +508,21 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
 
     let mut link = Link::empty();
     let mut tracked = Vec::new();
+    let mut pending_zero_slots = BTreeSet::new();
     let mut baseline = false;
     let mut health = if config.services.enabled {
         match open_link(config) {
-            Opened::Ready(opened) => {
+            Opened::Ready {
+                link: opened,
+                search_limited,
+            } => {
                 link = opened;
                 baseline = true;
-                fresh_health(clock, BpfHealth::Ok, "")?
+                let reason = search_limited_reason(&search_limited);
+                if !reason.is_empty() {
+                    let _ = writeln!(io::stderr(), "warning: {reason}");
+                }
+                fresh_health(clock, BpfHealth::Ok, &reason)?
             }
             Opened::Degraded(reason) => fresh_health(clock, BpfHealth::Degraded, &reason)?,
         }
@@ -505,6 +535,7 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
             &env,
             &mut link,
             &mut tracked,
+            &mut pending_zero_slots,
             &mut health,
             CollectWake::Tick,
         )?;
@@ -522,6 +553,7 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
                 &env,
                 &mut link,
                 &mut tracked,
+                &mut pending_zero_slots,
                 &mut health,
                 CollectWake::Sigterm,
             )?;
@@ -546,11 +578,13 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
                     &env,
                     &mut link,
                     &mut tracked,
+                    &mut pending_zero_slots,
                     &mut health,
                     CollectWake::Tick,
                 )?;
                 link.shutdown();
                 tracked.clear();
+                pending_zero_slots.clear();
                 health = fresh_health(clock, BpfHealth::Degraded, "primary interface changed")?;
                 write_health(&config.general.data_dir, &health)?;
             }
@@ -558,11 +592,19 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
 
         if config.services.enabled && !link.is_live() && (tick_due || event.overflow) {
             match open_link(config) {
-                Opened::Ready(opened) => {
+                Opened::Ready {
+                    link: opened,
+                    search_limited,
+                } => {
                     link = opened;
                     tracked.clear();
+                    pending_zero_slots.clear();
                     baseline = true;
-                    health = fresh_health(clock, BpfHealth::Ok, "")?;
+                    let reason = search_limited_reason(&search_limited);
+                    if !reason.is_empty() {
+                        let _ = writeln!(io::stderr(), "warning: {reason}");
+                    }
+                    health = fresh_health(clock, BpfHealth::Ok, &reason)?;
                     write_health(&config.general.data_dir, &health)?;
                 }
                 Opened::Degraded(reason) => {
@@ -581,7 +623,14 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
             CollectWake::Rescan
         };
         baseline = false;
-        flush_best_effort(&env, &mut link, &mut tracked, &mut health, wake)?;
+        flush_best_effort(
+            &env,
+            &mut link,
+            &mut tracked,
+            &mut pending_zero_slots,
+            &mut health,
+            wake,
+        )?;
         if tick_due {
             next_tick = Instant::now() + FLUSH_INTERVAL;
             next_rescan = Instant::now() + RESCAN_INTERVAL;
@@ -591,21 +640,96 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
     }
 }
 
+struct ObservedSnapshot {
+    observed: Vec<Tracked>,
+    sums: Option<[netledger_bpf_abi::SlotCounters; 32]>,
+    admitted_ids: Vec<(u64, u32)>,
+    search_limited: Vec<String>,
+    preserved_slots: Vec<u32>,
+    pending_candidates: Vec<(u32, String, u64)>,
+}
+
+impl ObservedSnapshot {
+    fn empty() -> Self {
+        Self {
+            observed: Vec::new(),
+            sums: None,
+            admitted_ids: Vec::new(),
+            search_limited: Vec::new(),
+            preserved_slots: Vec::new(),
+            pending_candidates: Vec::new(),
+        }
+    }
+}
+
+fn search_limited_reason(units: &[String]) -> String {
+    if units.is_empty() {
+        String::new()
+    } else {
+        format!("cgroup search limit reached for: {}", units.join(", "))
+    }
+}
+
+trait SlotOps {
+    fn is_live(&self) -> bool;
+    fn sums(&self) -> Result<Option<[netledger_bpf_abi::SlotCounters; 32]>, String>;
+    fn remove_stale_ids(
+        &mut self,
+        active_ids: &[(u64, u32)],
+        reset_slots: &[u32],
+        preserve_slots: &[u32],
+    ) -> Result<(), String>;
+    fn wait_rcu_grace_period(&mut self) -> Result<(), String>;
+    fn zero_slot(&mut self, slot: u32) -> Result<(), String>;
+    fn insert_ids(&mut self, active_ids: &[(u64, u32)]) -> Result<(), String>;
+}
+
 fn flush_best_effort(
     env: &FlushEnv<'_>,
     link: &mut Link,
     tracked: &mut Vec<Tracked>,
+    pending_zero_slots: &mut BTreeSet<u32>,
     health: &mut CollectHealth,
     wake: CollectWake,
 ) -> Result<(), CollectError> {
-    let (observed, nic_only) = match observe(env.config, link) {
-        Ok(observed) => (observed, false),
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "error: {err}");
-            (Vec::new(), true)
-        }
-    };
-    finish_flush(env, link, tracked, health, wake, &observed, nic_only)
+    flush_best_effort_with(
+        env,
+        &FsCgroupTree,
+        link,
+        tracked,
+        pending_zero_slots,
+        health,
+        wake,
+    )
+}
+
+fn flush_best_effort_with(
+    env: &FlushEnv<'_>,
+    tree: &dyn CgroupTree,
+    link: &mut dyn SlotOps,
+    tracked: &mut Vec<Tracked>,
+    pending_zero_slots: &mut BTreeSet<u32>,
+    health: &mut CollectHealth,
+    wake: CollectWake,
+) -> Result<(), CollectError> {
+    let (snapshot, nic_only) =
+        match observe_with(env.config, tree, link, tracked, pending_zero_slots) {
+            Ok(snapshot) => (snapshot, false),
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "error: {err}");
+                (ObservedSnapshot::empty(), true)
+            }
+        };
+    finish_flush(
+        env,
+        link,
+        tracked,
+        pending_zero_slots,
+        health,
+        wake,
+        &snapshot,
+        nic_only,
+    )
 }
 
 fn fresh_health(
@@ -635,13 +759,13 @@ fn wait_timeout(enabled: bool, next_tick: Instant, next_rescan: Instant) -> i32 
 struct FlushEnv<'a> {
     config: &'a Config,
     clock: &'a dyn Clock,
-    nic: &'a ProcNetDevSource,
+    nic: &'a dyn CounterSource,
     store: &'a LedgerStore,
     quiet: bool,
 }
 
 struct LiveSource<'a> {
-    nic: &'a ProcNetDevSource,
+    nic: &'a dyn CounterSource,
     services: &'a [RawCounterSample],
 }
 
@@ -653,20 +777,33 @@ impl CounterSource for LiveSource<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_flush(
     env: &FlushEnv<'_>,
-    link: &mut Link,
+    link: &mut dyn SlotOps,
     tracked: &mut Vec<Tracked>,
+    pending_zero_slots: &mut BTreeSet<u32>,
     health: &mut CollectHealth,
     wake: CollectWake,
-    observed: &[Tracked],
+    snapshot: &ObservedSnapshot,
     nic_only: bool,
 ) -> Result<(), CollectError> {
     let attached = link.is_live() && !nic_only;
-    if attached && let Ok(Some(totals)) = link.sums() {
-        apply_slot_totals(tracked, &totals);
+    let mut health_dirty = false;
+    if attached && health.bpf == BpfHealth::Ok {
+        let next_reason = search_limited_reason(&snapshot.search_limited);
+        if health.reason != next_reason {
+            if !next_reason.is_empty() {
+                let _ = writeln!(io::stderr(), "warning: {next_reason}");
+            }
+            health.reason = next_reason;
+            health_dirty = true;
+        }
     }
-    let step = match plan(attached, tracked, wake, observed) {
+    if attached && let Some(totals) = snapshot.sums.as_ref() {
+        apply_slot_totals(tracked, totals);
+    }
+    let step = match plan(attached, tracked, wake, &snapshot.observed) {
         Ok(step) => step,
         Err(err) => {
             let _ = writeln!(io::stderr(), "error: {err}");
@@ -674,11 +811,76 @@ fn finish_flush(
         }
     };
     if !step.flush {
+        if attached && !pending_zero_slots.is_empty() {
+            let before_pending = pending_zero_slots.clone();
+            let reset_slots: Vec<u32> = pending_zero_slots.iter().copied().collect();
+            if quiesce_reset_slots(
+                link,
+                &snapshot.admitted_ids,
+                &reset_slots,
+                &snapshot.preserved_slots,
+            ) {
+                zero_and_insert_slots(
+                    link,
+                    &snapshot.admitted_ids,
+                    &reset_slots,
+                    pending_zero_slots,
+                );
+                admit_recovered_tracked(
+                    tracked,
+                    &before_pending,
+                    pending_zero_slots,
+                    &snapshot.pending_candidates,
+                );
+            }
+        }
+        if health_dirty && let Err(err) = write_health(&env.config.general.data_dir, health) {
+            let _ = writeln!(io::stderr(), "error: {err}");
+        }
         return Ok(());
     }
+
+    let mut reset_slots: Vec<u32> = pending_zero_slots
+        .iter()
+        .copied()
+        .chain(step.zero_slots.iter().copied())
+        .collect();
+    reset_slots.sort_unstable();
+    reset_slots.dedup();
+
+    let mut step_samples = step.service_samples;
+    let mut pre_quiesced = false;
+    let mut quiesce_failed = false;
+    if attached && !step.zero_slots.is_empty() {
+        if quiesce_reset_slots(
+            link,
+            &snapshot.admitted_ids,
+            &reset_slots,
+            &snapshot.preserved_slots,
+        ) {
+            pre_quiesced = true;
+            match link.sums() {
+                Ok(Some(final_totals)) => {
+                    refresh_reset_samples(
+                        &mut step_samples,
+                        tracked,
+                        &step.zero_slots,
+                        &final_totals,
+                    );
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "error: {err}");
+                }
+            }
+        } else {
+            quiesce_failed = true;
+        }
+    }
+
     let live = LiveSource {
         nic: env.nic,
-        services: &step.service_samples,
+        services: &step_samples,
     };
     match sample_once_with(
         env.config,
@@ -688,17 +890,39 @@ fn finish_flush(
         SamplePurpose::Collect,
     ) {
         Ok(outcome) => {
-            *tracked = step.next_tracked;
-            for slot in step.zero_slots {
-                if let Err(err) = link.zero_slot(slot) {
-                    let _ = writeln!(io::stderr(), "error: {err}");
+            let before_pending = pending_zero_slots.clone();
+            if attached {
+                if quiesce_failed {
+                    pending_zero_slots.extend(&reset_slots);
+                } else if pre_quiesced
+                    || quiesce_reset_slots(
+                        link,
+                        &snapshot.admitted_ids,
+                        &reset_slots,
+                        &snapshot.preserved_slots,
+                    )
+                {
+                    zero_and_insert_slots(
+                        link,
+                        &snapshot.admitted_ids,
+                        &reset_slots,
+                        pending_zero_slots,
+                    );
+                } else {
+                    pending_zero_slots.extend(&reset_slots);
                 }
             }
-            if link.is_live()
-                && let Err(err) = sync_link(env.config, link)
-            {
-                let _ = writeln!(io::stderr(), "error: {err}");
-            }
+            *tracked = step
+                .next_tracked
+                .into_iter()
+                .filter(|item| !pending_zero_slots.contains(&item.slot))
+                .collect();
+            admit_recovered_tracked(
+                tracked,
+                &before_pending,
+                pending_zero_slots,
+                &snapshot.pending_candidates,
+            );
             let snap = outcome.sampled_at.to_string();
             health.updated_at = snap.clone();
             if let Err(err) = write_health(&env.config.general.data_dir, health) {
@@ -710,9 +934,115 @@ fn finish_flush(
         }
         Err(err) => {
             let _ = writeln!(io::stderr(), "error: {err}");
+            if health_dirty
+                && let Err(write_err) = write_health(&env.config.general.data_dir, health)
+            {
+                let _ = writeln!(io::stderr(), "error: {write_err}");
+            }
         }
     }
     Ok(())
+}
+
+/// Remove stale/reset cgroup IDs and drain in-flight eBPF RCU readers before reading final
+/// quiescent counters or zeroing slots.
+fn quiesce_reset_slots(
+    link: &mut dyn SlotOps,
+    admitted_ids: &[(u64, u32)],
+    reset_slots: &[u32],
+    preserve_slots: &[u32],
+) -> bool {
+    if let Err(err) = link.remove_stale_ids(admitted_ids, reset_slots, preserve_slots) {
+        let _ = writeln!(io::stderr(), "error: {err}");
+        return false;
+    }
+    if !reset_slots.is_empty()
+        && let Err(err) = link.wait_rcu_grace_period()
+    {
+        let _ = writeln!(io::stderr(), "error: {err}");
+        return false;
+    }
+    true
+}
+
+/// Zero all quiesced reset slots, track any failed resets in `pending_zero_slots`, and admit
+/// active IDs only for slots not blocked on a pending reset.
+fn zero_and_insert_slots(
+    link: &mut dyn SlotOps,
+    admitted_ids: &[(u64, u32)],
+    reset_slots: &[u32],
+    pending_zero_slots: &mut BTreeSet<u32>,
+) {
+    for &slot in reset_slots {
+        match link.zero_slot(slot) {
+            Ok(()) => {
+                pending_zero_slots.remove(&slot);
+            }
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "error: {err}");
+                pending_zero_slots.insert(slot);
+            }
+        }
+    }
+    let safe_ids: Vec<(u64, u32)> = admitted_ids
+        .iter()
+        .copied()
+        .filter(|(_, slot)| !pending_zero_slots.contains(slot))
+        .collect();
+    if let Err(err) = link.insert_ids(&safe_ids) {
+        let _ = writeln!(io::stderr(), "error: {err}");
+    }
+}
+
+fn refresh_reset_samples(
+    samples: &mut [RawCounterSample],
+    tracked: &[Tracked],
+    reset_slots: &[u32],
+    final_totals: &[netledger_bpf_abi::SlotCounters],
+) {
+    for prev in tracked {
+        if !reset_slots.contains(&prev.slot) {
+            continue;
+        }
+        let Ok(index) = usize::try_from(prev.slot) else {
+            continue;
+        };
+        let Some(total) = final_totals.get(index) else {
+            continue;
+        };
+        for sample in samples.iter_mut() {
+            if matches!(&sample.entity, crate::source::EntityKey::Service(u) if u == &prev.state.unit)
+                && sample.generation_id == prev.state.generation_id
+            {
+                sample.rx_bytes = total.rx;
+                sample.tx_bytes = total.tx;
+            }
+        }
+    }
+}
+
+fn admit_recovered_tracked(
+    tracked: &mut Vec<Tracked>,
+    before_pending: &BTreeSet<u32>,
+    after_pending: &BTreeSet<u32>,
+    candidates: &[(u32, String, u64)],
+) {
+    for (slot, unit, generation_id) in candidates {
+        if before_pending.contains(slot)
+            && !after_pending.contains(slot)
+            && !tracked.iter().any(|item| item.slot == *slot)
+        {
+            tracked.push(Tracked {
+                slot: *slot,
+                state: UnitSlot {
+                    unit: unit.clone(),
+                    generation_id: *generation_id,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                },
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -725,55 +1055,86 @@ impl CounterSource for SliceSource {
     }
 }
 
-fn observe(config: &Config, link: &Link) -> Result<Vec<Tracked>, CollectError> {
+fn observe_with(
+    config: &Config,
+    tree: &dyn CgroupTree,
+    link: &dyn SlotOps,
+    tracked: &[Tracked],
+    pending_zero_slots: &BTreeSet<u32>,
+) -> Result<ObservedSnapshot, CollectError> {
     if !config.services.enabled || !link.is_live() {
-        return Ok(Vec::new());
+        return Ok(ObservedSnapshot::empty());
     }
+    let units = config
+        .services
+        .units
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let rollup = rollup_units(tree, &units)?;
     let sums = link.sums().map_err(CollectError::new)?;
     let Some(sums) = sums else {
-        return Ok(Vec::new());
+        return Ok(ObservedSnapshot::empty());
     };
-    let units = config
-        .services
-        .units
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let rollup = rollup_units(&FsCgroupTree, &units)?;
+    let admitted_ids = admit_ids(&rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
+    let search_limited = rollup.search_limited;
     let mut observed = Vec::new();
+    let mut preserved_slots = Vec::new();
+    let mut pending_candidates = Vec::new();
     for unit in rollup.units {
-        let Some(generation_id) = unit.generation_id else {
-            continue;
-        };
+        let slot = u32::from(unit.slot);
         let index = usize::from(unit.slot);
         let counters = sums.get(index).copied().unwrap_or_default();
-        observed.push(Tracked {
-            slot: u32::from(unit.slot),
-            state: UnitSlot {
-                unit: unit.unit,
-                generation_id,
-                rx_bytes: counters.rx,
-                tx_bytes: counters.tx,
-            },
-        });
+        if pending_zero_slots.contains(&slot) {
+            if let Some(generation_id) = unit.generation_id {
+                pending_candidates.push((slot, unit.unit, generation_id));
+            }
+            continue;
+        }
+        if let Some(generation_id) = unit.generation_id {
+            observed.push(Tracked {
+                slot,
+                state: UnitSlot {
+                    unit: unit.unit,
+                    generation_id,
+                    rx_bytes: counters.rx,
+                    tx_bytes: counters.tx,
+                },
+            });
+            continue;
+        }
+        // When fallback search hit the node budget, the unit may still be running. Keep any
+        // already-tracked generation and its CGROUP_SLOTS intact so counters are not reset.
+        if search_limited.iter().any(|limited| limited == &unit.unit)
+            && let Some(prev) = tracked.iter().find(|item| item.state.unit == unit.unit)
+        {
+            preserved_slots.push(slot);
+            observed.push(Tracked {
+                slot,
+                state: UnitSlot {
+                    unit: unit.unit,
+                    generation_id: prev.state.generation_id,
+                    rx_bytes: counters.rx,
+                    tx_bytes: counters.tx,
+                },
+            });
+        }
     }
-    Ok(observed)
-}
-
-fn sync_link(config: &Config, link: &mut Link) -> Result<(), CollectError> {
-    let units = config
-        .services
-        .units
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    let rollup = rollup_units(&FsCgroupTree, &units)?;
-    let pairs = admit_ids(&rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
-    link.sync_ids(&pairs).map_err(CollectError::new)
+    Ok(ObservedSnapshot {
+        observed,
+        sums: Some(sums),
+        admitted_ids,
+        search_limited,
+        preserved_slots,
+        pending_candidates,
+    })
 }
 
 enum Opened {
-    Ready(Link),
+    Ready {
+        link: Link,
+        search_limited: Vec<String>,
+    },
     Degraded(String),
 }
 
@@ -787,7 +1148,10 @@ fn open_link(config: &Config) -> Opened {
         AttachDecision::Degrade { reason } => Opened::Degraded(reason),
         AttachDecision::Attach { ifindex } => {
             match load_attached(config, ifindex, release.trim()) {
-                Ok(link) => Opened::Ready(link),
+                Ok((link, search_limited)) => Opened::Ready {
+                    link,
+                    search_limited,
+                },
                 Err(err) => Opened::Degraded(format!("attach failed: {err}")),
             }
         }
@@ -844,24 +1208,35 @@ impl CgroupTree for FsCgroupTree {
     }
 }
 
+#[repr(C)]
+struct FileHandle {
+    handle_bytes: u32,
+    handle_type: i32,
+    f_handle: [u8; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<FileHandle>() == 16);
+const _: () = assert!(std::mem::align_of::<FileHandle>() >= 4);
+
 fn read_kernfs_id(path: &Path) -> Option<u64> {
     let text = path.to_str()?;
     let c_path = std::ffi::CString::new(text).ok()?;
-    let mut raw = [0u8; 16];
-    raw[..4].copy_from_slice(&cgroup::CGROUP_HANDLE_BYTES.to_ne_bytes());
-    let mut mount_id = 0i32;
-    let rc = unsafe {
-        name_to_handle_at(
-            AT_FDCWD,
-            c_path.as_ptr(),
-            raw.as_mut_ptr(),
-            &mut mount_id,
-            0,
-        )
+    let mut handle = FileHandle {
+        handle_bytes: cgroup::CGROUP_HANDLE_BYTES,
+        handle_type: 0,
+        f_handle: [0u8; 8],
     };
+    let mut mount_id = 0i32;
+    // SAFETY: `c_path` is NUL-terminated and `handle` matches `struct file_handle` with
+    // 4-byte alignment and 8-byte `f_handle` capacity.
+    let rc = unsafe { name_to_handle_at(AT_FDCWD, c_path.as_ptr(), &mut handle, &mut mount_id, 0) };
     if rc != 0 {
         return None;
     }
+    let mut raw = [0u8; 16];
+    raw[0..4].copy_from_slice(&handle.handle_bytes.to_ne_bytes());
+    raw[4..8].copy_from_slice(&handle.handle_type.to_ne_bytes());
+    raw[8..16].copy_from_slice(&handle.f_handle);
     cgroup::parse_cgroup_id_handle(&raw).ok()
 }
 
@@ -876,6 +1251,20 @@ impl Link {
         Self::Idle
     }
 
+    fn bound_ifindex(&self) -> Option<u32> {
+        match self {
+            #[cfg(feature = "ebpf")]
+            Self::Live(handle) => Some(handle.ifindex()),
+            Self::Idle => None,
+        }
+    }
+
+    fn shutdown(&mut self) {
+        *self = Self::Idle;
+    }
+}
+
+impl SlotOps for Link {
     fn is_live(&self) -> bool {
         match self {
             #[cfg(feature = "ebpf")]
@@ -892,6 +1281,30 @@ impl Link {
         }
     }
 
+    fn remove_stale_ids(
+        &mut self,
+        active_ids: &[(u64, u32)],
+        reset_slots: &[u32],
+        preserve_slots: &[u32],
+    ) -> Result<(), String> {
+        match self {
+            #[cfg(feature = "ebpf")]
+            Self::Live(handle) => handle.remove_stale_ids(active_ids, reset_slots, preserve_slots),
+            Self::Idle => {
+                let _ = (active_ids, reset_slots, preserve_slots);
+                Ok(())
+            }
+        }
+    }
+
+    fn wait_rcu_grace_period(&mut self) -> Result<(), String> {
+        match self {
+            #[cfg(feature = "ebpf")]
+            Self::Live(_) => wait_linux_rcu_grace_period(),
+            Self::Idle => Ok(()),
+        }
+    }
+
     fn zero_slot(&mut self, slot: u32) -> Result<(), String> {
         match self {
             #[cfg(feature = "ebpf")]
@@ -903,31 +1316,50 @@ impl Link {
         }
     }
 
-    fn sync_ids(&mut self, ids: &[(u64, u32)]) -> Result<(), String> {
+    fn insert_ids(&mut self, active_ids: &[(u64, u32)]) -> Result<(), String> {
         match self {
             #[cfg(feature = "ebpf")]
-            Self::Live(handle) => handle.sync_ids(ids),
+            Self::Live(handle) => handle.insert_ids(active_ids),
             Self::Idle => {
-                let _ = ids;
+                let _ = active_ids;
                 Ok(())
             }
         }
     }
-
-    fn bound_ifindex(&self) -> Option<u32> {
-        match self {
-            #[cfg(feature = "ebpf")]
-            Self::Live(handle) => Some(handle.ifindex()),
-            Self::Idle => None,
-        }
-    }
-
-    fn shutdown(&mut self) {
-        *self = Self::Idle;
-    }
 }
 
-fn load_attached(config: &Config, ifindex: u32, release: &str) -> Result<Link, String> {
+#[cfg(all(
+    any(test, feature = "ebpf"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn wait_linux_rcu_grace_period() -> Result<(), String> {
+    // SAFETY: variadic `syscall` with `SYS_MEMBARRIER`, `MEMBARRIER_CMD_GLOBAL` (1), and
+    // flags `0` takes no pointers and runs Linux `synchronize_rcu()` across all CPUs so any
+    // in-flight eBPF program that read an evicted cgroup slot completes before `zero_slot()`.
+    let rc = unsafe { syscall(SYS_MEMBARRIER, MEMBARRIER_CMD_GLOBAL, 0 as std::ffi::c_long) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(ENOSYS_ERRNO | EINVAL_ERRNO)) {
+        return Ok(());
+    }
+    Err(format!("membarrier(MEMBARRIER_CMD_GLOBAL) failed: {err}"))
+}
+
+#[cfg(all(
+    any(test, feature = "ebpf"),
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn wait_linux_rcu_grace_period() -> Result<(), String> {
+    Ok(())
+}
+
+fn load_attached(
+    config: &Config,
+    ifindex: u32,
+    release: &str,
+) -> Result<(Link, Vec<String>), String> {
     let units = config
         .services
         .units
@@ -936,17 +1368,47 @@ fn load_attached(config: &Config, ifindex: u32, release: &str) -> Result<Link, S
         .collect::<Vec<_>>();
     let rollup = rollup_units(&FsCgroupTree, &units).map_err(|err| err.to_string())?;
     let pairs = admit_ids(&rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
+    let search_limited = rollup.search_limited;
     let hook = select_egress(false, release);
     #[cfg(feature = "ebpf")]
     {
         let handle = crate::bpf_attach::attach(ifindex, &pairs, hook)?;
-        Ok(Link::Live(handle))
+        Ok((Link::Live(handle), search_limited))
     }
     #[cfg(not(feature = "ebpf"))]
     {
-        let _ = (ifindex, pairs, hook);
+        let _ = (ifindex, pairs, search_limited, hook);
         Err("ebpf feature not compiled".to_string())
     }
+}
+
+#[repr(C)]
+struct SigSet([std::ffi::c_ulong; 16]);
+
+const _: () = assert!(std::mem::size_of::<SigSet>() == 128);
+const _: () = assert!(std::mem::align_of::<SigSet>() >= std::mem::align_of::<std::ffi::c_ulong>());
+
+fn build_shutdown_sigset() -> Result<SigSet, CollectError> {
+    let mut mask = SigSet([0; 16]);
+    // SAFETY: `mask` is properly aligned and sized for Linux `sigset_t`.
+    let rc = unsafe { sigemptyset(&mut mask) };
+    if rc != 0 {
+        return Err(CollectError::new(format!(
+            "sigemptyset failed: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    for sig in SHUTDOWN_SIGNALS {
+        // SAFETY: `mask` was initialized by `sigemptyset` above.
+        let rc = unsafe { sigaddset(&mut mask, sig) };
+        if rc != 0 {
+            return Err(CollectError::new(format!(
+                "sigaddset({sig}) failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+    }
+    Ok(mask)
 }
 
 struct SignalFd {
@@ -955,29 +1417,17 @@ struct SignalFd {
 
 impl SignalFd {
     fn install() -> Result<Self, CollectError> {
-        let mut mask = [0u8; 128];
-        let rc = unsafe { sigemptyset(mask.as_mut_ptr()) };
-        if rc != 0 {
-            return Err(CollectError::new(format!(
-                "sigemptyset failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        let rc = unsafe { sigaddset(mask.as_mut_ptr(), SIGTERM) };
-        if rc != 0 {
-            return Err(CollectError::new(format!(
-                "sigaddset failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        let rc = unsafe { sigprocmask(SIG_BLOCK, mask.as_ptr(), std::ptr::null_mut()) };
+        let mask = build_shutdown_sigset()?;
+        // SAFETY: `mask` is an initialized, aligned `sigset_t`.
+        let rc = unsafe { sigprocmask(SIG_BLOCK, &mask, std::ptr::null_mut()) };
         if rc != 0 {
             return Err(CollectError::new(format!(
                 "sigprocmask failed: {}",
                 io::Error::last_os_error()
             )));
         }
-        let fd = unsafe { signalfd(-1, mask.as_ptr(), SFD_CLOEXEC | SFD_NONBLOCK) };
+        // SAFETY: `mask` is an initialized, aligned `sigset_t`.
+        let fd = unsafe { signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK) };
         if fd < 0 {
             return Err(CollectError::new(format!(
                 "signalfd failed: {}",
@@ -1022,8 +1472,14 @@ impl SignalFd {
             overflow: false,
         };
         if event.signal {
-            let mut info = [0u8; 128];
-            let _ = unsafe { c_read(self.fd, info.as_mut_ptr().cast(), info.len()) };
+            let mut info = [0u64; 16];
+            let _ = unsafe {
+                c_read(
+                    self.fd,
+                    info.as_mut_ptr().cast(),
+                    std::mem::size_of_val(&info),
+                )
+            };
         }
         if let Some(watch) = watches {
             if polls[1].revents & POLLIN != 0 {
@@ -1147,14 +1603,16 @@ unsafe extern "C" {
     fn name_to_handle_at(
         dirfd: i32,
         pathname: *const std::ffi::c_char,
-        handle: *mut u8,
+        handle: *mut FileHandle,
         mount_id: *mut i32,
         flags: i32,
     ) -> i32;
-    fn sigemptyset(set: *mut u8) -> i32;
-    fn sigaddset(set: *mut u8, signum: i32) -> i32;
-    fn sigprocmask(how: i32, set: *const u8, oldset: *mut u8) -> i32;
-    fn signalfd(fd: i32, mask: *const u8, flags: i32) -> i32;
+    fn sigemptyset(set: *mut SigSet) -> i32;
+    fn sigaddset(set: *mut SigSet, signum: i32) -> i32;
+    #[cfg(test)]
+    fn sigismember(set: *const SigSet, signum: i32) -> i32;
+    fn sigprocmask(how: i32, set: *const SigSet, oldset: *mut SigSet) -> i32;
+    fn signalfd(fd: i32, mask: *const SigSet, flags: i32) -> i32;
     fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, pathname: *const std::ffi::c_char, mask: u32) -> i32;
@@ -1163,6 +1621,11 @@ unsafe extern "C" {
     fn c_read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
     #[link_name = "close"]
     fn c_close(fd: i32) -> i32;
+    #[cfg(all(
+        any(test, feature = "ebpf"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
 }
 
 #[cfg(test)]
@@ -1425,6 +1888,7 @@ mod tests {
             ],
             id_to_slot: std::collections::BTreeMap::new(),
             truncated: std::collections::BTreeMap::new(),
+            search_limited: Vec::new(),
         };
         assert_eq!(admit_ids(&rollup, 3), vec![(1, 0), (2, 1), (11, 0)]);
     }
@@ -1659,6 +2123,535 @@ mod tests {
             .collect();
         assert!(names.iter().any(|name| name == "collect-health.json"));
         assert!(names.iter().all(|name| !name.contains(".tmp.")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_sigset_includes_sigterm_and_sigint() {
+        let mask = build_shutdown_sigset().unwrap();
+        // SAFETY: `mask` was initialized by `build_shutdown_sigset`.
+        unsafe {
+            assert_eq!(sigismember(&mask, SIGTERM), 1);
+            assert_eq!(sigismember(&mask, SIGINT), 1);
+        }
+    }
+
+    #[test]
+    fn linux_rcu_grace_period_barrier_succeeds() {
+        wait_linux_rcu_grace_period().unwrap();
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum SlotOpRecord {
+        Sums,
+        RemoveStale(Vec<(u64, u32)>, Vec<u32>, Vec<u32>),
+        WaitRcu,
+        ZeroSlot(u32),
+        InsertIds(Vec<(u64, u32)>),
+    }
+
+    struct MockSlotOps {
+        totals: [SlotCounters; 32],
+        ops: RefCell<Vec<SlotOpRecord>>,
+        fail_remove: bool,
+        fail_zero: bool,
+        inflight_on_rcu: Option<(usize, u64, u64)>,
+    }
+
+    impl MockSlotOps {
+        fn new() -> Self {
+            Self {
+                totals: [SlotCounters::default(); 32],
+                ops: RefCell::new(Vec::new()),
+                fail_remove: false,
+                fail_zero: false,
+                inflight_on_rcu: None,
+            }
+        }
+
+        fn take_ops(&self) -> Vec<SlotOpRecord> {
+            std::mem::take(&mut *self.ops.borrow_mut())
+        }
+    }
+
+    impl SlotOps for MockSlotOps {
+        fn is_live(&self) -> bool {
+            true
+        }
+
+        fn sums(&self) -> Result<Option<[SlotCounters; 32]>, String> {
+            self.ops.borrow_mut().push(SlotOpRecord::Sums);
+            Ok(Some(self.totals))
+        }
+
+        fn remove_stale_ids(
+            &mut self,
+            active_ids: &[(u64, u32)],
+            reset_slots: &[u32],
+            preserve_slots: &[u32],
+        ) -> Result<(), String> {
+            self.ops.borrow_mut().push(SlotOpRecord::RemoveStale(
+                active_ids.to_vec(),
+                reset_slots.to_vec(),
+                preserve_slots.to_vec(),
+            ));
+            if self.fail_remove {
+                return Err("injected delete failure".to_string());
+            }
+            Ok(())
+        }
+
+        fn wait_rcu_grace_period(&mut self) -> Result<(), String> {
+            self.ops.borrow_mut().push(SlotOpRecord::WaitRcu);
+            // Simulate an in-flight eBPF execution finishing before the grace period ends.
+            if let Some((slot, rx, tx)) = self.inflight_on_rcu.take() {
+                self.totals[slot].rx = self.totals[slot].rx.wrapping_add(rx);
+                self.totals[slot].tx = self.totals[slot].tx.wrapping_add(tx);
+            }
+            Ok(())
+        }
+
+        fn zero_slot(&mut self, slot: u32) -> Result<(), String> {
+            self.ops.borrow_mut().push(SlotOpRecord::ZeroSlot(slot));
+            if self.fail_zero {
+                return Err("injected zero failure".to_string());
+            }
+            self.totals[usize::try_from(slot).unwrap()] = SlotCounters::default();
+            Ok(())
+        }
+
+        fn insert_ids(&mut self, active_ids: &[(u64, u32)]) -> Result<(), String> {
+            self.ops
+                .borrow_mut()
+                .push(SlotOpRecord::InsertIds(active_ids.to_vec()));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn flush_reads_sums_once_and_drains_inflight_writers_before_zeroing_slot() {
+        let dir = temp_dir("slot-order");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut health = CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:00:00Z");
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut ops = MockSlotOps::new();
+        ops.totals[0] = SlotCounters { rx: 100, tx: 10 };
+
+        let mut tree = crate::cgroup::MemoryCgroupTree::default();
+        tree.insert("system.slice/edge-proxy.service", 10).unwrap();
+
+        // 1. Baseline tick (no resets -> single sums(), no RCU wait).
+        flush_best_effort_with(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        assert_eq!(
+            ops.take_ops(),
+            vec![
+                SlotOpRecord::Sums,
+                SlotOpRecord::RemoveStale(vec![(10, 0)], vec![], vec![]),
+                SlotOpRecord::InsertIds(vec![(10, 0)]),
+            ]
+        );
+        assert!(pending.is_empty());
+
+        // 2. Unit restarts (gen 10 -> gen 11); an in-flight writer adds +55/+15 before the RCU
+        // grace period completes. The quiesced final sums() captures 200/40 for gen 10 before
+        // zero_slot wipes slot 0 and gen 11 is admitted.
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        ops.totals[0] = SlotCounters { rx: 145, tx: 25 };
+        ops.inflight_on_rcu = Some((0, 55, 15));
+        let mut restarted_tree = crate::cgroup::MemoryCgroupTree::default();
+        restarted_tree
+            .insert("system.slice/edge-proxy.service", 11)
+            .unwrap();
+        flush_best_effort_with(
+            &env,
+            &restarted_tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+        )
+        .unwrap();
+        assert_eq!(
+            ops.take_ops(),
+            vec![
+                SlotOpRecord::Sums,
+                SlotOpRecord::RemoveStale(vec![(11, 0)], vec![0], vec![]),
+                SlotOpRecord::WaitRcu,
+                SlotOpRecord::Sums,
+                SlotOpRecord::ZeroSlot(0),
+                SlotOpRecord::InsertIds(vec![(11, 0)]),
+            ]
+        );
+        assert_eq!(ops.totals[0], SlotCounters::default());
+        assert!(pending.is_empty());
+        let state = store.read_current().unwrap().unwrap();
+        assert_eq!(
+            state.cursors.services["edge-proxy.service"].generation_id,
+            10
+        );
+        assert_eq!(state.cursors.services["edge-proxy.service"].rx_bytes, 200);
+        assert_eq!(state.cursors.services["edge-proxy.service"].tx_bytes, 40);
+
+        // 3. Unit stops completely: stale gen 11 is removed, RCU drained, final sums persisted,
+        // then slot 0 zeroed.
+        clock.set("2026-12-04T00:02:00Z", 1_120);
+        ops.totals[0] = SlotCounters { rx: 30, tx: 5 };
+        let empty_tree = crate::cgroup::MemoryCgroupTree::default();
+        flush_best_effort_with(
+            &env,
+            &empty_tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+        )
+        .unwrap();
+        assert_eq!(
+            ops.take_ops(),
+            vec![
+                SlotOpRecord::Sums,
+                SlotOpRecord::RemoveStale(vec![], vec![0], vec![]),
+                SlotOpRecord::WaitRcu,
+                SlotOpRecord::Sums,
+                SlotOpRecord::ZeroSlot(0),
+                SlotOpRecord::InsertIds(vec![]),
+            ]
+        );
+        assert_eq!(ops.totals[0], SlotCounters::default());
+        assert!(pending.is_empty());
+        let state = store.read_current().unwrap().unwrap();
+        assert_eq!(
+            state.cursors.services["edge-proxy.service"].generation_id,
+            11
+        );
+        assert_eq!(state.cursors.services["edge-proxy.service"].rx_bytes, 30);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_remove_or_zero_blocks_slot_reuse_and_retries_without_double_counting() {
+        let dir = temp_dir("slot-fail-gate");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut health = CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:00:00Z");
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut ops = MockSlotOps::new();
+        ops.totals[0] = SlotCounters { rx: 100, tx: 10 };
+
+        let mut tree = crate::cgroup::MemoryCgroupTree::default();
+        tree.insert("system.slice/edge-proxy.service", 10).unwrap();
+        flush_best_effort_with(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        ops.take_ops();
+
+        // Restart gen 10 -> gen 11, but `remove_stale_ids` fails: must NOT zero or insert gen 11.
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        ops.totals[0] = SlotCounters { rx: 145, tx: 25 };
+        ops.fail_remove = true;
+        let mut restarted = crate::cgroup::MemoryCgroupTree::default();
+        restarted
+            .insert("system.slice/edge-proxy.service", 11)
+            .unwrap();
+        flush_best_effort_with(
+            &env,
+            &restarted,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+        )
+        .unwrap();
+        assert_eq!(
+            ops.take_ops(),
+            vec![
+                SlotOpRecord::Sums,
+                SlotOpRecord::RemoveStale(vec![(11, 0)], vec![0], vec![]),
+            ]
+        );
+        assert!(pending.contains(&0));
+        assert!(tracked.is_empty());
+        assert_eq!(ops.totals[0], SlotCounters { rx: 145, tx: 25 });
+
+        // Next rescan: remove succeeds, but `zero_slot` fails -> gen 11 must still be withheld
+        // from `insert_ids` and dirty counter 145 must not be booked as gen 11.
+        ops.fail_remove = false;
+        ops.fail_zero = true;
+        flush_best_effort_with(
+            &env,
+            &restarted,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+        )
+        .unwrap();
+        assert_eq!(
+            ops.take_ops(),
+            vec![
+                SlotOpRecord::Sums,
+                SlotOpRecord::RemoveStale(vec![(11, 0)], vec![0], vec![]),
+                SlotOpRecord::WaitRcu,
+                SlotOpRecord::ZeroSlot(0),
+                SlotOpRecord::InsertIds(vec![]),
+            ]
+        );
+        assert!(pending.contains(&0));
+        assert!(tracked.is_empty());
+        assert_eq!(ops.totals[0], SlotCounters { rx: 145, tx: 25 });
+
+        // Next rescan: `zero_slot` succeeds -> slot 0 clears, gen 11 is admitted, AND a
+        // zero-valued `Tracked` entry is established immediately for gen 11.
+        ops.fail_zero = false;
+        flush_best_effort_with(
+            &env,
+            &restarted,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+        )
+        .unwrap();
+        assert_eq!(
+            ops.take_ops(),
+            vec![
+                SlotOpRecord::Sums,
+                SlotOpRecord::RemoveStale(vec![(11, 0)], vec![0], vec![]),
+                SlotOpRecord::WaitRcu,
+                SlotOpRecord::ZeroSlot(0),
+                SlotOpRecord::InsertIds(vec![(11, 0)]),
+            ]
+        );
+        assert!(pending.is_empty());
+        assert_eq!(ops.totals[0], SlotCounters::default());
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].state.generation_id, 11);
+        assert_eq!(tracked[0].state.rx_bytes, 0);
+
+        // If gen 11 sends 25/5 bytes and immediately stops before the next observation, the
+        // zero-valued `Tracked` entry ensures its final counters are flushed and reset cleanly.
+        clock.set("2026-12-04T00:02:00Z", 1_120);
+        ops.totals[0] = SlotCounters { rx: 25, tx: 5 };
+        let stopped = crate::cgroup::MemoryCgroupTree::default();
+        flush_best_effort_with(
+            &env,
+            &stopped,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+        )
+        .unwrap();
+        assert!(tracked.is_empty());
+        assert_eq!(ops.totals[0], SlotCounters::default());
+        let d = jiff::civil::Date::constant(2026, 12, 4);
+        let range = store.read_range(d, d).unwrap();
+        assert_eq!(
+            range[&d].services["edge-proxy.service"],
+            crate::source::TrafficBytes::new(70, 20)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_limited_running_unit_preserves_counter_continuity_on_same_id_recovery() {
+        let dir = temp_dir("search-limited-continuity");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut health = CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:00:00Z");
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut ops = MockSlotOps::new();
+        ops.totals[1] = SlotCounters { rx: 100, tx: 10 };
+
+        // 1. `app.service` starts in a non-system.slice path and establishes baseline (gen 20).
+        let mut normal = crate::cgroup::MemoryCgroupTree::default();
+        normal.insert("custom.slice/app.service", 20).unwrap();
+        flush_best_effort_with(
+            &env,
+            &normal,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        ops.take_ops();
+
+        // 2. Tree grows past MAX_RESOLVE_NODES so `app.service` hits SearchLimit while still
+        // running: slot 1 must be preserved (not zeroed, not evicted) and traffic continues.
+        let mut crowded = crate::cgroup::MemoryCgroupTree::default();
+        for i in 0..1_100 {
+            crowded
+                .insert(&format!("n{i:04}"), u64::try_from(i).unwrap() + 100)
+                .unwrap();
+        }
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        ops.totals[1] = SlotCounters { rx: 145, tx: 25 };
+        flush_best_effort_with(
+            &env,
+            &crowded,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        assert_eq!(
+            ops.take_ops(),
+            vec![
+                SlotOpRecord::Sums,
+                SlotOpRecord::RemoveStale(vec![], vec![], vec![1]),
+                SlotOpRecord::InsertIds(vec![]),
+            ]
+        );
+        assert_eq!(ops.totals[1], SlotCounters { rx: 145, tx: 25 });
+        assert!(read_health(&dir).unwrap().reason.contains("app.service"));
+
+        // 3. Tree shrinks and `app.service` resolves again with the same gen 20 at rx=300:
+        // counter continuity is preserved (delta = 300 - 100 = 200, no under-count).
+        clock.set("2026-12-04T00:02:00Z", 1_120);
+        ops.totals[1] = SlotCounters { rx: 300, tx: 50 };
+        flush_best_effort_with(
+            &env,
+            &normal,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        assert!(read_health(&dir).unwrap().reason.is_empty());
+        let d = jiff::civil::Date::constant(2026, 12, 4);
+        let range = store.read_range(d, d).unwrap();
+        assert_eq!(
+            range[&d].services["app.service"],
+            crate::source::TrafficBytes::new(200, 40)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_limited_unit_surfaces_in_collect_health_and_clears_on_recovery() {
+        let dir = temp_dir("search-limited-health");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut health = CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:00:00Z");
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut ops = MockSlotOps::new();
+
+        let mut crowded = crate::cgroup::MemoryCgroupTree::default();
+        for i in 0..1_100 {
+            crowded
+                .insert(&format!("n{i:04}"), u64::try_from(i).unwrap() + 1)
+                .unwrap();
+        }
+        crowded
+            .insert("system.slice/edge-proxy.service", 9_001)
+            .unwrap();
+
+        // `app.service` hits MAX_RESOLVE_NODES while `edge-proxy.service` stays active.
+        flush_best_effort_with(
+            &env,
+            &crowded,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        let saved = read_health(&dir).unwrap();
+        assert_eq!(saved.bpf, BpfHealth::Ok);
+        assert!(saved.reason.contains("app.service"));
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].state.unit, "edge-proxy.service");
+
+        // Once `app.service` appears under system.slice, the warning reason clears.
+        crowded.insert("system.slice/app.service", 9_002).unwrap();
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        flush_best_effort_with(
+            &env,
+            &crowded,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+        )
+        .unwrap();
+        let cleared = read_health(&dir).unwrap();
+        assert_eq!(cleared.bpf, BpfHealth::Ok);
+        assert!(cleared.reason.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
