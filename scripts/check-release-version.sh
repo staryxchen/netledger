@@ -4,10 +4,9 @@
 # v0.1.0-rc.1). Stable tags must equal the single VERSION="v..." line in
 # docs/deploy.md. Prerelease tags still require that line to exist and be a
 # valid tag, but it may stay pinned to the last stable release.
-set -euo pipefail
 
 usage() {
-  echo "usage: $0 --self-test | $0 <tag> [repo_root]" >&2
+  echo "usage: $0 <tag> [repo_root]" >&2
 }
 
 read_package_version() {
@@ -105,145 +104,25 @@ check_release_version() {
   fi
 }
 
-write_manifest() {
-  local path="$1"
-  local version="$2"
-  mkdir -p "$(dirname "$path")"
-  if [[ -n "$version" ]]; then
-    cat > "$path" <<EOF
-[package]
-name = "example"
-version = "${version}"
-license = "MIT"
-
-[dependencies]
-example-dep = { version = "9.9.9" }
-EOF
-  else
-    cat > "$path" <<EOF
-[package]
-name = "example"
-license = "MIT"
-
-[dependencies]
-example-dep = { version = "9.9.9" }
-EOF
-  fi
-}
-
-write_tree() {
-  local root="$1"
-  local version="$2"
-  local abi="$3"
-  local ebpf="$4"
-  local deploy="$5"
-  rm -rf "$root"
-  write_manifest "${root}/Cargo.toml" "$version"
-  write_manifest "${root}/netledger-bpf-abi/Cargo.toml" "$abi"
-  write_manifest "${root}/netledger-ebpf/Cargo.toml" "$ebpf"
-  mkdir -p "${root}/docs"
-  printf 'intro\nVERSION="%s"\n' "$deploy" > "${root}/docs/deploy.md"
-}
-
-self_test() {
-  local tmp root err trap_cmd
-  tmp="$(mktemp -d)"
-  printf -v trap_cmd 'rm -rf %q' "$tmp"
-  trap "$trap_cmd" EXIT
-  root="${tmp}/repo"
-  err="${tmp}/err"
-
-  expect_ok() {
-    local tag="$1"
-    if ! check_release_version "$tag" "$root" 2>"$err"; then
-      echo "error: self-test expected success for tag ${tag}" >&2
-      cat "$err" >&2
-      exit 1
-    fi
-  }
-
-  expect_fail() {
-    local tag="$1"
-    local needle="$2"
-    if check_release_version "$tag" "$root" 2>"$err"; then
-      echo "error: self-test expected failure for tag ${tag}" >&2
-      exit 1
-    fi
-    if ! grep -Fq -- "$needle" "$err"; then
-      echo "error: self-test failure did not mention '${needle}'" >&2
-      cat "$err" >&2
-      exit 1
-    fi
-  }
-
-  write_tree "$root" "0.1.0" "0.1.0" "0.1.0" "v0.1.0"
-  expect_ok "v0.1.0"
-  expect_fail "v0.2.0" "does not match package version"
-  expect_fail "0.1.0" "tag must match"
-  expect_fail "vv0.1.0" "tag must match"
-
-  write_tree "$root" "0.1.0+build.1" "0.1.0+build.1" "0.1.0+build.1" "v0.1.0+build.1"
-  expect_ok "v0.1.0+build.1"
-
-  write_tree "$root" "0.1.0" "0.1.1" "0.1.0" "v0.1.0"
-  expect_fail "v0.1.0" "package versions differ"
-
-  write_tree "$root" "0.1.0" "0.1.0" "0.9.0" "v0.1.0"
-  expect_fail "v0.1.0" "package versions differ"
-
-  write_tree "$root" "0.1.0" "0.1.0" "0.1.0" "v0.9.0"
-  expect_fail "v0.1.0" "docs/deploy.md VERSION="
-
-  write_tree "$root" "0.2.0-rc.1" "0.2.0-rc.1" "0.2.0-rc.1" "v0.1.0"
-  expect_ok "v0.2.0-rc.1"
-  write_tree "$root" "0.2.0-rc.1" "0.2.0-rc.1" "0.2.0-rc.1" "v0.2.0-rc.1"
-  expect_ok "v0.2.0-rc.1"
-  write_tree "$root" "0.1.0" "0.1.0" "0.1.0" "v0.1.0"
-  expect_fail "v0.2.0-rc.1" "does not match package version"
-  write_tree "$root" "0.2.0-rc.1" "0.2.0-rc.2" "0.2.0-rc.1" "v0.1.0"
-  expect_fail "v0.2.0-rc.1" "package versions differ"
-  write_tree "$root" "0.2.0-rc.1" "0.2.0-rc.1" "0.2.0-rc.1" "vnot-a-tag"
-  expect_fail "v0.2.0-rc.1" "invalid docs/deploy.md VERSION"
-  write_tree "$root" "0.2.0-rc.1" "0.2.0-rc.1" "0.2.0-rc.1" "v0.1.0"
-  printf 'VERSION="v0.1.0"\n' >> "${root}/docs/deploy.md"
-  expect_fail "v0.2.0-rc.1" "exactly one"
-  rm -f "${root}/docs/deploy.md"
-  expect_fail "v0.2.0-rc.1" "missing ${root}/docs/deploy.md"
-
-  write_tree "$root" "" "0.1.0" "0.1.0" "v0.1.0"
-  expect_fail "v0.1.0" "missing [package] version"
-
-  write_tree "$root" "beta" "beta" "beta" "vbeta"
-  expect_fail "v0.1.0" "invalid package version"
-
-  write_tree "$root" "0.1.0" "0.1.0" "0.1.0" "v0.1.0"
-  printf 'VERSION="v0.1.0"\n' >> "${root}/docs/deploy.md"
-  expect_fail "v0.1.0" "exactly one"
-
-  rm -f "${root}/docs/deploy.md"
-  expect_fail "v0.1.0" "missing ${root}/docs/deploy.md"
-}
-
-if [[ $# -lt 1 || $# -gt 2 ]]; then
-  usage
-  exit 1
-fi
-
-if [[ "$1" == "--self-test" ]]; then
-  if [[ $# -ne 1 ]]; then
+main() {
+  if [[ $# -lt 1 || $# -gt 2 ]]; then
     usage
     exit 1
   fi
-  self_test
-  echo "check-release-version: self-test OK"
-  exit 0
-fi
+  if [[ "$1" == -* ]]; then
+    usage
+    exit 1
+  fi
+  tag="$1"
+  if [[ $# -eq 2 ]]; then
+    repo_root="$2"
+  else
+    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+  fi
+  check_release_version "$tag" "$repo_root"
+}
 
-tag="$1"
-if [[ $# -eq 2 ]]; then
-  repo_root="$2"
-else
-  repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -euo pipefail
+  main "$@"
 fi
-
-check_release_version "$tag" "$repo_root"

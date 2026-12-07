@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Offline repository checks. No root and no network.
-# Syntax, release-script self-tests, verifier path resolution, and metadata.
+# Syntax, scripts/tests, verifier path resolution, and metadata.
 set -euo pipefail
 
 usage() {
@@ -98,18 +98,24 @@ dump_streams() {
 }
 
 check_bash_syntax() {
-  local script found=0 self_seen=0
+  local script found=0 self_seen=0 tests_seen=0
   local nullglob_was=0
+  local -a scripts=()
   if shopt -q nullglob; then
     nullglob_was=1
   fi
   shopt -s nullglob
-  for script in "$repo_root"/scripts/*.sh; do
+  scripts+=("$repo_root"/scripts/*.sh)
+  scripts+=("$repo_root"/scripts/tests/*.sh)
+  for script in "${scripts[@]}"; do
     bash -n "$script"
     found=1
     if [[ "$script" == "$repo_root/scripts/verify-repo.sh" ]]; then
       self_seen=1
     fi
+    case "$script" in
+      "$repo_root"/scripts/tests/*.sh) tests_seen=1 ;;
+    esac
   done
   if ((nullglob_was == 0)); then
     shopt -u nullglob
@@ -119,6 +125,9 @@ check_bash_syntax() {
   fi
   if ((self_seen == 0)); then
     die "bash -n did not include scripts/verify-repo.sh"
+  fi
+  if ((tests_seen == 0)); then
+    die "bash -n did not include scripts/tests/*.sh"
   fi
 }
 
@@ -148,28 +157,22 @@ run_self_test() {
   fi
 }
 
-reject_self_test_args() {
-  local script="$1"
-  shift
-  local rc=0
-  : >"$stdout_file"
-  : >"$stderr_file"
-  set +e
-  bash "$script" "$@" >"$stdout_file" 2>"$stderr_file"
-  rc=$?
-  set -e
-  if ((rc == 0)); then
-    echo "error: expected failure for $(basename "$script") $*" >&2
-    dump_streams
-    exit 1
+run_script_tests() {
+  local script found=0
+  local nullglob_was=0
+  if shopt -q nullglob; then
+    nullglob_was=1
   fi
-  if ! grep -F -q 'usage:' "$stderr_file" || ! grep -F -q -- '--self-test' "$stderr_file"; then
-    echo "error: expected self-test usage on stderr for $(basename "$script") $*" >&2
-    dump_streams
-    exit 1
+  shopt -s nullglob
+  for script in "$repo_root"/scripts/tests/test-*.sh; do
+    found=1
+    run_self_test "$(basename "$script")" "self-test OK" bash "$script"
+  done
+  if ((nullglob_was == 0)); then
+    shopt -u nullglob
   fi
-  if grep -F -q 'self-test OK' "$stdout_file"; then
-    die "self-test ran despite extra arguments: $(basename "$script") $*"
+  if ((found == 0)); then
+    die "no scripts/tests/test-*.sh scripts found"
   fi
 }
 
@@ -290,32 +293,7 @@ check_service_unit() {
 check_bash_syntax
 
 check_workspace_version
-run_self_test \
-  "check-release-version --self-test" \
-  "check-release-version: self-test OK" \
-  bash "$repo_root/scripts/check-release-version.sh" --self-test
-
-run_self_test \
-  "build-release --self-test" \
-  "build-release: self-test OK" \
-  bash "$repo_root/scripts/build-release.sh" --self-test
-reject_self_test_args "$repo_root/scripts/build-release.sh" --self-test --smoke
-reject_self_test_args "$repo_root/scripts/build-release.sh" --smoke --self-test
-reject_self_test_args "$repo_root/scripts/build-release.sh" --self-test --ebpf
-reject_self_test_args "$repo_root/scripts/build-release.sh" --ebpf --self-test
-reject_self_test_args "$repo_root/scripts/build-release.sh" --self-test dist
-reject_self_test_args "$repo_root/scripts/build-release.sh" --self-test -- dist
-
-run_self_test \
-  "publish-release --self-test" \
-  "publish-release: self-test OK" \
-  bash "$repo_root/scripts/publish-release.sh" --self-test
-reject_self_test_args "$repo_root/scripts/publish-release.sh" --self-test release
-
-run_self_test \
-  "verify-ebpf --self-test" \
-  "verify-ebpf: self-test OK" \
-  bash "$repo_root/scripts/verify-ebpf.sh" --self-test
+run_script_tests
 
 assert_script_resolves_relative_binary verify-e2e.sh
 assert_script_resolves_relative_binary verify-ebpf.sh
