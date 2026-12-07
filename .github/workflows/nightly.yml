@@ -41,7 +41,8 @@ jobs:
       - run: cargo test --locked
       - run: cargo-audit audit
       - run: cargo-audit audit -f netledger-ebpf/Cargo.lock
-      - run: for f in scripts/*.sh; do bash -n "$f"; done
+      - name: Verify repository
+        run: ./scripts/verify-repo.sh
       - env:
           NETLEDGER_VERSION: nightly
           NETLEDGER_COMMIT: ${{ github.sha }}
@@ -53,8 +54,6 @@ jobs:
       - name: Verify embedded eBPF
         run: ./scripts/verify-ebpf-embed.sh dist target/bpfel-unknown-none/release/netledger-ebpf
       - run: ./scripts/verify-e2e.sh dist/netledger-linux-amd64
-      - name: Verify eBPF smoke self-test
-        run: ./scripts/verify-ebpf.sh --self-test
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist

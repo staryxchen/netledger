@@ -31,8 +31,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
-      - name: Verify eBPF smoke self-test
-        run: ./scripts/verify-ebpf.sh --self-test
+      - name: Verify repository
+        run: ./scripts/verify-repo.sh
 
   publish-dry-run:
     name: publish-dry-run
@@ -72,7 +72,6 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-      - run: for f in scripts/*.sh; do bash -n "$f"; done
       - env:
           NETLEDGER_VERSION: dev
           NETLEDGER_COMMIT: ${{ github.sha }}

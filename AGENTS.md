@@ -10,7 +10,7 @@
 
 - `src/`：Rust 源码与离线单元测试。
 - `deploy/`：单一 `netledger.service` 与示例配置。
-- `scripts/`：多架构静态构建（`build-release.sh`）、Release 发布（`publish-release.sh`）、离线验证（`verify-e2e.sh`）与可选的真机 eBPF 冒烟（`verify-ebpf.sh`）。
+- `scripts/`：多架构静态构建（`build-release.sh`）、Release 发布（`publish-release.sh`）、离线仓库检查（`verify-repo.sh`）、离线验证（`verify-e2e.sh`）与可选的真机 eBPF 冒烟（`verify-ebpf.sh`）。
 - `docs/`：架构决策（`design.md`）及使用/部署文档。
 - `.github/`：PR 模板与 GitHub Actions 流水线（`ci.yml`、`nightly.yml`、`release.yml`）。
 
@@ -41,12 +41,12 @@
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --locked
-for f in scripts/*.sh; do bash -n "$f"; done
+./scripts/verify-repo.sh
 ./scripts/build-release.sh --smoke dist
 ./scripts/verify-e2e.sh dist/netledger-linux-amd64
 ```
 
-`scripts/verify-ebpf.sh` 需要 root 和 `--ebpf` 二进制，不进入上述本地命令。`ci.yml`、`nightly.yml` 与 `release.yml` 都把 `ebpf-smoke` 当作硬门槛：失败会让流水线变红，并拦住 nightly 与 release 的发布。`ci.yml` 的 `publish-dry-run` 用只读 `contents: read` 与 `GH_TOKEN` 运行 `publish-release.sh --dry-run`，在打标签前拦住发布脚本的 `gh` 参数回归；离线检查是 `publish-release.sh --self-test`。
+`scripts/verify-ebpf.sh` 需要 root 和 `--ebpf` 二进制，不进入上述本地命令。`ci.yml`、`nightly.yml` 与 `release.yml` 都把 `ebpf-smoke` 当作硬门槛：失败会让流水线变红，并拦住 nightly 与 release 的发布。`ci.yml` 的 `publish-dry-run` 用只读 `contents: read` 与 `GH_TOKEN` 运行 `publish-release.sh --dry-run`，在打标签前拦住发布脚本的 `gh` 参数回归。离线对应检查由 `./scripts/verify-repo.sh` 运行 `publish-release.sh --self-test`。
 
 ## Issue 驱动、分支与 PR 规范
 

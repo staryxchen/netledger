@@ -11,7 +11,7 @@ Closes #
 - [ ] `cargo fmt --check`
 - [ ] `cargo clippy --all-targets -- -D warnings`
 - [ ] `cargo test --locked`
-- [ ] `for f in scripts/*.sh; do bash -n "$f"; done`
+- [ ] `./scripts/verify-repo.sh`
 - [ ] `./scripts/build-release.sh --smoke dist` (when touching CLI, build, or release flow)
 
 ## Checklist
