@@ -11,7 +11,7 @@
 没有 Rust 环境时，可以直接下载 `linux/amd64` 或 `linux/arm64` 静态二进制，并核对 `SHA256SUMS`。同时下载同一版本标签里的 `deploy/`。任何一步校验失败都会停下来，不会继续安装。
 
 ```sh
-VERSION="v0.1.1"
+VERSION="v0.1.2"
 case "$(uname -m)" in
   x86_64) ARCH="amd64" ;;
   aarch64) ARCH="arm64" ;;
