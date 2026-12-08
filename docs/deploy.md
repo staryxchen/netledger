@@ -9,7 +9,7 @@
 无 Rust 环境的 Linux 服务器可直接下载 `linux/amd64` 或 `linux/arm64` 静态二进制并核对 `SHA256SUMS`，同时拉取同版本标签的 `deploy/` 模板文件；任一步校验失败均立即中止而不执行后续安装：
 
 ```sh
-VERSION="v0.1.0"
+VERSION="v0.1.1"
 case "$(uname -m)" in
   x86_64) ARCH="amd64" ;;
   aarch64) ARCH="arm64" ;;
