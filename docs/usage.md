@@ -1,10 +1,10 @@
 # 使用指南
 
-`netledger` 默认读取 `/etc/netledger/config.toml`，可通过 `-c` / `--config` 覆盖。展示单位固定对齐 `vnstat` 默认 IEC 1024 进制（`B`、`KiB`、`MiB`、`GiB`、`TiB`）。
+`netledger` 默认读取 `/etc/netledger/config.toml`。换文件时用 `-c` 或 `--config`。文本单位固定为 IEC 1024，也就是 `B`、`KiB`、`MiB`、`GiB`、`TiB`。
 
 ## 1. 配置文件
 
-参考模板见 [deploy/config.toml.example](../deploy/config.toml.example)：
+模板在 [deploy/config.toml.example](../deploy/config.toml.example)。
 
 ```toml
 [general]
@@ -28,55 +28,66 @@ primary = true
 # units = ["edge-proxy.service", "ssh.socket"]
 ```
 
-- `general.timezone`：必须为合法 IANA 时区名称（如 `UTC`、`Asia/Shanghai`），决定自然日与自然月切分边界。
-- `[[interfaces]]`：单网卡时可省略 `primary`；多网卡时必须有且仅有一张 `primary = true`。禁用未知键名（`deny_unknown_fields`），拼写错误会在配置校验时直接报错。
-- `services.units` 只接受 `*.service` 与 `*.socket`。名称须有非空词干，且不能含 `/` 或 `..`；其他后缀会被拒绝。`ssh.socket` 与 `ssh.service` 是两行。只写后者不会计入前者的流量。Ubuntu 24.04 的 ssh 应写 `ssh.socket`。
+`general.timezone` 必须是合法的 IANA 时区名，例如 `UTC` 或 `Asia/Shanghai`。自然日和自然月按这个时区切分。
+
+只配置一块网卡时可以不写 `primary`。配置多块网卡时，必须有且只有一块 `primary = true`。未知字段会被拒绝，键名写错会在检查配置时失败。
+
+`services.units` 只接受 `*.service` 和 `*.socket`。后缀前面的名称不能为空，不能把 `.service` 这种空前缀写进来。名字里也不能有 `/` 或 `..`。别的后缀会被拒绝。`ssh.socket` 和 `ssh.service` 是两项。只写 `ssh.service` 时，不会把 `ssh.socket` 的流量算进去。Ubuntu 24.04 上的 ssh 应写 `ssh.socket`。
 
 ## 2. 常用命令
 
-### 2.1 `check-config`：校验配置与运行环境
+### 2.1 `check-config`
+
+检查配置和当前环境。
 
 ```sh
 netledger check-config
 netledger -c /path/to/config.toml check-config --json
 ```
 
-检查配置文件语法、时区、`/proc/net/dev` 可读性、`data_dir` 有效写权限（含相对路径与悬空符号链接检测）以及 `/sys/class/net/<iface>` 是否存在。
+配置解析失败、时区不合法或 unit 名不合法时，退出码是 1。`/proc/net/dev` 读不到也是 1。`data_dir` 已经存在，但不是目录、不能写，或者是悬空符号链接，同样是 1。相对路径会先解析，再按解析后的路径检查。
 
-`services.enabled = true` 时追加只读检查，不加载 BPF：
+网卡还没出现在 `/sys/class/net` 下，只记警告。`data_dir` 尚不存在，但最近的已存在上级目录可写、能够创建该目录，也只记警告。退出码仍是 0，状态行是 `status: OK (with warnings)`。
 
-- cgroup v2 是否为统一挂载
-- 内核是否不低于 5.10
-- 主网卡 ifindex 是否可读
-- 当前进程的能力位。这条命令不需要 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`，结果只作提示
-- 当前二进制是否带 `ebpf` feature。未带时 `collect` 会进入 `degraded`，并继续只统计已配置网卡
+`services.enabled = true` 时再做几项只读检查，不会加载 BPF。检查内容包括 cgroup v2 是不是统一挂载，内核是不是不低于 5.10，主网卡的 ifindex 能不能读到，以及当前进程的 capability。这条命令不需要 `CAP_BPF`、`CAP_PERFMON` 或 `CAP_NET_ADMIN`，打出来的能力位只供查看。它还会看当前二进制有没有带 `ebpf` feature。没带的话，`collect` 会记成 `degraded`，已经配置的网卡仍会继续统计。
 
-`unprivileged_bpf_disabled`、`bpf_jit_enable` 和 BTF 记在 notes 里。上述检查失败记为 warning，不阻止继续统计网卡流量。
+内核过旧、cgroup v2 不是统一挂载、ifindex 读不到，或者二进制没带 `ebpf`，都只是警告，退出码仍是 0。`unprivileged_bpf_disabled`、`bpf_jit_enable` 和 BTF 记在 notes 里。它们单独出现不会让命令失败。
 
-### 2.2 `sample`：执行单次采样
+### 2.2 `sample`
+
+手动采一次。
 
 ```sh
 netledger sample
 netledger sample --quiet
 ```
 
-- 首次采样仅建立基线（记录当前游标与 `boot_id` / `ifindex`，增量计为 `0`），不把系统此前存量计数算入安装当天。
-- `sample` 是手动单次采样。周期采样用 `collect`。
+第一次采样只记下当前游标、`boot_id` 和 `ifindex`，增量记为 0。安装之前已经存在的计数不会算进当天。
 
-### 2.3 `collect`：常驻采样
+周期采样用 `collect`。`sample` 不会进入常驻循环。
+
+### 2.3 `collect`
+
+常驻采集。
 
 ```sh
 netledger collect
 netledger collect --quiet
 ```
 
-- 每 60 秒把已配置的全部 `[[interfaces]]` 计数写入数据文件。`services.enabled = true` 且 BPF 已挂上时，同一次写入主网卡上的服务计数。
-- `services.enabled = false` 时，进程先放弃全部 capabilities，只统计已配置网卡，不加载 eBPF。主进程的 `CapEff`、`CapPrm`、`CapAmb`、`CapInh` 为空。
-- 修改 `enabled` 或 `units` 后执行 `systemctl restart netledger.service`。没有 reload。
-- 收到 `SIGTERM` 时先写完当前增量，再退出。`netledger.service` 用这个信号代替关机补采。
-- 打开归属后，`collect-health.json` 的 `bpf` 应为 `ok`。部署、能力字段和真机冒烟见 [部署指南](deploy.md)。
+平时每 60 秒把已配置网卡的计数写入数据文件。`services.enabled = true` 并且 eBPF 程序已经加载时，同一次写入也包含主网卡上的服务计数。在这种情况下，如果某个 unit 的 cgroup id 变了（例如目录被重建），会马上再写一次，不用等到下一个 60 秒。
 
-### 2.4 `status`：查看今日与本月汇总
+`services.enabled = false` 时，进程先丢掉全部 capabilities，只统计已配置网卡，不加载 eBPF。主进程的 `CapEff`、`CapPrm`、`CapAmb`、`CapInh` 都是空的。
+
+改了 `enabled` 或 `units` 之后，执行 `systemctl restart netledger.service`。没有 reload。
+
+收到 `SIGTERM` 时，先把当前增量写完再退出。`netledger.service` 用这个信号代替关机前再采一次。
+
+服务统计打开后，`collect-health.json` 里的 `bpf` 应为 `ok`。部署、权限和真机检查见 [部署指南](deploy.md)。
+
+### 2.4 `status`
+
+查看今日和本月。
 
 ```sh
 netledger status
@@ -85,22 +96,22 @@ netledger status --compact
 netledger status --json
 ```
 
-默认输出对齐 `vnstat` 风格的列对齐表（预估列基于目标网卡最后观测时间按时间线性外推）：
+默认是按列对齐的文本，风格接近 `vnstat`。`estimated` 取这块网卡最后一次观测的时刻，按当天或当月已经过的秒数，把当前累计流量线性推算到期末。下面例子的观测时刻是 2026-12-04 15:45:00（`Asia/Shanghai`）。屏幕上的时间只写到分钟。`--compact` 里的 `avg` 是把本月到目前为止的字节摊到一天。
 
 ```text
 eth0 (Asia/Shanghai, updated 2026-12-04 15:45)
-                   rx /          tx /       total /   estimated
-  today:     6.10 GiB /   12.32 GiB /   18.42 GiB /   28.10 GiB
-  2026-12:  24.50 GiB /   49.65 GiB /   74.15 GiB /  574.66 GiB
+                    rx /          tx /       total /   estimated
+  today:      6.10 GiB /   12.32 GiB /   18.42 GiB /   28.07 GiB
+  2026-12:   24.50 GiB /   49.65 GiB /   74.15 GiB /  628.69 GiB
 ```
 
-`--compact` 单行输出适合嵌入巡检快照脚本：
+`--compact` 适合放进巡检脚本。
 
 ```text
-eth0 today=18.42 GiB (rx=6.10 GiB tx=12.32 GiB) month=74.15 GiB avg=18.54 GiB/d est=574.66 GiB
+eth0 today=18.42 GiB (rx=6.10 GiB tx=12.32 GiB) month=74.15 GiB avg=20.28 GiB/d est=628.69 GiB
 ```
 
-服务归属打开，并且查看的是主网卡时，表后面多一段核对。配置中的每个 unit 占一行。统计数据里还有、但当前配置没写的 unit 也会列出来。最后一行是 `unattributed`。它等于主网卡字节减去各服务字节，接收和发送分开算，今天和本月也分开。负数保留负号。单位仍是 `B`、`KiB`、`MiB`、`GiB`、`TiB`。
+服务统计打开，并且查看的是主网卡时，表后面还有一段核对。配置里的每个 unit 占一行。数据文件里有、但当前配置没写的 unit 也会列出来。最后一行是 `unattributed`。它等于主网卡字节减去各服务字节，接收和发送分开算，今天和本月也分开。负数保留负号。单位仍是 `B`、`KiB`、`MiB`、`GiB`、`TiB`。下面这段只用来看排版和负的差额，和上面的网卡数字不是同一次采样。
 
 ```text
 services (primary eth0):
@@ -117,11 +128,13 @@ services (primary eth0):
 
 今天和本月共用同一套列宽。`--compact` 在行尾追加 `svc=<服务数> unattributed=<流量>`。这里的 `unattributed=` 只表示今天的差额。今天还没有服务数据时，不追加 `svc=` 和 `unattributed=`。
 
-`--json` 增加可省略的 `services` 和 `unattributed`。`schema_version` 仍是 1。关闭归属、查看非主网卡，或这一期没有服务数据时，这两个字段不出现。
+`--json` 可以多出 `services` 和 `unattributed`。这两个字段可以不出现。`schema_version` 仍是 1。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，这两个字段不会出现。
 
-`collect-health.json` 里 `bpf` 为 `degraded` 或 `off` 时，服务段会先打印该状态和原因；没有真实服务字节时，不打印全 0 的服务表。`--compact` 把同一条原因放在行尾，例如 `bpf=degraded (attach failed: clsact)`。原因为空时只写 `bpf=degraded` 或 `bpf=off`。原因里的换行和多余空白会收成一个空格，整行仍然只有一行。
+`collect-health.json` 里 `bpf` 为 `degraded` 或 `off` 时，服务段会先打印这个状态和原因。没有真实的服务字节时，不打印全是 0 的服务表。`--compact` 把同一条原因放在行尾，例如 `bpf=degraded (attach failed: clsact)`。原因是空的时候只写 `bpf=degraded` 或 `bpf=off`。原因里的换行和多余空白会并成一个空格，整行仍然只有一行。
 
-### 2.5 `history`：查看日/月历史
+### 2.5 `history`
+
+查看按日或按月的历史。
 
 ```sh
 netledger history                  # 默认最近 7 个自然日
@@ -132,12 +145,14 @@ netledger history --by-service
 netledger history --days 30 --by-service --json
 ```
 
-默认只显示网卡。`--by-service` 可以和 `--days`、`--months` 一起用。每个周期先给出主网卡，再给出各服务和 `unattributed`。某一期没有服务数据时，这一期只保留网卡行。`--by-service` 时，若 `bpf` 为 `degraded` 或 `off`，表头下方打印与 `status` 相同的状态行。
+默认只显示网卡。`--by-service` 可以和 `--days`、`--months` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`。某一期没有服务数据时，这一期只保留网卡行。加上 `--by-service` 时，如果 `bpf` 是 `degraded` 或 `off`，状态行打在标题下面、列名上面，内容和 `status` 相同。
 
-服务归属关闭时，`--by-service` 退出码为 1，并说明归属未启用。`-i` 指向非主网卡时，这个选项也会失败。服务字节只和主网卡核对。
+服务统计关闭时，`--by-service` 的退出码是 1，并说明服务统计没打开。`-i` 指向非主网卡时，这个选项也会失败。服务字节只和主网卡核对。
 
-## 3. 退出码约定
+## 3. 退出码
 
-- `0`：执行成功。
-- `1`：配置错误、IO/权限失败、环境异常、指定了未配置的网卡，或在归属关闭 / 非主网卡上使用 `--by-service`。
-- `2`：CLI 参数语法或选项组合错误。
+退出码 0 表示成功。`check-config` 只有警告时也是 0。网卡还没出现在 `/sys/class/net`，以及 `data_dir` 尚不存在但最近的已存在上级目录可写、能够创建该目录，都属于这种情况。
+
+退出码 1 表示失败。常见原因是配置错误、读写或权限失败、`/proc/net/dev` 不可读、`data_dir` 已存在但不能写、指定了未配置的网卡，或者在服务统计关闭、非主网卡上使用 `--by-service`。数据文件损坏、无法解析，或者 `schema_version` 不受支持时，`status`、`history`、`sample` 和 `collect` 也会以 1 退出。程序不会跳过这个文件，也不会自动重建。
+
+退出码 2 表示命令行参数或选项组合不合法。
