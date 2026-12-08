@@ -246,7 +246,7 @@ jobs:
             printf '| Difference | %s |\n' "$delta"
             printf '%s\n' ''
             printf '%s\n' '<details>'
-            printf '%s\n' '<summary>Per-file line coverage (`src/*.rs`)</summary>'
+            printf '%s\n' '<summary>Per-file line coverage (`src/**/*.rs`)</summary>'
             printf '%s\n' ''
             cat "${out}/table.md"
             printf '%s\n' ''
@@ -296,7 +296,7 @@ jobs:
             printf '| Difference | %s |\n' "$delta"
             printf '%s\n' ''
             printf '%s\n' '<details>'
-            printf '%s\n' '<summary>Per-file line coverage (`src/*.rs`)</summary>'
+            printf '%s\n' '<summary>Per-file line coverage (`src/**/*.rs`)</summary>'
             printf '%s\n' ''
             printf '%s\n' "$FILES"
             printf '%s\n' ''

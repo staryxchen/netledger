@@ -1,0 +1,834 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::Path;
+
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
+use serde::Serialize;
+
+use crate::cgroup::{self, SignedTraffic};
+use crate::collect::{self, BpfHealth};
+use crate::config::Config;
+use crate::ledger::{AnomalyCounts, LedgerError, LedgerStore};
+use crate::source::TrafficBytes;
+
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_HISTORY_DAYS: u32 = 7;
+pub const MAX_HISTORY_DAYS: u32 = 3650;
+pub const MAX_HISTORY_MONTHS: u32 = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportError {
+    pub message: String,
+}
+
+impl ReportError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ReportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ReportError {}
+
+impl From<LedgerError> for ReportError {
+    fn from(value: LedgerError) -> Self {
+        Self::new(value.to_string())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DayStatus {
+    pub date: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+    pub estimated_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MonthStatus {
+    pub month: String,
+    pub day_of_month: i8,
+    pub days_in_month: i8,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+    pub daily_avg_bytes: f64,
+    pub estimated_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ByteCount {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl ByteCount {
+    fn from_traffic(bytes: TrafficBytes) -> Self {
+        Self {
+            rx_bytes: bytes.rx_bytes,
+            tx_bytes: bytes.tx_bytes,
+            total_bytes: bytes.total(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SignedByteCount {
+    pub rx_bytes: i128,
+    pub tx_bytes: i128,
+    pub total_bytes: i128,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServiceStatusRow {
+    pub unit: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub today: Option<ByteCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month: Option<ByteCount>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct UnattributedStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub today: Option<SignedByteCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month: Option<SignedByteCount>,
+}
+
+/// Collector health shown by a query. `bpf = ok` is omitted; the service rows are the ledger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HealthSurface {
+    pub bpf: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StatusReport {
+    pub schema_version: u32,
+    pub interface: String,
+    pub timezone: String,
+    pub updated_at: Option<String>,
+    pub missing: bool,
+    pub today: DayStatus,
+    pub month: MonthStatus,
+    pub anomalies: AnomalyCounts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<ServiceStatusRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattributed: Option<UnattributedStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collect_health: Option<HealthSurface>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryGranularity {
+    Daily,
+    Monthly,
+}
+
+impl fmt::Display for HistoryGranularity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Daily => f.write_str("daily"),
+            Self::Monthly => f.write_str("monthly"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HistoryServiceRow {
+    pub unit: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HistoryRow {
+    pub period: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<HistoryServiceRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattributed: Option<SignedByteCount>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HistoryReport {
+    pub schema_version: u32,
+    pub interface: String,
+    pub timezone: String,
+    pub granularity: HistoryGranularity,
+    pub limit: u32,
+    pub rows: Vec<HistoryRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collect_health: Option<HealthSurface>,
+}
+
+pub fn resolve_interface<'a>(
+    config: &'a Config,
+    requested: Option<&str>,
+) -> Result<&'a str, ReportError> {
+    match requested {
+        None => Ok(&config.primary_interface().name),
+        Some(name) => {
+            if let Some(iface) = config.interfaces.iter().find(|iface| iface.name == name) {
+                Ok(iface.name.as_str())
+            } else {
+                let configured: Vec<&str> =
+                    config.interfaces.iter().map(|i| i.name.as_str()).collect();
+                Err(ReportError::new(format!(
+                    "interface '{name}' is not configured (configured: {})",
+                    configured.join(", ")
+                )))
+            }
+        }
+    }
+}
+
+pub fn build_status(
+    config: &Config,
+    requested_iface: Option<&str>,
+    now_ts: Timestamp,
+    store: &LedgerStore,
+) -> Result<StatusReport, ReportError> {
+    let iface = resolve_interface(config, requested_iface)?.to_string();
+    let tz = config.timezone();
+    let today = now_ts.to_zoned(tz.clone()).date();
+    let show_services = service_view(config, &iface);
+
+    let month_start_date = Date::new(today.year(), today.month(), 1)
+        .map_err(|err| ReportError::new(format!("invalid month start date: {err}")))?;
+    let snapshot = store.read_range_with_state(month_start_date, today)?;
+
+    let mut today_bytes = TrafficBytes::ZERO;
+    let mut month_bytes = TrafficBytes::ZERO;
+    let mut today_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
+    let mut month_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
+    for (date, bucket) in &snapshot.days {
+        if let Some(bytes) = bucket.interfaces.get(&iface) {
+            month_bytes.add_assign(*bytes);
+            if *date == today {
+                today_bytes.add_assign(*bytes);
+            }
+        }
+        if show_services {
+            add_service_map(&mut month_services, &bucket.services);
+            if *date == today {
+                add_service_map(&mut today_services, &bucket.services);
+            }
+        }
+    }
+
+    let (updated_at, missing, anomalies, obs_ts) = match snapshot.state {
+        Some(state) => {
+            let cursor = state.cursors.interfaces.get(&iface);
+            let obs_ts = match cursor {
+                Some(c) => Some(c.wall_time.parse::<Timestamp>().map_err(|err| {
+                    ReportError::new(format!("invalid cursor wall_time '{}': {err}", c.wall_time))
+                })?),
+                None => None,
+            };
+            let is_missing =
+                state.missing_interfaces.contains(&iface) || cursor.is_some_and(|c| c.missing);
+            (state.updated_at, is_missing, state.anomalies, obs_ts)
+        }
+        None => (None, false, AnomalyCounts::default(), None),
+    };
+
+    let day_elapsed = day_elapsed_secs(today, obs_ts, &tz)?;
+    let month_elapsed = month_elapsed_secs(today, obs_ts, &tz)?;
+
+    let today_est = day_elapsed
+        .and_then(|(elapsed, total)| linear_estimate(today_bytes.total(), elapsed, total));
+    let month_est = month_elapsed
+        .and_then(|(elapsed, total)| linear_estimate(month_bytes.total(), elapsed, total));
+    let daily_avg_bytes = match month_elapsed {
+        Some((elapsed, _)) if elapsed > 0 => {
+            (month_bytes.total() as f64) * 86_400.0 / (elapsed as f64)
+        }
+        _ => 0.0,
+    };
+
+    let (services, unattributed) = if show_services {
+        status_service_fields(
+            &config.services.units,
+            today_bytes,
+            &today_services,
+            month_bytes,
+            &month_services,
+        )?
+    } else {
+        (None, None)
+    };
+    let collect_health = if show_services {
+        health_surface(&config.general.data_dir)
+    } else {
+        None
+    };
+
+    Ok(StatusReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        interface: iface,
+        timezone: config.general.timezone.clone(),
+        updated_at,
+        missing,
+        today: DayStatus {
+            date: today.to_string(),
+            rx_bytes: today_bytes.rx_bytes,
+            tx_bytes: today_bytes.tx_bytes,
+            total_bytes: today_bytes.total(),
+            estimated_bytes: today_est,
+        },
+        month: MonthStatus {
+            month: format!("{:04}-{:02}", today.year(), today.month()),
+            day_of_month: today.day(),
+            days_in_month: today.days_in_month(),
+            rx_bytes: month_bytes.rx_bytes,
+            tx_bytes: month_bytes.tx_bytes,
+            total_bytes: month_bytes.total(),
+            daily_avg_bytes,
+            estimated_bytes: month_est,
+        },
+        anomalies,
+        services,
+        unattributed,
+        collect_health,
+    })
+}
+
+pub fn build_history(
+    config: &Config,
+    requested_iface: Option<&str>,
+    granularity: HistoryGranularity,
+    limit: u32,
+    now_ts: Timestamp,
+    store: &LedgerStore,
+    by_service: bool,
+) -> Result<HistoryReport, ReportError> {
+    if by_service && !config.services.enabled {
+        return Err(ReportError::new("service attribution is disabled"));
+    }
+    let iface = resolve_interface(config, requested_iface)?.to_string();
+    if by_service && iface != config.primary_interface().name {
+        return Err(ReportError::new(format!(
+            "service reconciliation is only available for the primary interface '{}'",
+            config.primary_interface().name
+        )));
+    }
+    let tz = config.timezone();
+    let today = now_ts.to_zoned(tz).date();
+    let configured = config.services.units.as_slice();
+
+    let rows = match granularity {
+        HistoryGranularity::Daily => {
+            if limit == 0 || limit > MAX_HISTORY_DAYS {
+                return Err(ReportError::new(format!(
+                    "--days must be between 1 and {MAX_HISTORY_DAYS}"
+                )));
+            }
+            let span = (i64::from(limit) - 1).days();
+            let start = today
+                .checked_sub(span)
+                .map_err(|err| ReportError::new(format!("invalid day window: {err}")))?;
+            let buckets = store.read_range(start, today)?;
+            let mut out = Vec::new();
+            for (date, bucket) in buckets {
+                let iface_bytes = bucket.interfaces.get(&iface).copied();
+                let breakdown = if by_service {
+                    history_breakdown(
+                        configured,
+                        iface_bytes.unwrap_or(TrafficBytes::ZERO),
+                        &bucket.services,
+                    )?
+                } else {
+                    None
+                };
+                if iface_bytes.is_none() && breakdown.is_none() {
+                    continue;
+                }
+                let bytes = iface_bytes.unwrap_or(TrafficBytes::ZERO);
+                out.push(history_row(date.to_string(), bytes, breakdown));
+            }
+            out
+        }
+        HistoryGranularity::Monthly => {
+            if limit == 0 || limit > MAX_HISTORY_MONTHS {
+                return Err(ReportError::new(format!(
+                    "--months must be between 1 and {MAX_HISTORY_MONTHS}"
+                )));
+            }
+            let start = subtract_months_to_first(today, limit - 1)?;
+            let buckets = store.read_range(start, today)?;
+            let mut by_month: BTreeMap<(i16, i8), TrafficBytes> = BTreeMap::new();
+            let mut by_month_services: BTreeMap<(i16, i8), BTreeMap<String, TrafficBytes>> =
+                BTreeMap::new();
+            for (date, bucket) in buckets {
+                let key = (date.year(), date.month());
+                if let Some(bytes) = bucket.interfaces.get(&iface) {
+                    by_month.entry(key).or_default().add_assign(*bytes);
+                }
+                if by_service && !bucket.services.is_empty() {
+                    add_service_map(by_month_services.entry(key).or_default(), &bucket.services);
+                }
+            }
+            let mut keys: BTreeSet<(i16, i8)> = by_month.keys().copied().collect();
+            if by_service {
+                keys.extend(by_month_services.keys().copied());
+            }
+            keys.into_iter()
+                .map(|(year, month)| {
+                    let bytes = by_month.get(&(year, month)).copied().unwrap_or_default();
+                    let services = by_month_services.get(&(year, month));
+                    let breakdown = if by_service {
+                        history_breakdown(configured, bytes, services.unwrap_or(&BTreeMap::new()))?
+                    } else {
+                        None
+                    };
+                    if !by_month.contains_key(&(year, month)) && breakdown.is_none() {
+                        return Ok(None);
+                    }
+                    Ok(Some(history_row(
+                        format!("{year:04}-{month:02}"),
+                        bytes,
+                        breakdown,
+                    )))
+                })
+                .collect::<Result<Vec<_>, ReportError>>()?
+                .into_iter()
+                .flatten()
+                .collect()
+        }
+    };
+
+    let collect_health = if by_service {
+        health_surface(&config.general.data_dir)
+    } else {
+        None
+    };
+
+    Ok(HistoryReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        interface: iface,
+        timezone: config.general.timezone.clone(),
+        granularity,
+        limit,
+        rows,
+        collect_health,
+    })
+}
+
+fn service_view(config: &Config, iface: &str) -> bool {
+    config.services.enabled && iface == config.primary_interface().name
+}
+
+fn add_service_map(dst: &mut BTreeMap<String, TrafficBytes>, src: &BTreeMap<String, TrafficBytes>) {
+    for (unit, bytes) in src {
+        dst.entry(unit.clone()).or_default().add_assign(*bytes);
+    }
+}
+
+fn ordered_units(configured: &[String], services: &BTreeMap<String, TrafficBytes>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for unit in configured {
+        if seen.insert(unit.clone()) {
+            out.push(unit.clone());
+        }
+    }
+    for unit in services.keys() {
+        if seen.insert(unit.clone()) {
+            out.push(unit.clone());
+        }
+    }
+    out
+}
+
+fn signed_bytes(traffic: SignedTraffic) -> Result<SignedByteCount, ReportError> {
+    let total_bytes = traffic
+        .rx_bytes
+        .checked_add(traffic.tx_bytes)
+        .ok_or_else(|| ReportError::new("signed traffic total does not fit in i128"))?;
+    Ok(SignedByteCount {
+        rx_bytes: traffic.rx_bytes,
+        tx_bytes: traffic.tx_bytes,
+        total_bytes,
+    })
+}
+
+fn reconcile(
+    primary: TrafficBytes,
+    services: &BTreeMap<String, TrafficBytes>,
+) -> Result<Option<SignedByteCount>, ReportError> {
+    if services.is_empty() {
+        return Ok(None);
+    }
+    let values: Vec<TrafficBytes> = services.values().copied().collect();
+    let signed =
+        cgroup::unattributed(primary, &values).map_err(|err| ReportError::new(err.to_string()))?;
+    Ok(Some(signed_bytes(signed)?))
+}
+
+struct HistoryBreakdown {
+    rows: Vec<HistoryServiceRow>,
+    unattributed: SignedByteCount,
+}
+
+fn history_breakdown(
+    configured: &[String],
+    primary: TrafficBytes,
+    services: &BTreeMap<String, TrafficBytes>,
+) -> Result<Option<HistoryBreakdown>, ReportError> {
+    let Some(unattributed) = reconcile(primary, services)? else {
+        return Ok(None);
+    };
+    let rows = ordered_units(configured, services)
+        .into_iter()
+        .map(|unit| {
+            let bytes = services.get(&unit).copied().unwrap_or_default();
+            HistoryServiceRow {
+                unit,
+                rx_bytes: bytes.rx_bytes,
+                tx_bytes: bytes.tx_bytes,
+                total_bytes: bytes.total(),
+            }
+        })
+        .collect();
+    Ok(Some(HistoryBreakdown { rows, unattributed }))
+}
+
+fn history_row(
+    period: String,
+    bytes: TrafficBytes,
+    breakdown: Option<HistoryBreakdown>,
+) -> HistoryRow {
+    let (services, unattributed) = match breakdown {
+        Some(breakdown) => (Some(breakdown.rows), Some(breakdown.unattributed)),
+        None => (None, None),
+    };
+    HistoryRow {
+        period,
+        rx_bytes: bytes.rx_bytes,
+        tx_bytes: bytes.tx_bytes,
+        total_bytes: bytes.total(),
+        services,
+        unattributed,
+    }
+}
+
+fn status_service_fields(
+    configured: &[String],
+    today_primary: TrafficBytes,
+    today_services: &BTreeMap<String, TrafficBytes>,
+    month_primary: TrafficBytes,
+    month_services: &BTreeMap<String, TrafficBytes>,
+) -> Result<(Option<Vec<ServiceStatusRow>>, Option<UnattributedStatus>), ReportError> {
+    let today = reconcile(today_primary, today_services)?;
+    let month = reconcile(month_primary, month_services)?;
+    if today.is_none() && month.is_none() {
+        return Ok((None, None));
+    }
+    let mut names = ordered_units(configured, &BTreeMap::new());
+    let mut seen: BTreeSet<String> = names.iter().cloned().collect();
+    for map in [today_services, month_services] {
+        if map.is_empty() {
+            continue;
+        }
+        for unit in ordered_units(configured, map) {
+            if seen.insert(unit.clone()) {
+                names.push(unit);
+            }
+        }
+    }
+    let configured_set: BTreeSet<&str> = configured.iter().map(String::as_str).collect();
+    let rows = names
+        .into_iter()
+        .map(|unit| {
+            let configured_unit = configured_set.contains(unit.as_str());
+            ServiceStatusRow {
+                today: period_count(today.is_some(), configured_unit, today_services, &unit),
+                month: period_count(month.is_some(), configured_unit, month_services, &unit),
+                unit,
+            }
+        })
+        .collect();
+    Ok((Some(rows), Some(UnattributedStatus { today, month })))
+}
+
+fn health_surface(data_dir: &Path) -> Option<HealthSurface> {
+    if !collect::health_path(data_dir).exists() {
+        return None;
+    }
+    match collect::read_health(data_dir) {
+        Ok(health) => match health.bpf {
+            BpfHealth::Ok => None,
+            BpfHealth::Degraded => Some(HealthSurface {
+                bpf: "degraded".to_string(),
+                reason: health.reason,
+            }),
+            BpfHealth::Off => Some(HealthSurface {
+                bpf: "off".to_string(),
+                reason: health.reason,
+            }),
+        },
+        Err(err) => Some(HealthSurface {
+            bpf: "unreadable".to_string(),
+            reason: err.to_string(),
+        }),
+    }
+}
+
+fn period_count(
+    period_active: bool,
+    configured: bool,
+    services: &BTreeMap<String, TrafficBytes>,
+    unit: &str,
+) -> Option<ByteCount> {
+    if !period_active {
+        return None;
+    }
+    if let Some(bytes) = services.get(unit) {
+        return Some(ByteCount::from_traffic(*bytes));
+    }
+    if configured {
+        return Some(ByteCount::from_traffic(TrafficBytes::ZERO));
+    }
+    None
+}
+
+fn period_elapsed_secs(
+    start: Timestamp,
+    end: Timestamp,
+    obs_ts: Option<Timestamp>,
+) -> Option<(u64, u64)> {
+    let total = u64::try_from((end.as_second() - start.as_second()).max(1)).unwrap_or(1);
+    let obs = obs_ts?;
+    if obs < start || obs >= end {
+        return None;
+    }
+    let elapsed = u64::try_from(obs.as_second() - start.as_second()).ok()?;
+    Some((elapsed, total))
+}
+
+fn day_elapsed_secs(
+    today: Date,
+    obs_ts: Option<Timestamp>,
+    tz: &TimeZone,
+) -> Result<Option<(u64, u64)>, ReportError> {
+    let start = today
+        .to_zoned(tz.clone())
+        .map_err(|err| ReportError::new(format!("failed to resolve start of {today}: {err}")))?
+        .timestamp();
+    let tomorrow = today
+        .tomorrow()
+        .map_err(|err| ReportError::new(format!("date overflow after {today}: {err}")))?;
+    let end = tomorrow
+        .to_zoned(tz.clone())
+        .map_err(|err| ReportError::new(format!("failed to resolve start of {tomorrow}: {err}")))?
+        .timestamp();
+    Ok(period_elapsed_secs(start, end, obs_ts))
+}
+
+fn month_elapsed_secs(
+    today: Date,
+    obs_ts: Option<Timestamp>,
+    tz: &TimeZone,
+) -> Result<Option<(u64, u64)>, ReportError> {
+    let month_start = Date::new(today.year(), today.month(), 1)
+        .map_err(|err| ReportError::new(format!("invalid month start: {err}")))?;
+    let next_month_start = if today.month() == 12 {
+        Date::new(today.year() + 1, 1, 1)
+    } else {
+        Date::new(today.year(), today.month() + 1, 1)
+    }
+    .map_err(|err| ReportError::new(format!("invalid next month start: {err}")))?;
+
+    let start = month_start
+        .to_zoned(tz.clone())
+        .map_err(|err| {
+            ReportError::new(format!("failed to resolve start of {month_start}: {err}"))
+        })?
+        .timestamp();
+    let end = next_month_start
+        .to_zoned(tz.clone())
+        .map_err(|err| {
+            ReportError::new(format!(
+                "failed to resolve start of {next_month_start}: {err}"
+            ))
+        })?
+        .timestamp();
+
+    Ok(period_elapsed_secs(start, end, obs_ts))
+}
+
+fn linear_estimate(total_bytes: u64, elapsed_secs: u64, period_secs: u64) -> Option<u64> {
+    if elapsed_secs == 0 {
+        return None;
+    }
+    let projected = (u128::from(total_bytes) * u128::from(period_secs)) / u128::from(elapsed_secs);
+    u64::try_from(projected.min(u128::from(u64::MAX))).ok()
+}
+
+fn subtract_months_to_first(today: Date, months_back: u32) -> Result<Date, ReportError> {
+    let total_months = i32::from(today.year()) * 12 + i32::from(today.month() - 1);
+    let months_back = i32::try_from(months_back)
+        .map_err(|_| ReportError::new(format!("month offset {months_back} does not fit in i32")))?;
+    let target = total_months.checked_sub(months_back).ok_or_else(|| {
+        ReportError::new(format!("month window overflowed at offset {months_back}"))
+    })?;
+    let year = i16::try_from(target.div_euclid(12)).map_err(|_| {
+        ReportError::new(format!(
+            "history year out of range for offset {months_back}"
+        ))
+    })?;
+    let month = i8::try_from(target.rem_euclid(12) + 1).map_err(|_| {
+        ReportError::new(format!(
+            "history month out of range for offset {months_back}"
+        ))
+    })?;
+    Date::new(year, month, 1)
+        .map_err(|err| ReportError::new(format!("invalid start month {year}-{month}: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::{CurrentState, DayBucket, EntityCursor};
+    use crate::source::EntityKey;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "netledger-report-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn test_config(dir: &Path, tz: &str) -> Config {
+        Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "{tz}"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+            "#,
+            dir.display()
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn dst_day_length_and_estimate_clamp() {
+        let ny = TimeZone::get("America/New_York").unwrap();
+        let spring = Date::constant(2026, 3, 8);
+        let spring_obs: Timestamp = "2026-03-08T06:00:00Z".parse().unwrap();
+        let (elapsed, total) = day_elapsed_secs(spring, Some(spring_obs), &ny)
+            .unwrap()
+            .unwrap();
+        assert_eq!(elapsed, 3_600);
+        assert_eq!(total, 23 * 3_600);
+
+        let fall = Date::constant(2026, 11, 1);
+        let fall_obs: Timestamp = "2026-11-01T05:00:00Z".parse().unwrap();
+        let (elapsed, total) = day_elapsed_secs(fall, Some(fall_obs), &ny)
+            .unwrap()
+            .unwrap();
+        assert_eq!(elapsed, 3_600);
+        assert_eq!(total, 25 * 3_600);
+
+        assert_eq!(linear_estimate(u64::MAX, 1, 86_400), Some(u64::MAX));
+        assert_eq!(linear_estimate(10, 0, 86_400), None);
+
+        let dir = temp_dir("dst-estimate");
+        let cfg = test_config(&dir, "America/New_York");
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let mut bucket = DayBucket::new(spring);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 0),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.active_day = Some(bucket);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b".to_string(),
+                generation_id: 2,
+                boot_time_ns: 1,
+                wall_time: "2026-03-08T06:00:00Z".to_string(),
+                rx_bytes: 1_000,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+        let report = build_status(&cfg, None, spring_obs, &store).unwrap();
+        // 1h into a 23h day, not a 24h day: 1000 * 23 = 23000.
+        assert_eq!(report.today.estimated_bytes, Some(23_000));
+
+        let clamp_dir = temp_dir("estimate-clamp");
+        let clamp_cfg = test_config(&clamp_dir, "UTC");
+        let clamp_store = LedgerStore::new(&clamp_dir);
+        let lock = clamp_store.lock_exclusive().unwrap();
+        let today = Date::constant(2026, 12, 4);
+        let mut bucket = DayBucket::new(today);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(u64::MAX, 0),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.active_day = Some(bucket);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b".to_string(),
+                generation_id: 2,
+                boot_time_ns: 1,
+                wall_time: "2026-12-04T00:00:01Z".to_string(),
+                rx_bytes: u64::MAX,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        clamp_store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+        let now: Timestamp = "2026-12-04T00:00:01Z".parse().unwrap();
+        let clamped = build_status(&clamp_cfg, None, now, &clamp_store).unwrap();
+        assert_eq!(clamped.today.estimated_bytes, Some(u64::MAX));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&clamp_dir);
+    }
+}
