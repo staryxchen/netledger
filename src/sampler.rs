@@ -127,13 +127,15 @@ pub fn split_across_days(
         } else {
             end
         };
-        let slice_ns = (slice_end.as_nanosecond() - cur_ts.as_nanosecond()).max(0) as u128;
+        let slice_ns = u128::try_from((slice_end.as_nanosecond() - cur_ts.as_nanosecond()).max(0))
+            .unwrap_or(0);
         slices.push((cur_date, slice_ns));
         cur_ts = slice_end;
         cur_date = next_date;
     }
 
-    let final_ns = (end.as_nanosecond() - cur_ts.as_nanosecond()).max(0) as u128;
+    let final_ns =
+        u128::try_from((end.as_nanosecond() - cur_ts.as_nanosecond()).max(0)).unwrap_or(0);
     slices.push((end_date, final_ns));
 
     let total_ns: u128 = slices.iter().map(|(_, ns)| *ns).sum();
@@ -149,8 +151,12 @@ pub fn split_across_days(
         let part = if idx + 1 == slices.len() {
             TrafficBytes::new(delta.rx_bytes - alloc_rx, delta.tx_bytes - alloc_tx)
         } else {
-            let rx = ((delta.rx_bytes as u128 * *slice_ns) / total_ns) as u64;
-            let tx = ((delta.tx_bytes as u128 * *slice_ns) / total_ns) as u64;
+            let rx = u64::try_from((u128::from(delta.rx_bytes) * *slice_ns) / total_ns).map_err(
+                |_| SamplerError::State("proportional day split exceeded u64".to_string()),
+            )?;
+            let tx = u64::try_from((u128::from(delta.tx_bytes) * *slice_ns) / total_ns).map_err(
+                |_| SamplerError::State("proportional day split exceeded u64".to_string()),
+            )?;
             alloc_rx += rx;
             alloc_tx += tx;
             TrafficBytes::new(rx, tx)
@@ -427,7 +433,7 @@ fn compute_entity_delta(
         if snap.wall_time < prev_wall {
             return Ok((delta, None, true));
         }
-        let boot_secs = (snap.boot_time_ns / 1_000_000_000).min(i64::MAX as u64) as i64;
+        let boot_secs = i64::try_from(snap.boot_time_ns / 1_000_000_000).unwrap_or(i64::MAX);
         let boot_wall = snap
             .wall_time
             .as_second()
@@ -445,12 +451,12 @@ fn compute_entity_delta(
     let wall_dt_secs = (snap.wall_time.as_second() as i128) - (prev_wall.as_second() as i128);
     let drift_secs = (wall_dt_secs - boot_dt_secs).unsigned_abs();
 
-    let (interval_start, clock_jumped) =
-        if wall_dt_secs < 0 || drift_secs > (MAX_CLOCK_DRIFT_SECS as u128) {
-            (None, true)
-        } else {
-            (Some(prev_wall), false)
-        };
+    let max_drift_secs = u128::try_from(MAX_CLOCK_DRIFT_SECS).unwrap_or(0);
+    let (interval_start, clock_jumped) = if wall_dt_secs < 0 || drift_secs > max_drift_secs {
+        (None, true)
+    } else {
+        (Some(prev_wall), false)
+    };
 
     if curr.generation_id != prev.generation_id {
         anomalies.generation_changes = anomalies.generation_changes.saturating_add(1);

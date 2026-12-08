@@ -1,14 +1,26 @@
 #![no_std]
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::unwrap_used,
+        clippy::panic,
+    )
+)]
 
+const SLOT_BOUND: u32 = 32;
 /// Slots in the per-CPU counter array. One slot per configured unit.
-pub const SLOT_LEN: usize = 32;
-pub const SLOT_COUNT: u32 = SLOT_LEN as u32;
+pub const SLOT_LEN: usize = SLOT_BOUND as usize;
+pub const SLOT_COUNT: u32 = SLOT_BOUND;
 
 pub const CGROUP_MAP_CAP: u32 = 256;
 
+const ANCESTOR_BOUND: u32 = 8;
 /// Deepest absolute level passed to `bpf_skb_ancestor_cgroup_id`. The walk is this level down to 1.
-pub const ANCESTOR_LEVELS: usize = 8;
-pub const ANCESTOR_WALK_LIMIT: u32 = ANCESTOR_LEVELS as u32;
+pub const ANCESTOR_LEVELS: usize = ANCESTOR_BOUND as usize;
+pub const ANCESTOR_WALK_LIMIT: u32 = ANCESTOR_BOUND;
 
 pub const HELPER_SKB_CGROUP_ID: u32 = 79;
 pub const HELPER_GET_CURRENT_CGROUP_ID: u32 = 80;

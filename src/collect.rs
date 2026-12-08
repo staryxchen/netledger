@@ -1655,6 +1655,11 @@ struct CgroupWatch {
     pending_overflow: bool,
 }
 
+fn read_ne4(buf: &[u8], offset: usize) -> Option<[u8; 4]> {
+    let end = offset.checked_add(4)?;
+    buf.get(offset..end)?.try_into().ok()
+}
+
 impl CgroupWatch {
     fn open() -> io::Result<Self> {
         let fd = unsafe { inotify_init1(IN_CLOEXEC | IN_NONBLOCK) };
@@ -1736,11 +1741,19 @@ impl CgroupWatch {
             if n <= 0 {
                 break;
             }
+            let Ok(len) = usize::try_from(n) else {
+                break;
+            };
             let mut offset = 0usize;
-            let len = n as usize;
             while offset + 16 <= len {
-                let wd = i32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap());
-                let mask = u32::from_ne_bytes(buf[offset + 4..offset + 8].try_into().unwrap());
+                let Some(wd_bytes) = read_ne4(&buf, offset) else {
+                    break;
+                };
+                let Some(mask_bytes) = read_ne4(&buf, offset + 4) else {
+                    break;
+                };
+                let wd = i32::from_ne_bytes(wd_bytes);
+                let mask = u32::from_ne_bytes(mask_bytes);
                 if mask & IN_IGNORED != 0 {
                     self.by_path.retain(|_, (known, _)| *known != wd);
                 }
@@ -1750,8 +1763,12 @@ impl CgroupWatch {
                 if mask & IN_Q_OVERFLOW != 0 {
                     overflow = true;
                 }
-                let name_len =
-                    u32::from_ne_bytes(buf[offset + 12..offset + 16].try_into().unwrap()) as usize;
+                let Some(name_bytes) = read_ne4(&buf, offset + 12) else {
+                    break;
+                };
+                let Some(name_len) = usize::try_from(u32::from_ne_bytes(name_bytes)).ok() else {
+                    break;
+                };
                 let step = 16 + name_len;
                 if offset + step > len {
                     break;

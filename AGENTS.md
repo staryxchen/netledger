@@ -39,12 +39,14 @@
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --locked
 ./scripts/verify-repo.sh
 ./scripts/build-release.sh --smoke dist
 ./scripts/verify-e2e.sh dist/netledger-linux-amd64
 ```
+
+默认 Clippy 带 `--workspace`，这样 `netledger-bpf-abi` 是检查目标。带 `ebpf` feature 的检查不加 `--workspace`，命令是 `cargo clippy --all-targets --features ebpf -- -D warnings`，因为该 feature 只定义在根包上。
 
 `scripts/verify-ebpf.sh` 需要 root 和 `--ebpf` 二进制，不进入上述本地命令。`ci.yml`、`nightly.yml` 与 `release.yml` 都把 `ebpf-smoke` 当作硬门槛：失败会让流水线变红，并拦住 nightly 与 release 的发布。`ci.yml` 的 `publish-dry-run` 用只读 `contents: read` 与 `GH_TOKEN` 运行 `publish-release.sh --dry-run`，在打标签前拦住发布脚本的 `gh` 参数回归。离线对应检查由 `./scripts/verify-repo.sh` 运行 `scripts/tests/`（含 `test-publish-release.sh`）。
 
