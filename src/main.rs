@@ -1,3 +1,14 @@
+#![cfg_attr(
+    not(test),
+    warn(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::unwrap_used,
+        clippy::panic,
+    )
+)]
+
 use std::io;
 use std::process::ExitCode;
 

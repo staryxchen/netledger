@@ -961,12 +961,12 @@ fn period_elapsed_secs(
     end: Timestamp,
     obs_ts: Option<Timestamp>,
 ) -> Option<(u64, u64)> {
-    let total = (end.as_second() - start.as_second()).max(1) as u64;
+    let total = u64::try_from((end.as_second() - start.as_second()).max(1)).unwrap_or(1);
     let obs = obs_ts?;
     if obs < start || obs >= end {
         return None;
     }
-    let elapsed = (obs.as_second() - start.as_second()) as u64;
+    let elapsed = u64::try_from(obs.as_second() - start.as_second()).ok()?;
     Some((elapsed, total))
 }
 
@@ -1025,15 +1025,27 @@ fn linear_estimate(total_bytes: u64, elapsed_secs: u64, period_secs: u64) -> Opt
     if elapsed_secs == 0 {
         return None;
     }
-    let projected = ((total_bytes as u128) * (period_secs as u128)) / (elapsed_secs as u128);
-    Some(projected.min(u64::MAX as u128) as u64)
+    let projected = (u128::from(total_bytes) * u128::from(period_secs)) / u128::from(elapsed_secs);
+    u64::try_from(projected.min(u128::from(u64::MAX))).ok()
 }
 
 fn subtract_months_to_first(today: Date, months_back: u32) -> Result<Date, ReportError> {
     let total_months = i32::from(today.year()) * 12 + i32::from(today.month() - 1);
-    let target = total_months - (months_back as i32);
-    let year = target.div_euclid(12) as i16;
-    let month = (target.rem_euclid(12) + 1) as i8;
+    let months_back = i32::try_from(months_back)
+        .map_err(|_| ReportError::new(format!("month offset {months_back} does not fit in i32")))?;
+    let target = total_months.checked_sub(months_back).ok_or_else(|| {
+        ReportError::new(format!("month window overflowed at offset {months_back}"))
+    })?;
+    let year = i16::try_from(target.div_euclid(12)).map_err(|_| {
+        ReportError::new(format!(
+            "history year out of range for offset {months_back}"
+        ))
+    })?;
+    let month = i8::try_from(target.rem_euclid(12) + 1).map_err(|_| {
+        ReportError::new(format!(
+            "history month out of range for offset {months_back}"
+        ))
+    })?;
     Date::new(year, month, 1)
         .map_err(|err| ReportError::new(format!("invalid start month {year}-{month}: {err}")))
 }

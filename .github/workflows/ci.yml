@@ -29,7 +29,7 @@ jobs:
           rustup default stable
           rustup component add rustfmt clippy
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - name: Verify repository
         run: ./scripts/verify-repo.sh

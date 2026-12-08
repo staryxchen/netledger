@@ -9,7 +9,7 @@ Closes #
 ## Verification
 
 - [ ] `cargo fmt --check`
-- [ ] `cargo clippy --all-targets -- -D warnings`
+- [ ] `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] `cargo test --locked`
 - [ ] `./scripts/verify-repo.sh`
 - [ ] `./scripts/build-release.sh --smoke dist` (when touching CLI, build, or release flow)

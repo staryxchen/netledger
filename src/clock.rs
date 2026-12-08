@@ -98,14 +98,15 @@ fn read_boot_time_ns() -> Result<u64, ClockError> {
             std::io::Error::last_os_error()
         )));
     }
-    if ts.tv_sec < 0 || ts.tv_nsec < 0 {
-        return Err(ClockError::new(format!(
-            "clock_gettime(CLOCK_BOOTTIME) returned negative timestamp ({}, {})",
-            ts.tv_sec, ts.tv_nsec
-        )));
-    }
-    let secs = ts.tv_sec as u64;
-    let nanos = ts.tv_nsec as u64;
+    let (secs, nanos) = match (u64::try_from(ts.tv_sec), u64::try_from(ts.tv_nsec)) {
+        (Ok(secs), Ok(nanos)) => (secs, nanos),
+        _ => {
+            return Err(ClockError::new(format!(
+                "clock_gettime(CLOCK_BOOTTIME) returned negative timestamp ({}, {})",
+                ts.tv_sec, ts.tv_nsec
+            )));
+        }
+    };
     secs.checked_mul(1_000_000_000)
         .and_then(|s| s.checked_add(nanos))
         .ok_or_else(|| ClockError::new("CLOCK_BOOTTIME nanoseconds overflowed u64"))

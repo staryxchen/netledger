@@ -39,7 +39,7 @@ jobs:
       - run: cargo fmt --check
       - name: Check BPF crate formatting
         run: cargo fmt --check --manifest-path netledger-ebpf/Cargo.toml
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo-audit audit
       - run: cargo-audit audit -f netledger-ebpf/Cargo.lock
