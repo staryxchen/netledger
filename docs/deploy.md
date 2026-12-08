@@ -1,12 +1,14 @@
 # 部署与运维指南
 
-`netledger` 只安装一个常驻单元 `netledger.service`，每 60 秒执行 `netledger collect`。默认 `services.enabled = false`：进程启动后放弃全部 capabilities，只读 `/proc/net/dev`，不加载 eBPF。改成 `true` 后，同一单元保留 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`，按 cgroup v2 统计主网卡上各 systemd 服务的流量。查询命令不需要这些能力，也不监听端口。
+`netledger` 只安装一个常驻单元 `netledger.service`，由它运行 `netledger collect`。平时每 60 秒把已配置网卡的计数写入数据文件。eBPF 程序加载之后，如果某个 unit 的 cgroup id 变了，会马上再写一次。
 
-## 1. 安装二进制与部署模板
+默认 `services.enabled = false`。进程启动后丢掉全部 capabilities，只读 `/proc/net/dev`，不加载 eBPF。改成 `true` 以后，同一个单元保留 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`，按 cgroup v2 统计主网卡上各 systemd 服务的流量。查询命令不需要这些权限，也不监听端口。
 
-### 方式 A：从 GitHub Release 下载静态二进制（推荐）
+## 1. 安装二进制和部署文件
 
-无 Rust 环境的 Linux 服务器可直接下载 `linux/amd64` 或 `linux/arm64` 静态二进制并核对 `SHA256SUMS`，同时拉取同版本标签的 `deploy/` 模板文件；任一步校验失败均立即中止而不执行后续安装：
+### 从 GitHub Release 下载
+
+没有 Rust 环境时，可以直接下载 `linux/amd64` 或 `linux/arm64` 静态二进制，并核对 `SHA256SUMS`。同时下载同一版本标签里的 `deploy/`。任何一步校验失败都会停下来，不会继续安装。
 
 ```sh
 VERSION="v0.1.1"
@@ -38,23 +40,27 @@ TMP_DIR="$(mktemp -d)"
 ) && cd "${TMP_DIR}/netledger-${VERSION#v}" || { rm -rf "${TMP_DIR}"; exit 1; }
 ```
 
-完成第 2、3 节安装后清理临时目录：`cd / && rm -rf "${TMP_DIR}"`。
+做完第 2 节和第 3 节之后，再清理临时目录。
 
-### 方式 B：在仓库内本地构建安装
+```sh
+cd / && rm -rf "${TMP_DIR}"
+```
 
-按 [AGENTS.md](../AGENTS.md) 在仓库根目录执行 `./scripts/build-release.sh --smoke dist` 后直接安装：
+### 在仓库里编译
+
+在仓库根目录执行 `./scripts/build-release.sh --smoke dist`，然后安装。开发时要跑哪些检查，见 [AGENTS.md](../AGENTS.md)。
 
 ```sh
 install -m 0755 dist/netledger-linux-amd64 /usr/local/bin/netledger
 ```
 
-直接运行 `./scripts/build-release.sh` 时默认不含 eBPF。GitHub Release 和 nightly 发布的 `linux/amd64`、`linux/arm64` 已用 `--ebpf` 嵌入 ELF。本地要打出同样的二进制，执行 `./scripts/build-release.sh --ebpf dist-ebpf`，再安装 `dist-ebpf/netledger-linux-amd64`（或 `arm64`）。
+直接运行 `./scripts/build-release.sh` 时，二进制里没有 eBPF。GitHub Release 和 nightly 发布的 `linux/amd64`、`linux/arm64` 是用 `--ebpf` 把 ELF 嵌进去的。本地要打出同样的二进制，执行 `./scripts/build-release.sh --ebpf dist-ebpf`，再安装 `dist-ebpf/netledger-linux-amd64` 或对应的 `arm64` 文件。
 
-（以下第 2、3 节均在包含 `deploy/` 的目录中执行。）
+下面第 2 节和第 3 节都要在带有 `deploy/` 的目录里执行。
 
-## 2. 创建系统用户与配置文件
+## 2. 创建系统用户和配置
 
-1. 创建无登录权限的专用低权系统用户（`netledger`）与配置目录：
+先建立一个不能登录的系统用户 `netledger`，并放上示例配置。
 
 ```sh
 useradd --system --no-create-home --shell /usr/sbin/nologin netledger || true
@@ -62,7 +68,7 @@ install -d -m 0755 /etc/netledger
 install -m 0644 deploy/config.toml.example /etc/netledger/config.toml
 ```
 
-2. 按需编辑 `/etc/netledger/config.toml`（确认主网卡名如 `eth0` 与 `timezone`）。示例里的 `services.enabled` 保持 `false`。然后以 `netledger` 用户预检配置与数据目录权限：
+按机器情况改 `/etc/netledger/config.toml`，确认主网卡名（例如 `eth0`）和 `timezone`。示例里的 `services.enabled` 保持 `false`。然后用 `netledger` 用户检查配置和数据目录。
 
 ```sh
 install -d -o netledger -g netledger -m 0755 /var/lib/netledger
@@ -71,16 +77,17 @@ su -s /bin/sh netledger -c '/usr/local/bin/netledger check-config'
 
 ## 3. 启用 `netledger.service`
 
-仓库只提供这一份加固单元：[deploy/netledger.service](../deploy/netledger.service)。
+仓库里只有这一份单元文件，见 [deploy/netledger.service](../deploy/netledger.service)。
 
-- `ExecStart` 为 `/usr/local/bin/netledger -c /etc/netledger/config.toml collect --quiet`。
-- `AmbientCapabilities` 与 `CapabilityBoundingSet` 只有 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`。
-- `NoNewPrivileges=yes`，`ProtectControlGroups=no`，`MemoryDenyWriteExecute=yes`。
-- `RestrictAddressFamilies=AF_NETLINK`。出口 clsact 要通过 netlink 安装；不放行 `AF_INET` 与 `AF_INET6`，进程不监听、不对外连接。
-- 资源限额为 `MemoryHigh=32M`、`MemoryMax=64M`、`CPUQuota=10%`、`LimitMEMLOCK=8M`。Linux 5.10 把 BPF 内存记在 `RLIMIT_MEMLOCK`，非 root 默认 64 KiB 会让加载失败；限额保持 8 MiB，不用无限。5.11 起 BPF 内存改记 memcg。
-- `KillSignal=SIGTERM`，`TimeoutStopSec=15`。收到 `SIGTERM` 后先把当前增量写完再退出。
+`ExecStart` 是 `/usr/local/bin/netledger -c /etc/netledger/config.toml collect --quiet`。`AmbientCapabilities` 和 `CapabilityBoundingSet` 只有 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`。`NoNewPrivileges=yes`，`ProtectControlGroups=no`，`MemoryDenyWriteExecute=yes`。
 
-安装并启用：
+地址族只放行 `AF_NETLINK`。出口 clsact 要通过 netlink 安装。不放行 `AF_INET` 和 `AF_INET6`。进程不监听，也不向外连接。
+
+内存和 CPU 限额是 `MemoryHigh=32M`、`MemoryMax=64M`、`CPUQuota=10%`。`LimitMEMLOCK` 是 8 MiB，不能写成无限。Linux 5.10 把 BPF 内存算在 `RLIMIT_MEMLOCK` 里，非 root 默认只有 64 KiB，加载会失败。5.11 起 BPF 内存改记到 memcg。
+
+`KillSignal=SIGTERM`，`TimeoutStopSec=15`。收到 `SIGTERM` 后，先把当前增量写完再退出。
+
+安装并启用。
 
 ```sh
 install -m 0644 deploy/netledger.service /etc/systemd/system/netledger.service
@@ -90,21 +97,20 @@ systemctl status netledger.service --no-pager
 netledger status
 ```
 
-`services.enabled = false` 时，主进程的 `CapEff`、`CapPrm`、`CapAmb`、`CapInh` 都应为 0，`/var/lib/netledger/collect-health.json` 里 `bpf` 为 `off`：
+`services.enabled = false` 时，主进程的 `CapEff`、`CapPrm`、`CapAmb`、`CapInh` 都应为 0。`/var/lib/netledger/collect-health.json` 里的 `bpf` 为 `off`。
 
 ```sh
 pid="$(systemctl show -p MainPID --value netledger.service)"
 grep -E '^(CapInh|CapPrm|CapEff|CapAmb):' "/proc/${pid}/status"
 ```
 
-打开服务归属时，把 `enabled` 改成 `true` 并写上要统计的 unit（例如 `edge-proxy.service`、`app.service`；Ubuntu 24.04 上 ssh 的流量在 `ssh.socket`，与 `ssh.service` 各占一行），然后执行 `systemctl restart netledger.service`。没有 reload。重启后 `bpf` 应为 `ok`，`netledger status` 在主网卡表后面给出各 unit 与 `unattributed`。挂载失败时 `bpf` 为 `degraded`，进程继续只统计已配置网卡，不会因为挂载失败而退出。
+要按服务统计时，把 `enabled` 改成 `true`，并写上 unit，例如 `edge-proxy.service` 和 `app.service`。Ubuntu 24.04 上 ssh 的流量在 `ssh.socket`，它和 `ssh.service` 各占一行。然后执行 `systemctl restart netledger.service`。没有 reload。重启后 `bpf` 应为 `ok`。`netledger status` 会在主网卡表后面给出各 unit 和 `unattributed`。挂载失败时 `bpf` 为 `degraded`。进程继续只统计已配置网卡，不会因为挂载失败而退出。
 
-> [!NOTE]
-> `netledger status` 与 `netledger history` 为无锁只读操作，只要 `/var/lib/netledger` 保持 `0755`（单元内已设置 `StateDirectoryMode=0755` 与 `UMask=0022`），普通用户与巡检脚本均可零特权直接查询。
+`netledger status` 和 `netledger history` 不加锁，只读数据文件。`/var/lib/netledger` 保持 `0755` 时，普通用户和巡检脚本可以直接查询。单元里已经设置了 `StateDirectoryMode=0755` 和 `UMask=0022`。
 
-## 4. 从 Phase 1 定时器升级
+## 4. 从 Phase 1 的定时器升级
 
-Phase 1 的 `netledger-sample.timer`、`netledger-sample.service`、`netledger-shutdown.service` 已删除。`SIGTERM` 写盘代替原来的关机补采。升级时先停掉同名残留单元，再启用 `netledger.service`：
+Phase 1 的 `netledger-sample.timer`、`netledger-sample.service` 和 `netledger-shutdown.service` 已经删除。现在由 `SIGTERM` 在退出前写盘，不再单独做关机补采。升级时先停掉同名残留单元，再启用 `netledger.service`。
 
 ```sh
 systemctl disable --now netledger-sample.timer netledger-sample.service netledger-shutdown.service || true
@@ -116,26 +122,28 @@ systemctl daemon-reload
 systemctl enable --now netledger.service
 ```
 
-采样周期固定为二进制里的 60 秒，不能再用 timer drop-in 修改。
+平时的写入间隔固定在二进制里，是 60 秒，不能再用 timer 的 drop-in 修改。eBPF 程序加载之后，cgroup id 变化会提前写入。这个提前写入同样不能用 timer 修改。
 
-## 5. 升级、路径与 clsact
+## 5. 升级、数据目录和 clsact
 
-- **原子升级**：按第 1 节校验新版本后执行 `install` + `mv -f` 覆盖 `/usr/local/bin/netledger`，然后 `systemctl restart netledger.service`。常驻进程不会自己换成新文件。
-- **自定义 `data_dir`**：若修改 `/etc/netledger/config.toml` 中的 `data_dir` 为非 `/var/lib/netledger` 路径，给 `netledger.service` 加 drop-in 放开目录写入权限（例如 `ReadWritePaths=/srv/netledger`）。
-- **空 clsact**：进程崩溃或退出后，主网卡上可能留下空的 clsact qdisc。它挂在 `ffff:`，不替换根 qdisc，也不修改 `mq`、`fq` 或拥塞控制。可以留着，下次启动会复用；不要执行 `tc qdisc replace root`。
+升级二进制时，先按第 1 节校验新版本，再用 `install` 和 `mv -f` 覆盖 `/usr/local/bin/netledger`，然后 `systemctl restart netledger.service`。正在运行的进程不会自己换成新文件。
 
-## 6. 可选的 eBPF 冒烟
+如果把 `/etc/netledger/config.toml` 里的 `data_dir` 改成 `/var/lib/netledger` 以外的路径，要给 `netledger.service` 加 drop-in，放开那个目录的写入，例如 `ReadWritePaths=/srv/netledger`。
 
-`scripts/verify-ebpf.sh` 在本机检查服务归属是否按预期挂上。它需要 root（或同时具备 `CAP_BPF`、`CAP_PERFMON`、`CAP_NET_ADMIN`）、`bpftool`、`tc`、`systemd-run`，以及 `--ebpf` 构建的二进制。脚本会检查：关闭归属后四个 capability 字段为空；程序已加载且返回值只放行、不带拥塞标记；根 qdisc 不变；`systemd-run` 拉起的短单元出现在 map 中；回环流量不增加任何 slot；进程退出后没有残留 link。
+进程崩溃或退出后，主网卡上可能留下空的 clsact qdisc。它挂在 `ffff:`，不替换根 qdisc，也不修改 `mq`、`fq` 或拥塞控制。可以留着，下次启动会继续用。不要执行 `tc qdisc replace root`。
+
+## 6. 可选的 eBPF 检查
+
+`scripts/verify-ebpf.sh` 在本机检查服务统计有没有按预期加载。缺哪些依赖，脚本启动时会自己检查并报错。至少要有 root，或者同时具备 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`。还需要 `python3`、正在运行的 systemd、统一挂载的 cgroup v2，以及 `./scripts/build-release.sh --ebpf` 打出的二进制。BPF 那一部分还需要 `bpftool`、`tc` 和 `systemd-run`。
 
 ```sh
 ./scripts/build-release.sh --ebpf dist-ebpf
 sudo ./scripts/verify-ebpf.sh dist-ebpf/netledger-linux-amd64
 ```
 
-默认网卡是 `eth0`。没有 `eth0` 时选用带 sysfs `device` 链接的第一块非回环网卡。也可以设置 `NETLEDGER_SMOKE_IFACE`。
+默认网卡是 `eth0`。没有 `eth0` 时，选用带 sysfs `device` 链接的第一块非回环网卡。也可以设置 `NETLEDGER_SMOKE_IFACE`。
 
-## 7. 卸载与清理
+## 7. 卸载
 
 ```sh
 systemctl disable --now netledger.service || true
