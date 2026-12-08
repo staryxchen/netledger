@@ -1326,4 +1326,60 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn directory_paths_are_read_errors_not_missing_files() {
+        let dir = temp_dir("eisdir-read");
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(store.current_path()).unwrap();
+        fs::create_dir(store.year_path(2026)).unwrap();
+
+        let current_err = store.read_current().unwrap_err();
+        assert!(
+            current_err.to_string().contains("failed to read"),
+            "{current_err}"
+        );
+        let year_err = store.read_year(2026).unwrap_err();
+        assert!(
+            year_err.to_string().contains("failed to read"),
+            "{year_err}"
+        );
+        assert!(store.current_path().is_dir());
+        assert!(store.year_path(2026).is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_pending_accepts_a_missing_journal_and_rejects_a_directory() {
+        let dir = temp_dir("finish-unlink");
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let mut next = CurrentState::empty();
+        next.seq = 0;
+        let pending = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: 0,
+            flushed_days: BTreeMap::new(),
+            next_state: next,
+        };
+        let by_year = BTreeMap::new();
+        let archives = BTreeMap::new();
+
+        assert!(!store.pending_path().exists());
+        store
+            .finish_pending(&lock, &pending, &by_year, archives.clone())
+            .unwrap();
+
+        fs::create_dir(store.pending_path()).unwrap();
+        let err = store
+            .finish_pending(&lock, &pending, &by_year, archives)
+            .unwrap_err();
+        assert!(err.to_string().contains("failed to remove"), "{err}");
+        assert!(store.pending_path().is_dir());
+        drop(lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
