@@ -32,6 +32,10 @@ services (primary eth0):
 eth0 today=18.42 GiB (rx=6.10 GiB tx=12.32 GiB) month=74.15 GiB avg=20.28 GiB/d est=628.69 GiB svc=2 unattributed=6.42 GiB
 ```
 
+## 实现原理
+
+![netledger 工作原理](docs/architecture.svg)
+
 ## 计数和落盘
 
 计数器按 64 位处理。回绕、主机重启后归零、网卡被重建或暂时消失，以及 NTP 校时导致墙上时钟跳变，这些情况都能正确处理。采样间隔看 `CLOCK_BOOTTIME`。自然日按配置时区的墙上时钟划分。
