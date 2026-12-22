@@ -550,7 +550,15 @@ impl LedgerStore {
 
             let mut year_flush_seqs: BTreeMap<i16, u64> = BTreeMap::new();
             let mut days: BTreeMap<Date, DayBucket> = BTreeMap::new();
-            for year in start.year()..=end.year() {
+            let years: Vec<i16> = if start.year() == end.year() {
+                vec![start.year()]
+            } else {
+                self.list_archive_years()?
+                    .range(start.year()..=end.year())
+                    .copied()
+                    .collect()
+            };
+            for year in years {
                 let Some(ledger) = self.read_year(year)? else {
                     continue;
                 };
@@ -596,6 +604,74 @@ impl LedgerStore {
             "failed to read a consistent ledger snapshot after concurrent updates",
         ))
     }
+
+    /// Lock-free read-only scan discovering the earliest stored year across
+    /// `ledger-YYYY.json` archive files, `current.json`, and `pending.json`.
+    pub fn earliest_stored_year(&self) -> Result<Option<i16>, LedgerError> {
+        let mut earliest: Option<i16> = None;
+
+        // Read `pending` and `current` before scanning `data_dir` (reverse of writer order:
+        // create pending -> write archive -> write current -> remove pending) so a concurrent
+        // year-boundary rollover cannot hide the archived year between `read_dir` and `current`.
+        if let Some(pending) = self.read_pending()? {
+            for (key, bucket) in &pending.flushed_days {
+                let year = validate_bucket_key(key, bucket)?.year();
+                earliest = Some(earliest.map_or(year, |prev| prev.min(year)));
+            }
+            if let Some(active) = &pending.next_state.active_day {
+                let year = active.parsed_date()?.year();
+                earliest = Some(earliest.map_or(year, |prev| prev.min(year)));
+            }
+        }
+
+        if let Some(active) = self.read_current()?.and_then(|current| current.active_day) {
+            let year = active.parsed_date()?.year();
+            earliest = Some(earliest.map_or(year, |prev| prev.min(year)));
+        }
+
+        if let Some(&year) = self.list_archive_years()?.first() {
+            earliest = Some(earliest.map_or(year, |prev| prev.min(year)));
+        }
+
+        Ok(earliest)
+    }
+
+    fn list_archive_years(&self) -> Result<BTreeSet<i16>, LedgerError> {
+        let mut years = BTreeSet::new();
+        match fs::read_dir(&self.data_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(|err| {
+                        LedgerError::new(format!(
+                            "failed to read directory '{}': {err}",
+                            self.data_dir.display()
+                        ))
+                    })?;
+                    if let Some(year) = entry.file_name().to_str().and_then(parse_archive_year) {
+                        years.insert(year);
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(LedgerError::new(format!(
+                    "failed to read directory '{}': {err}",
+                    self.data_dir.display()
+                )));
+            }
+        }
+        Ok(years)
+    }
+}
+
+fn parse_archive_year(file_name: &str) -> Option<i16> {
+    let stem = file_name.strip_prefix("ledger-")?.strip_suffix(".json")?;
+    if stem.len() != 4 || !stem.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i16 = stem.parse().ok()?;
+    Date::new(year, 1, 1).ok()?;
+    Some(year)
 }
 
 fn merge_live_state(
@@ -1482,6 +1558,123 @@ mod tests {
             let err = store.read_range(d1, d1).unwrap_err();
             assert!(err.to_string().contains("failed to parse"), "{err}");
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn earliest_stored_year_discovers_archives_current_and_pending() {
+        let dir = temp_dir("earliest-year");
+        let store = LedgerStore::new(&dir);
+
+        // Missing data_dir returns Ok(None).
+        assert_eq!(store.earliest_stored_year().unwrap(), None);
+
+        // Empty directory with unrelated files returns Ok(None).
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("ledger-abcd.json"), b"{}").unwrap();
+        fs::write(dir.join("ledger-2026.json.tmp"), b"{}").unwrap();
+        assert_eq!(store.earliest_stored_year().unwrap(), None);
+
+        // Active day in current.json alone.
+        let lock = store.lock_exclusive().unwrap();
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.active_day = Some(DayBucket::new(Date::constant(2026, 6, 1)));
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+        assert_eq!(store.earliest_stored_year().unwrap(), Some(2026));
+
+        // Archived earlier year in ledger-YYYY.json takes precedence.
+        let lock = store.lock_exclusive().unwrap();
+        let d2024 = Date::constant(2024, 11, 15);
+        let mut b2024 = DayBucket::new(d2024);
+        b2024.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(100, 200),
+        );
+        state.seq = 2;
+        store
+            .commit(&lock, &BTreeMap::from([(d2024, b2024)]), &state)
+            .unwrap();
+        drop(lock);
+        assert_eq!(store.earliest_stored_year().unwrap(), Some(2024));
+
+        // In-flight pending.json with an even earlier flushed day.
+        let d2022 = Date::constant(2022, 3, 10);
+        let mut b2022 = DayBucket::new(d2022);
+        b2022.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(50, 50),
+        );
+        let mut next = CurrentState::empty();
+        next.seq = 3;
+        next.active_day = Some(DayBucket::new(Date::constant(2026, 6, 2)));
+        let pending = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: 3,
+            flushed_days: BTreeMap::from([(d2022.to_string(), b2022)]),
+            next_state: next,
+        };
+        write_json(&store.pending_path(), &pending);
+        assert_eq!(store.earliest_stored_year().unwrap(), Some(2022));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_range_wide_explicit_window_intersects_existing_archives() {
+        let dir = temp_dir("wide-range");
+        let store = LedgerStore::new(&dir);
+
+        let min_date = Date::constant(1, 1, 1);
+        let max_date = Date::constant(9999, 12, 31);
+
+        // Missing data_dir returns empty snapshot cleanly.
+        let empty = store.read_range_with_state(min_date, max_date).unwrap();
+        assert!(empty.days.is_empty());
+        assert!(empty.state.is_none());
+
+        // Populate two sparse archive years and an active day.
+        let lock = store.lock_exclusive().unwrap();
+        let d2020 = Date::constant(2020, 5, 10);
+        let mut b2020 = DayBucket::new(d2020);
+        b2020.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(100, 200),
+        );
+        let d2026 = Date::constant(2026, 6, 15);
+        let mut b2026 = DayBucket::new(d2026);
+        b2026.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(300, 400),
+        );
+        let d_active = Date::constant(2026, 6, 16);
+        let mut b_active = DayBucket::new(d_active);
+        b_active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(50, 60),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.active_day = Some(b_active);
+        store
+            .commit(
+                &lock,
+                &BTreeMap::from([(d2020, b2020), (d2026, b2026)]),
+                &state,
+            )
+            .unwrap();
+        drop(lock);
+
+        let full = store.read_range(min_date, max_date).unwrap();
+        assert_eq!(full.len(), 3);
+        assert_eq!(full[&d2020].interfaces["eth0"], TrafficBytes::new(100, 200));
+        assert_eq!(full[&d2026].interfaces["eth0"], TrafficBytes::new(300, 400));
+        assert_eq!(
+            full[&d_active].interfaces["eth0"],
+            TrafficBytes::new(50, 60)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

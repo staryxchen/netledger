@@ -225,6 +225,16 @@ pub struct HistoryRow {
     pub unattributed: Option<SignedByteCount>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryQuery {
+    pub granularity: HistoryGranularity,
+    pub limit: u32,
+    pub begin: Option<Date>,
+    pub end: Option<Date>,
+    pub top: Option<u32>,
+    pub by_service: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HistoryReport {
     pub schema_version: u32,
@@ -235,6 +245,12 @@ pub struct HistoryReport {
     pub window_start: String,
     pub window_end: String,
     pub total: ByteCount,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub begin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top: Option<u32>,
     pub rows: Vec<HistoryRow>,
     pub stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -458,6 +474,30 @@ pub fn build_history(
     store: &LedgerStore,
     by_service: bool,
 ) -> Result<HistoryReport, ReportError> {
+    build_history_with_query(
+        config,
+        requested_iface,
+        HistoryQuery {
+            granularity,
+            limit,
+            begin: None,
+            end: None,
+            top: None,
+            by_service,
+        },
+        now_ts,
+        store,
+    )
+}
+
+pub fn build_history_with_query(
+    config: &Config,
+    requested_iface: Option<&str>,
+    query: HistoryQuery,
+    now_ts: Timestamp,
+    store: &LedgerStore,
+) -> Result<HistoryReport, ReportError> {
+    let by_service = query.by_service;
     if by_service && !config.services.enabled {
         return Err(ReportError::new(
             "service attribution is disabled (set [services] enabled = true in config to enable it)",
@@ -473,92 +513,158 @@ pub fn build_history(
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz).date();
     let configured = config.services.units.as_slice();
+    let has_range_or_top = query.begin.is_some() || query.end.is_some() || query.top.is_some();
 
-    let (window_start, window_end, rows, state) = match granularity {
-        HistoryGranularity::Daily => {
-            if limit == 0 || limit > MAX_HISTORY_DAYS {
-                return Err(ReportError::new(format!(
-                    "--days must be between 1 and {MAX_HISTORY_DAYS}"
-                )));
-            }
-            let span = (i64::from(limit) - 1).days();
-            let start = today
-                .checked_sub(span)
-                .map_err(|err| ReportError::new(format!("invalid day window: {err}")))?;
-            let snapshot = store.read_range_with_state(start, today)?;
-            let mut out = Vec::new();
-            for (date, bucket) in snapshot.days {
-                let iface_bytes = bucket.interfaces.get(&iface).copied();
-                let breakdown = if by_service {
-                    history_breakdown(
-                        configured,
-                        iface_bytes.unwrap_or(TrafficBytes::ZERO),
-                        &bucket.services,
-                    )?
-                } else {
-                    None
-                };
-                if iface_bytes.is_none() && breakdown.is_none() {
-                    continue;
-                }
-                let bytes = iface_bytes.unwrap_or(TrafficBytes::ZERO);
-                out.push(history_row(date.to_string(), bytes, breakdown));
-            }
-            (start.to_string(), today.to_string(), out, snapshot.state)
+    let (window_start, window_end, rows, state, report_limit) = if has_range_or_top {
+        if query.granularity != HistoryGranularity::Daily {
+            return Err(ReportError::new(
+                "--begin, --end, and --top are only supported for daily history",
+            ));
         }
-        HistoryGranularity::Monthly => {
-            if limit == 0 || limit > MAX_HISTORY_MONTHS {
+        if let Some(top) = query.top {
+            if top == 0 || top > MAX_HISTORY_DAYS {
                 return Err(ReportError::new(format!(
-                    "--months must be between 1 and {MAX_HISTORY_MONTHS}"
+                    "--top must be between 1 and {MAX_HISTORY_DAYS}"
                 )));
             }
-            let start = subtract_months_to_first(today, limit - 1)?;
-            let snapshot = store.read_range_with_state(start, today)?;
-            let mut by_month: BTreeMap<(i16, i8), TrafficBytes> = BTreeMap::new();
-            let mut by_month_services: BTreeMap<(i16, i8), BTreeMap<String, TrafficBytes>> =
-                BTreeMap::new();
-            for (date, bucket) in snapshot.days {
-                let key = (date.year(), date.month());
-                if let Some(bytes) = bucket.interfaces.get(&iface) {
-                    by_month.entry(key).or_default().add_assign(*bytes);
-                }
-                if by_service && !bucket.services.is_empty() {
-                    add_service_map(by_month_services.entry(key).or_default(), &bucket.services);
+        }
+        if let (Some(begin), Some(end)) = (query.begin, query.end) {
+            if begin > end {
+                return Err(ReportError::new(format!(
+                    "--begin ({begin}) cannot be later than --end ({end})"
+                )));
+            }
+        }
+        if query.end.is_none() {
+            if let Some(begin) = query.begin {
+                if begin > today {
+                    return Err(ReportError::new(format!(
+                        "--begin ({begin}) cannot be later than today ({today})"
+                    )));
                 }
             }
-            let mut keys: BTreeSet<(i16, i8)> = by_month.keys().copied().collect();
-            if by_service {
-                keys.extend(by_month_services.keys().copied());
+        }
+
+        let effective_end = query.end.unwrap_or(today);
+        let (effective_start, snapshot) = match query.begin {
+            Some(begin) => (begin, store.read_range_with_state(begin, effective_end)?),
+            None => match store.earliest_stored_year()? {
+                Some(earliest_year) if earliest_year <= effective_end.year() => {
+                    let start = Date::new(earliest_year, 1, 1).map_err(|err| {
+                        ReportError::new(format!("invalid earliest year {earliest_year}: {err}"))
+                    })?;
+                    (start, store.read_range_with_state(start, effective_end)?)
+                }
+                _ => (
+                    effective_end,
+                    store.read_range_with_state(effective_end, effective_end)?,
+                ),
+            },
+        };
+
+        let mut out = collect_daily_rows(snapshot.days, &iface, configured, by_service)?;
+        if let Some(top) = query.top {
+            out.sort_by(|a, b| {
+                b.total_bytes
+                    .cmp(&a.total_bytes)
+                    .then_with(|| b.period.cmp(&a.period))
+            });
+            out.truncate(top as usize);
+        }
+        let report_limit = query
+            .top
+            .unwrap_or_else(|| u32::try_from(out.len()).unwrap_or(u32::MAX));
+        (
+            effective_start.to_string(),
+            effective_end.to_string(),
+            out,
+            snapshot.state,
+            report_limit,
+        )
+    } else {
+        match query.granularity {
+            HistoryGranularity::Daily => {
+                if query.limit == 0 || query.limit > MAX_HISTORY_DAYS {
+                    return Err(ReportError::new(format!(
+                        "--days must be between 1 and {MAX_HISTORY_DAYS}"
+                    )));
+                }
+                let span = (i64::from(query.limit) - 1).days();
+                let start = today
+                    .checked_sub(span)
+                    .map_err(|err| ReportError::new(format!("invalid day window: {err}")))?;
+                let snapshot = store.read_range_with_state(start, today)?;
+                let out = collect_daily_rows(snapshot.days, &iface, configured, by_service)?;
+                (
+                    start.to_string(),
+                    today.to_string(),
+                    out,
+                    snapshot.state,
+                    query.limit,
+                )
             }
-            let out = keys
-                .into_iter()
-                .map(|(year, month)| {
-                    let bytes = by_month.get(&(year, month)).copied().unwrap_or_default();
-                    let services = by_month_services.get(&(year, month));
-                    let breakdown = if by_service {
-                        history_breakdown(configured, bytes, services.unwrap_or(&BTreeMap::new()))?
-                    } else {
-                        None
-                    };
-                    if !by_month.contains_key(&(year, month)) && breakdown.is_none() {
-                        return Ok(None);
+            HistoryGranularity::Monthly => {
+                if query.limit == 0 || query.limit > MAX_HISTORY_MONTHS {
+                    return Err(ReportError::new(format!(
+                        "--months must be between 1 and {MAX_HISTORY_MONTHS}"
+                    )));
+                }
+                let start = subtract_months_to_first(today, query.limit - 1)?;
+                let snapshot = store.read_range_with_state(start, today)?;
+                let mut by_month: BTreeMap<(i16, i8), TrafficBytes> = BTreeMap::new();
+                let mut by_month_services: BTreeMap<(i16, i8), BTreeMap<String, TrafficBytes>> =
+                    BTreeMap::new();
+                for (date, bucket) in snapshot.days {
+                    let key = (date.year(), date.month());
+                    if let Some(bytes) = bucket.interfaces.get(&iface) {
+                        by_month.entry(key).or_default().add_assign(*bytes);
                     }
-                    Ok(Some(history_row(
-                        format!("{year:04}-{month:02}"),
-                        bytes,
-                        breakdown,
-                    )))
-                })
-                .collect::<Result<Vec<_>, ReportError>>()?
-                .into_iter()
-                .flatten()
-                .collect();
-            (
-                format!("{:04}-{:02}", start.year(), start.month()),
-                format!("{:04}-{:02}", today.year(), today.month()),
-                out,
-                snapshot.state,
-            )
+                    if by_service && !bucket.services.is_empty() {
+                        add_service_map(
+                            by_month_services.entry(key).or_default(),
+                            &bucket.services,
+                        );
+                    }
+                }
+                let mut keys: BTreeSet<(i16, i8)> = by_month.keys().copied().collect();
+                if by_service {
+                    keys.extend(by_month_services.keys().copied());
+                }
+                let out = keys
+                    .into_iter()
+                    .map(|(year, month)| {
+                        let bytes = by_month.get(&(year, month)).copied().unwrap_or_default();
+                        let services = by_month_services.get(&(year, month));
+                        let breakdown = if by_service {
+                            history_breakdown(
+                                configured,
+                                bytes,
+                                services.unwrap_or(&BTreeMap::new()),
+                            )?
+                        } else {
+                            None
+                        };
+                        if !by_month.contains_key(&(year, month)) && breakdown.is_none() {
+                            return Ok(None);
+                        }
+                        Ok(Some(history_row(
+                            format!("{year:04}-{month:02}"),
+                            bytes,
+                            breakdown,
+                        )))
+                    })
+                    .collect::<Result<Vec<_>, ReportError>>()?
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                (
+                    format!("{:04}-{:02}", start.year(), start.month()),
+                    format!("{:04}-{:02}", today.year(), today.month()),
+                    out,
+                    snapshot.state,
+                    query.limit,
+                )
+            }
         }
     };
 
@@ -581,16 +687,46 @@ pub fn build_history(
         schema_version: REPORT_SCHEMA_VERSION,
         interface: iface,
         timezone: config.general.timezone.clone(),
-        granularity,
-        limit,
+        granularity: query.granularity,
+        limit: report_limit,
         window_start,
         window_end,
         total,
+        begin: query.begin.map(|d| d.to_string()),
+        end: query.end.map(|d| d.to_string()),
+        top: query.top,
         rows,
         stale,
         stale_age_seconds,
         collect_health,
     })
+}
+
+fn collect_daily_rows(
+    days: BTreeMap<Date, crate::ledger::DayBucket>,
+    iface: &str,
+    configured: &[String],
+    by_service: bool,
+) -> Result<Vec<HistoryRow>, ReportError> {
+    let mut out = Vec::new();
+    for (date, bucket) in days {
+        let iface_bytes = bucket.interfaces.get(iface).copied();
+        let breakdown = if by_service {
+            history_breakdown(
+                configured,
+                iface_bytes.unwrap_or(TrafficBytes::ZERO),
+                &bucket.services,
+            )?
+        } else {
+            None
+        };
+        if iface_bytes.is_none() && breakdown.is_none() {
+            continue;
+        }
+        let bytes = iface_bytes.unwrap_or(TrafficBytes::ZERO);
+        out.push(history_row(date.to_string(), bytes, breakdown));
+    }
+    Ok(out)
 }
 
 fn service_view(config: &Config, iface: &str) -> bool {
