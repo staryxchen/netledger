@@ -17,6 +17,7 @@ pub const REPORT_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_HISTORY_DAYS: u32 = 7;
 pub const MAX_HISTORY_DAYS: u32 = 3650;
 pub const MAX_HISTORY_MONTHS: u32 = 120;
+pub const STALE_THRESHOLD_SECS: u64 = collect::FLUSH_INTERVAL.as_secs() * 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportError {
@@ -107,7 +108,7 @@ pub struct UnattributedStatus {
     pub month: Option<SignedByteCount>,
 }
 
-/// Collector health shown by a query. `bpf = ok` is omitted; the service rows are the ledger.
+/// Collector health shown by a query. `bpf = ok` with an empty reason is omitted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HealthSurface {
     pub bpf: String,
@@ -124,6 +125,9 @@ pub struct StatusReport {
     pub today: DayStatus,
     pub month: MonthStatus,
     pub anomalies: AnomalyCounts,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_age_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceStatusRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -176,6 +180,9 @@ pub struct HistoryReport {
     pub granularity: HistoryGranularity,
     pub limit: u32,
     pub rows: Vec<HistoryRow>,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_age_seconds: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collect_health: Option<HealthSurface>,
 }
@@ -251,6 +258,8 @@ pub fn build_status(
         None => (None, false, AnomalyCounts::default(), None),
     };
 
+    let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
+
     let day_elapsed = day_elapsed_secs(today, obs_ts, &tz)?;
     let month_elapsed = month_elapsed_secs(today, obs_ts, &tz)?;
 
@@ -306,6 +315,8 @@ pub fn build_status(
             estimated_bytes: month_est,
         },
         anomalies,
+        stale,
+        stale_age_seconds,
         services,
         unattributed,
         collect_health,
@@ -335,7 +346,7 @@ pub fn build_history(
     let today = now_ts.to_zoned(tz).date();
     let configured = config.services.units.as_slice();
 
-    let rows = match granularity {
+    let (rows, state) = match granularity {
         HistoryGranularity::Daily => {
             if limit == 0 || limit > MAX_HISTORY_DAYS {
                 return Err(ReportError::new(format!(
@@ -346,9 +357,9 @@ pub fn build_history(
             let start = today
                 .checked_sub(span)
                 .map_err(|err| ReportError::new(format!("invalid day window: {err}")))?;
-            let buckets = store.read_range(start, today)?;
+            let snapshot = store.read_range_with_state(start, today)?;
             let mut out = Vec::new();
-            for (date, bucket) in buckets {
+            for (date, bucket) in snapshot.days {
                 let iface_bytes = bucket.interfaces.get(&iface).copied();
                 let breakdown = if by_service {
                     history_breakdown(
@@ -365,7 +376,7 @@ pub fn build_history(
                 let bytes = iface_bytes.unwrap_or(TrafficBytes::ZERO);
                 out.push(history_row(date.to_string(), bytes, breakdown));
             }
-            out
+            (out, snapshot.state)
         }
         HistoryGranularity::Monthly => {
             if limit == 0 || limit > MAX_HISTORY_MONTHS {
@@ -374,11 +385,11 @@ pub fn build_history(
                 )));
             }
             let start = subtract_months_to_first(today, limit - 1)?;
-            let buckets = store.read_range(start, today)?;
+            let snapshot = store.read_range_with_state(start, today)?;
             let mut by_month: BTreeMap<(i16, i8), TrafficBytes> = BTreeMap::new();
             let mut by_month_services: BTreeMap<(i16, i8), BTreeMap<String, TrafficBytes>> =
                 BTreeMap::new();
-            for (date, bucket) in buckets {
+            for (date, bucket) in snapshot.days {
                 let key = (date.year(), date.month());
                 if let Some(bytes) = bucket.interfaces.get(&iface) {
                     by_month.entry(key).or_default().add_assign(*bytes);
@@ -391,7 +402,8 @@ pub fn build_history(
             if by_service {
                 keys.extend(by_month_services.keys().copied());
             }
-            keys.into_iter()
+            let out = keys
+                .into_iter()
                 .map(|(year, month)| {
                     let bytes = by_month.get(&(year, month)).copied().unwrap_or_default();
                     let services = by_month_services.get(&(year, month));
@@ -412,9 +424,13 @@ pub fn build_history(
                 .collect::<Result<Vec<_>, ReportError>>()?
                 .into_iter()
                 .flatten()
-                .collect()
+                .collect();
+            (out, snapshot.state)
         }
     };
+
+    let updated_at = state.and_then(|s| s.updated_at);
+    let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
 
     let collect_health = if by_service {
         health_surface(&config.general.data_dir)
@@ -429,6 +445,8 @@ pub fn build_history(
         granularity,
         limit,
         rows,
+        stale,
+        stale_age_seconds,
         collect_health,
     })
 }
@@ -570,13 +588,41 @@ fn status_service_fields(
     Ok((Some(rows), Some(UnattributedStatus { today, month })))
 }
 
+fn compute_staleness(
+    updated_at: Option<&str>,
+    now_ts: Timestamp,
+) -> Result<(bool, Option<u64>), ReportError> {
+    let Some(updated_at) = updated_at else {
+        return Ok((false, None));
+    };
+    let updated_ts = updated_at
+        .parse::<Timestamp>()
+        .map_err(|err| ReportError::new(format!("invalid updated_at '{updated_at}': {err}")))?;
+    let elapsed_secs = now_ts.as_second().saturating_sub(updated_ts.as_second());
+    let age_secs = u64::try_from(elapsed_secs.max(0)).unwrap_or(0);
+    if age_secs > STALE_THRESHOLD_SECS {
+        Ok((true, Some(age_secs)))
+    } else {
+        Ok((false, None))
+    }
+}
+
 fn health_surface(data_dir: &Path) -> Option<HealthSurface> {
     if !collect::health_path(data_dir).exists() {
         return None;
     }
     match collect::read_health(data_dir) {
         Ok(health) => match health.bpf {
-            BpfHealth::Ok => None,
+            BpfHealth::Ok => {
+                if health.reason.trim().is_empty() {
+                    None
+                } else {
+                    Some(HealthSurface {
+                        bpf: "ok".to_string(),
+                        reason: health.reason,
+                    })
+                }
+            }
             BpfHealth::Degraded => Some(HealthSurface {
                 bpf: "degraded".to_string(),
                 reason: health.reason,

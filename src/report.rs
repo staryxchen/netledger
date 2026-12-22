@@ -9,10 +9,10 @@ mod format;
 pub use aggregate::{
     ByteCount, DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface, HistoryGranularity, HistoryReport,
     HistoryRow, HistoryServiceRow, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, MonthStatus,
-    REPORT_SCHEMA_VERSION, ReportError, ServiceStatusRow, SignedByteCount, StatusReport,
-    UnattributedStatus, build_history, build_status, resolve_interface,
+    REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS, ServiceStatusRow, SignedByteCount,
+    StatusReport, UnattributedStatus, build_history, build_status, resolve_interface,
 };
-pub use format::format_local_minute;
+pub use format::{format_local_minute, format_stale_age};
 
 #[cfg(test)]
 mod tests {
@@ -439,6 +439,7 @@ mod tests {
                 "missing",
                 "month",
                 "schema_version",
+                "stale",
                 "timezone",
                 "today",
                 "updated_at",
@@ -879,6 +880,274 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("120"), "{err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn surfaces_bpf_ok_warning_only_when_reason_is_non_empty() {
+        let dir = temp_dir("health-ok-warning");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let today = Date::constant(2026, 12, 4);
+        let mut active = DayBucket::new(today);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(2_000, 1_000),
+        );
+        active.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(500, 250),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(active);
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+
+        // Non-empty reason under BpfHealth::Ok (e.g. search_limited_reason) is surfaced everywhere.
+        let warning_reason = "cgroup search limit reached for: app.service";
+        crate::collect::write_health(
+            &dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Ok,
+                warning_reason,
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+
+        let status = build_status(&cfg, None, now, &store).unwrap();
+        assert_eq!(
+            status.collect_health,
+            Some(HealthSurface {
+                bpf: "ok".to_string(),
+                reason: warning_reason.to_string(),
+            })
+        );
+        let status_table = status.render_table(&cfg.timezone());
+        assert!(status_table.contains(&format!("collect: ok ({warning_reason})")));
+        let status_compact = status.render_compact();
+        assert!(status_compact.contains(&format!("bpf=ok ({warning_reason})")));
+        assert_eq!(status_compact.lines().count(), 1);
+        let status_json: serde_json::Value = serde_json::from_str(&status.render_json()).unwrap();
+        assert_eq!(status_json["collect_health"]["bpf"], "ok");
+        assert_eq!(status_json["collect_health"]["reason"], warning_reason);
+
+        let history =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, true).unwrap();
+        assert_eq!(history.collect_health, status.collect_health);
+        let history_table = history.render_table();
+        assert!(history_table.contains(&format!("collect: ok ({warning_reason})")));
+        let history_json: serde_json::Value = serde_json::from_str(&history.render_json()).unwrap();
+        assert_eq!(history_json["collect_health"]["bpf"], "ok");
+        assert_eq!(history_json["collect_health"]["reason"], warning_reason);
+
+        // Empty or whitespace-only reason under BpfHealth::Ok stays omitted everywhere.
+        for empty_reason in ["", "   \n\t  "] {
+            crate::collect::write_health(
+                &dir,
+                &crate::collect::CollectHealth::new(
+                    crate::collect::BpfHealth::Ok,
+                    empty_reason,
+                    "2026-12-04T12:00:00Z",
+                ),
+            )
+            .unwrap();
+
+            let ok_status = build_status(&cfg, None, now, &store).unwrap();
+            assert!(ok_status.collect_health.is_none());
+            assert!(!ok_status.render_table(&cfg.timezone()).contains("collect:"));
+            assert!(!ok_status.render_compact().contains("bpf="));
+            let ok_status_json: serde_json::Value =
+                serde_json::from_str(&ok_status.render_json()).unwrap();
+            assert!(ok_status_json.get("collect_health").is_none());
+
+            let ok_history =
+                build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, true).unwrap();
+            assert!(ok_history.collect_health.is_none());
+            assert!(!ok_history.render_table().contains("collect:"));
+            let ok_history_json: serde_json::Value =
+                serde_json::from_str(&ok_history.render_json()).unwrap();
+            assert!(ok_history_json.get("collect_health").is_none());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flags_stale_ledgers_and_handles_fresh_missing_and_clock_skew() {
+        assert_eq!(STALE_THRESHOLD_SECS, 180);
+        assert_eq!(format_stale_age(0), "0s");
+        assert_eq!(format_stale_age(45), "45s");
+        assert_eq!(format_stale_age(180), "3m");
+        assert_eq!(format_stale_age(181), "3m1s");
+        assert_eq!(format_stale_age(3_600), "1h");
+        assert_eq!(format_stale_age(3_660), "1h1m");
+        assert_eq!(format_stale_age(86_400), "1d");
+        assert_eq!(format_stale_age(3 * 86_400 + 17 * 3_600), "3d17h");
+
+        let dir = temp_dir("staleness");
+        let cfg = test_config(&dir, "UTC");
+        let store = LedgerStore::new(&dir);
+
+        // Missing updated_at ("no samples yet") is not stale.
+        let base: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let empty_status = build_status(&cfg, None, base, &store).unwrap();
+        assert!(!empty_status.stale);
+        assert_eq!(empty_status.stale_age_seconds, None);
+        assert!(!empty_status.render_table(&cfg.timezone()).contains("stale"));
+        assert!(!empty_status.render_compact().contains("[stale"));
+        let empty_status_json: serde_json::Value =
+            serde_json::from_str(&empty_status.render_json()).unwrap();
+        assert_eq!(empty_status_json["stale"], false);
+        assert!(empty_status_json.get("stale_age_seconds").is_none());
+
+        let empty_history = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Daily,
+            7,
+            base,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert!(!empty_history.stale);
+        assert_eq!(empty_history.stale_age_seconds, None);
+        assert!(!empty_history.render_table().contains("stale"));
+        let empty_history_json: serde_json::Value =
+            serde_json::from_str(&empty_history.render_json()).unwrap();
+        assert_eq!(empty_history_json["stale"], false);
+        assert!(empty_history_json.get("stale_age_seconds").is_none());
+
+        // Write a sample at 2026-12-04T12:00:00Z.
+        let lock = store.lock_exclusive().unwrap();
+        let today = Date::constant(2026, 12, 4);
+        let mut active = DayBucket::new(today);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_024, 2_048),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(active);
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        // Backward clock jump (updated_at ahead of now_ts): clamped to 0, not stale.
+        let earlier: Timestamp = "2026-12-04T11:50:00Z".parse().unwrap();
+        let skewed_status = build_status(&cfg, None, earlier, &store).unwrap();
+        assert!(!skewed_status.stale);
+        assert_eq!(skewed_status.stale_age_seconds, None);
+        let skewed_history = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Daily,
+            7,
+            earlier,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert!(!skewed_history.stale);
+        assert_eq!(skewed_history.stale_age_seconds, None);
+
+        // Exactly at threshold (180s): still fresh.
+        let at_threshold: Timestamp = "2026-12-04T12:03:00Z".parse().unwrap();
+        let fresh_status = build_status(&cfg, None, at_threshold, &store).unwrap();
+        assert!(!fresh_status.stale);
+        assert_eq!(fresh_status.stale_age_seconds, None);
+        assert!(!fresh_status.render_table(&cfg.timezone()).contains("stale"));
+        assert!(!fresh_status.render_compact().contains("[stale"));
+        let fresh_history = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Monthly,
+            3,
+            at_threshold,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert!(!fresh_history.stale);
+        assert_eq!(fresh_history.stale_age_seconds, None);
+        assert!(!fresh_history.render_table().contains("stale"));
+
+        // 1 second past threshold (181s): stale with age 3m1s.
+        let just_stale: Timestamp = "2026-12-04T12:03:01Z".parse().unwrap();
+        let just_stale_status = build_status(&cfg, None, just_stale, &store).unwrap();
+        assert!(just_stale_status.stale);
+        assert_eq!(just_stale_status.stale_age_seconds, Some(181));
+        assert!(
+            just_stale_status
+                .render_table(&cfg.timezone())
+                .contains("eth0 (UTC, updated 2026-12-04 12:00, stale 3m1s)")
+        );
+        assert!(just_stale_status.render_compact().contains("[stale 3m1s]"));
+
+        // 3 days and 17 hours stale: flagged across status and history (daily + monthly) formats.
+        let days_later: Timestamp = "2026-12-08T05:00:00Z".parse().unwrap();
+        let expected_age = 3 * 86_400 + 17 * 3_600;
+        let stale_status = build_status(&cfg, None, days_later, &store).unwrap();
+        assert!(stale_status.stale);
+        assert_eq!(stale_status.stale_age_seconds, Some(expected_age));
+        assert!(
+            stale_status
+                .render_table(&cfg.timezone())
+                .contains("eth0 (UTC, updated 2026-12-04 12:00, stale 3d17h)")
+        );
+        let stale_compact = stale_status.render_compact();
+        assert!(stale_compact.contains("[stale 3d17h]"));
+        assert_eq!(stale_compact.lines().count(), 1);
+        let stale_status_json: serde_json::Value =
+            serde_json::from_str(&stale_status.render_json()).unwrap();
+        assert_eq!(stale_status_json["schema_version"], 1);
+        assert_eq!(stale_status_json["stale"], true);
+        assert_eq!(stale_status_json["stale_age_seconds"], expected_age);
+
+        for granularity in [HistoryGranularity::Daily, HistoryGranularity::Monthly] {
+            let stale_history =
+                build_history(&cfg, None, granularity, 7, days_later, &store, false).unwrap();
+            assert!(stale_history.stale);
+            assert_eq!(stale_history.stale_age_seconds, Some(expected_age));
+            let hist_table = stale_history.render_table();
+            assert!(hist_table.contains("warning: ledger is stale (3d17h since last update)"));
+            let hist_json: serde_json::Value =
+                serde_json::from_str(&stale_history.render_json()).unwrap();
+            assert_eq!(hist_json["schema_version"], 1);
+            assert_eq!(hist_json["stale"], true);
+            assert_eq!(hist_json["stale_age_seconds"], expected_age);
+        }
+
+        // Corrupt updated_at fails fast.
+        let lock = store.lock_exclusive().unwrap();
+        let mut bad_state = CurrentState::empty();
+        bad_state.seq = 2;
+        bad_state.updated_at = Some("not-a-timestamp".to_string());
+        store.commit(&lock, &BTreeMap::new(), &bad_state).unwrap();
+        drop(lock);
+        let err = build_status(&cfg, None, days_later, &store).unwrap_err();
+        assert!(err.to_string().contains("invalid updated_at"), "{err}");
+        let hist_err = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Daily,
+            7,
+            days_later,
+            &store,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            hist_err.to_string().contains("invalid updated_at"),
+            "{hist_err}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
