@@ -8,6 +8,7 @@ mod driver;
 mod flush;
 mod step;
 
+pub(crate) use driver::FsCgroupTree;
 #[cfg(feature = "ebpf")]
 pub(crate) use step::format_error_chain;
 pub use step::{
@@ -26,12 +27,10 @@ use crate::clock::Clock;
 use crate::config::Config;
 use crate::ledger::LedgerStore;
 use crate::source::ProcNetDevSource;
-use driver::{
-    CgroupWatch, FsCgroupTree, Link, Opened, SignalFd, open_enabled, read_ifindex, sync_watches,
-};
+use driver::{CgroupWatch, Link, Opened, SignalFd, open_enabled, read_ifindex, sync_watches};
 use flush::{
-    FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort, flush_with, fresh_health,
-    load_service_rollup,
+    FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort, flush_with,
+    format_degraded_log, fresh_health, load_service_rollup,
 };
 
 fn format_inotify_fallback_log(err: &dyn std::fmt::Display) -> String {
@@ -39,7 +38,11 @@ fn format_inotify_fallback_log(err: &dyn std::fmt::Display) -> String {
 }
 
 fn format_degraded_startup_log(reason: &str) -> String {
-    format!("warning: service attribution degraded at startup: {reason}")
+    if reason.is_empty() {
+        "warning: service attribution degraded at startup".to_string()
+    } else {
+        format!("warning: service attribution degraded at startup: {reason}")
+    }
 }
 
 fn format_interface_detach_log(iface: &str, old_ifindex: u32, new_ifindex: u32) -> String {
@@ -60,10 +63,6 @@ fn format_reattach_recovery_log(iface: &str, reason: &str) -> String {
     } else {
         format!("info: service attribution recovered on '{iface}' (warning: {reason})")
     }
-}
-
-fn format_degraded_reason_log(reason: &str) -> String {
-    format!("warning: service attribution degraded: {reason}")
 }
 
 pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), CollectError> {
@@ -181,39 +180,44 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
         if !tick_due && !rescan_due && !overflow_due {
             continue;
         }
-        if !poll_watches && let Some(watch) = watches.as_mut() {
-            let (_, drained_overflow) = watch.drain_events();
-            overflow_due |= drained_overflow;
+        if !poll_watches {
+            if let Some(watch) = watches.as_mut() {
+                let (_, drained_overflow) = watch.drain_events();
+                overflow_due |= drained_overflow;
+            }
         }
         let prepared = load_service_rollup(config, &FsCgroupTree);
         if let Some(watch) = watches.as_mut() {
             sync_watches(watch, &prepared);
         }
 
-        if tick_due && let Some(bound) = link.bound_ifindex() {
-            let primary_name = &config.primary_interface().name;
-            let current = read_ifindex(primary_name);
-            if current != bound {
-                flush_with(
-                    &env,
-                    &FsCgroupTree,
-                    &mut link,
-                    &mut tracked,
-                    &mut pending_zero_slots,
-                    &mut health,
-                    CollectWake::Tick,
-                    RollupInput::Prepared(&prepared),
-                )?;
-                link.shutdown();
-                tracked.clear();
-                pending_zero_slots.clear();
-                let _ = writeln!(
-                    io::stderr(),
-                    "{}",
-                    format_interface_detach_log(primary_name, bound, current)
-                );
-                let next = fresh_health(clock, BpfHealth::Degraded, "primary interface changed")?;
-                health.update_and_persist(&config.general.data_dir, next);
+        if tick_due {
+            if let Some(bound) = link.bound_ifindex() {
+                let primary_name = &config.primary_interface().name;
+                let current = read_ifindex(primary_name);
+                if current != bound {
+                    flush_with(
+                        &env,
+                        &FsCgroupTree,
+                        &mut link,
+                        &mut tracked,
+                        &mut pending_zero_slots,
+                        &mut health,
+                        CollectWake::Tick,
+                        RollupInput::Prepared(&prepared),
+                    )?;
+                    link.shutdown();
+                    tracked.clear();
+                    pending_zero_slots.clear();
+                    let _ = writeln!(
+                        io::stderr(),
+                        "{}",
+                        format_interface_detach_log(primary_name, bound, current)
+                    );
+                    let next =
+                        fresh_health(clock, BpfHealth::Degraded, "primary interface changed")?;
+                    health.update_and_persist(&config.general.data_dir, next);
+                }
             }
         }
 
@@ -239,7 +243,7 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
                     baseline = false;
                     if health.current.bpf != BpfHealth::Degraded || health.current.reason != reason
                     {
-                        let _ = writeln!(io::stderr(), "{}", format_degraded_reason_log(&reason));
+                        let _ = writeln!(io::stderr(), "{}", format_degraded_log(&reason));
                         let next = fresh_health(clock, BpfHealth::Degraded, &reason)?;
                         health.update_and_persist(&config.general.data_dir, next);
                     }
@@ -367,11 +371,12 @@ fn wait_timeout(
     if enabled && next_rescan < deadline {
         deadline = next_rescan;
     }
-    if enabled
-        && let Some(debounce_at) = inotify_deadline
-        && debounce_at < deadline
-    {
-        deadline = debounce_at;
+    if enabled {
+        if let Some(debounce_at) = inotify_deadline {
+            if debounce_at < deadline {
+                deadline = debounce_at;
+            }
+        }
     }
     if deadline <= now {
         return 0;
@@ -486,6 +491,10 @@ mod tests {
             startup_line,
             "warning: service attribution degraded at startup: ebpf feature not compiled"
         );
+        assert_eq!(
+            format_degraded_startup_log(""),
+            "warning: service attribution degraded at startup"
+        );
 
         let detach_replaced = format_interface_detach_log("eth0", 2, 7);
         assert_eq!(
@@ -512,10 +521,14 @@ mod tests {
             "info: service attribution recovered on 'eth0' (warning: cgroup map cap (256) exceeded (4 dropped): app.service)"
         );
 
-        let degraded_change = format_degraded_reason_log("attach failed: clsact");
+        let degraded_change = format_degraded_log("attach failed: clsact");
         assert_eq!(
             degraded_change,
             "warning: service attribution degraded: attach failed: clsact"
+        );
+        assert_eq!(
+            format_degraded_log(""),
+            "warning: service attribution degraded"
         );
     }
 }

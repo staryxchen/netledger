@@ -631,9 +631,7 @@ fn merge_live_state(
                     .merge_from(active);
             }
         }
-    } else if let Some(current) = current
-        && let Some(active) = &current.active_day
-    {
+    } else if let Some(active) = current.and_then(|current| current.active_day.as_ref()) {
         let date = active.parsed_date()?;
         if date >= start && date <= end {
             merged

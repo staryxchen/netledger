@@ -118,6 +118,14 @@ pub(super) fn compose_health_reason(
     bound_reason_len(parts.join("; "))
 }
 
+pub(super) fn format_degraded_log(reason: &str) -> String {
+    if reason.is_empty() {
+        "warning: service attribution degraded".to_string()
+    } else {
+        format!("warning: service attribution degraded: {reason}")
+    }
+}
+
 pub(super) fn format_health_transition(
     prev_bpf: BpfHealth,
     prev_reason: &str,
@@ -128,9 +136,7 @@ pub(super) fn format_health_transition(
         return None;
     }
     match (prev_bpf, next_bpf) {
-        (_, BpfHealth::Degraded) => Some(format!(
-            "warning: service attribution degraded: {next_reason}"
-        )),
+        (_, BpfHealth::Degraded) => Some(format_degraded_log(next_reason)),
         (BpfHealth::Degraded, BpfHealth::Ok) => {
             if next_reason.is_empty() {
                 Some("info: service attribution recovered".to_string())
@@ -405,6 +411,51 @@ fn apply_live_health_transition(
     }
 }
 
+#[derive(Clone, Copy)]
+enum LiveHealthMode {
+    DegradeOnly,
+    RefreshOk,
+    AllowRecover,
+}
+
+fn update_live_health(
+    link: &dyn SlotOps,
+    health: &mut HealthState,
+    snapshot: &ObservedSnapshot,
+    runtime_errors: &[String],
+    mode: LiveHealthMode,
+    stderr: &mut dyn Write,
+) {
+    if !link.is_live() {
+        return;
+    }
+    if !runtime_errors.is_empty() {
+        let err_summary = runtime_errors.join("; ");
+        let next_reason = compose_health_reason(
+            Some(&err_summary),
+            &snapshot.search_limited,
+            &snapshot.truncated,
+            &snapshot.admit_overflow,
+        );
+        apply_live_health_transition(health, BpfHealth::Degraded, next_reason, stderr);
+        return;
+    }
+    let update_ok = match mode {
+        LiveHealthMode::DegradeOnly => false,
+        LiveHealthMode::RefreshOk => health.current.bpf == BpfHealth::Ok,
+        LiveHealthMode::AllowRecover => true,
+    };
+    if update_ok {
+        let next_reason = compose_health_reason(
+            None,
+            &snapshot.search_limited,
+            &snapshot.truncated,
+            &snapshot.admit_overflow,
+        );
+        apply_live_health_transition(health, BpfHealth::Ok, next_reason, stderr);
+    }
+}
+
 fn persist_pending_health(env: &FlushEnv<'_>, health: &mut HealthState) {
     if health.pending_persist {
         if let Ok(snap) = env.clock.now() {
@@ -464,26 +515,14 @@ fn finish_flush(
                 }
             }
         }
-        if link.is_live() {
-            if !runtime_errors.is_empty() {
-                let err_summary = runtime_errors.join("; ");
-                let next_reason = compose_health_reason(
-                    Some(&err_summary),
-                    &snapshot.search_limited,
-                    &snapshot.truncated,
-                    &snapshot.admit_overflow,
-                );
-                apply_live_health_transition(health, BpfHealth::Degraded, next_reason, stderr);
-            } else if health.current.bpf == BpfHealth::Ok {
-                let next_reason = compose_health_reason(
-                    None,
-                    &snapshot.search_limited,
-                    &snapshot.truncated,
-                    &snapshot.admit_overflow,
-                );
-                apply_live_health_transition(health, BpfHealth::Ok, next_reason, stderr);
-            }
-        }
+        update_live_health(
+            link,
+            health,
+            snapshot,
+            &runtime_errors,
+            LiveHealthMode::RefreshOk,
+            stderr,
+        );
         persist_pending_health(env, health);
         return Ok(());
     }
@@ -508,41 +547,27 @@ fn finish_flush(
         Ok(step) => step,
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
-            if link.is_live() && !runtime_errors.is_empty() {
-                let err_summary = runtime_errors.join("; ");
-                let next_reason = compose_health_reason(
-                    Some(&err_summary),
-                    &snapshot.search_limited,
-                    &snapshot.truncated,
-                    &snapshot.admit_overflow,
-                );
-                apply_live_health_transition(health, BpfHealth::Degraded, next_reason, stderr);
-            }
+            update_live_health(
+                link,
+                health,
+                snapshot,
+                &runtime_errors,
+                LiveHealthMode::DegradeOnly,
+                stderr,
+            );
             persist_pending_health(env, health);
             return Ok(());
         }
     };
     if !step.flush {
-        if link.is_live() {
-            if !runtime_errors.is_empty() {
-                let err_summary = runtime_errors.join("; ");
-                let next_reason = compose_health_reason(
-                    Some(&err_summary),
-                    &snapshot.search_limited,
-                    &snapshot.truncated,
-                    &snapshot.admit_overflow,
-                );
-                apply_live_health_transition(health, BpfHealth::Degraded, next_reason, stderr);
-            } else if health.current.bpf == BpfHealth::Ok {
-                let next_reason = compose_health_reason(
-                    None,
-                    &snapshot.search_limited,
-                    &snapshot.truncated,
-                    &snapshot.admit_overflow,
-                );
-                apply_live_health_transition(health, BpfHealth::Ok, next_reason, stderr);
-            }
-        }
+        update_live_health(
+            link,
+            health,
+            snapshot,
+            &runtime_errors,
+            LiveHealthMode::RefreshOk,
+            stderr,
+        );
         persist_pending_health(env, health);
         return Ok(());
     }
@@ -649,28 +674,12 @@ fn finish_flush(
                 pending_zero_slots,
                 &snapshot.pending_candidates,
             );
-            if link.is_live() {
-                if !runtime_errors.is_empty() {
-                    let err_summary = runtime_errors.join("; ");
-                    let next_reason = compose_health_reason(
-                        Some(&err_summary),
-                        &snapshot.search_limited,
-                        &snapshot.truncated,
-                        &snapshot.admit_overflow,
-                    );
-                    apply_live_health_transition(health, BpfHealth::Degraded, next_reason, stderr);
-                } else if (attached && pending_zero_slots.is_empty())
-                    || health.current.bpf == BpfHealth::Ok
-                {
-                    let next_reason = compose_health_reason(
-                        None,
-                        &snapshot.search_limited,
-                        &snapshot.truncated,
-                        &snapshot.admit_overflow,
-                    );
-                    apply_live_health_transition(health, BpfHealth::Ok, next_reason, stderr);
-                }
-            }
+            let mode = if attached && pending_zero_slots.is_empty() {
+                LiveHealthMode::AllowRecover
+            } else {
+                LiveHealthMode::RefreshOk
+            };
+            update_live_health(link, health, snapshot, &runtime_errors, mode, stderr);
             let snap = outcome.sampled_at.to_string();
             if health.pending_persist || !health_path(&env.config.general.data_dir).exists() {
                 health.current.updated_at = snap.clone();
@@ -682,16 +691,14 @@ fn finish_flush(
         }
         Err(err) => {
             let _ = writeln!(stderr, "error: {err}");
-            if link.is_live() && !runtime_errors.is_empty() {
-                let err_summary = runtime_errors.join("; ");
-                let next_reason = compose_health_reason(
-                    Some(&err_summary),
-                    &snapshot.search_limited,
-                    &snapshot.truncated,
-                    &snapshot.admit_overflow,
-                );
-                apply_live_health_transition(health, BpfHealth::Degraded, next_reason, stderr);
-            }
+            update_live_health(
+                link,
+                health,
+                snapshot,
+                &runtime_errors,
+                LiveHealthMode::DegradeOnly,
+                stderr,
+            );
             persist_pending_health(env, health);
         }
     }
@@ -709,10 +716,10 @@ fn quiesce_reset_slots(
     if let Err(err) = link.remove_stale_ids(admitted_ids, reset_slots, preserve_slots) {
         return Err(format!("bpf map remove failed: {err}"));
     }
-    if !reset_slots.is_empty()
-        && let Err(err) = link.wait_rcu_grace_period()
-    {
-        return Err(format!("bpf rcu wait failed: {err}"));
+    if !reset_slots.is_empty() {
+        if let Err(err) = link.wait_rcu_grace_period() {
+            return Err(format!("bpf rcu wait failed: {err}"));
+        }
     }
     Ok(())
 }
@@ -860,19 +867,19 @@ pub(super) fn snapshot_from_rollup(
         }
         // When fallback search hit the node budget, the unit may still be running. Keep any
         // already-tracked generation and its CGROUP_SLOTS intact so counters are not reset.
-        if search_limited.iter().any(|limited| limited == &unit.unit)
-            && let Some(prev) = tracked.iter().find(|item| item.state.unit == unit.unit)
-        {
-            preserved_slots.push(slot);
-            observed.push(Tracked {
-                slot,
-                state: UnitSlot {
-                    unit: unit.unit.clone(),
-                    generation_id: prev.state.generation_id,
-                    rx_bytes: 0,
-                    tx_bytes: 0,
-                },
-            });
+        if search_limited.iter().any(|limited| limited == &unit.unit) {
+            if let Some(prev) = tracked.iter().find(|item| item.state.unit == unit.unit) {
+                preserved_slots.push(slot);
+                observed.push(Tracked {
+                    slot,
+                    state: UnitSlot {
+                        unit: unit.unit.clone(),
+                        generation_id: prev.state.generation_id,
+                        rx_bytes: 0,
+                        tx_bytes: 0,
+                    },
+                });
+            }
         }
     }
     ObservedSnapshot {
@@ -2816,6 +2823,22 @@ mod tests {
         assert!(reason.chars().count() <= MAX_HEALTH_REASON_LEN);
         assert!(reason.starts_with("bpf sums failed: permission denied; cgroup search limit"));
         assert!(reason.ends_with("..."));
+    }
+
+    #[test]
+    fn format_health_transition_handles_empty_degraded_reason_without_trailing_colon() {
+        assert_eq!(
+            format_health_transition(BpfHealth::Ok, "", BpfHealth::Degraded, ""),
+            Some("warning: service attribution degraded".to_string())
+        );
+        assert_eq!(
+            format_health_transition(BpfHealth::Ok, "", BpfHealth::Degraded, "bpf sums failed"),
+            Some("warning: service attribution degraded: bpf sums failed".to_string())
+        );
+        assert_eq!(
+            format_health_transition(BpfHealth::Degraded, "", BpfHealth::Degraded, ""),
+            None
+        );
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
