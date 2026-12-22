@@ -879,6 +879,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::test_support::temp_dir;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn flock_enforces_mutual_exclusion() {

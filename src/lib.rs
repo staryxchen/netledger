@@ -1,3 +1,4 @@
+#![warn(clippy::borrow_as_ptr)]
 #![cfg_attr(
     not(test),
     warn(

@@ -92,7 +92,7 @@ fn read_boot_time_ns() -> Result<u64, ClockError> {
         tv_nsec: 0,
     };
     // SAFETY: `ts` is a valid, properly aligned pointer to `Timespec`.
-    let rc = unsafe { clock_gettime(CLOCK_BOOTTIME, &mut ts) };
+    let rc = unsafe { clock_gettime(CLOCK_BOOTTIME, &raw mut ts) };
     if rc != 0 {
         return Err(ClockError::new(format!(
             "clock_gettime(CLOCK_BOOTTIME) failed: {}",

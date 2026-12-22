@@ -52,7 +52,7 @@ unsafe extern "C" {
 pub(crate) fn build_sigset(signals: &[i32]) -> Result<SigSet, String> {
     let mut mask = SigSet([0; 16]);
     // SAFETY: `mask` is properly aligned and sized for Linux `sigset_t`.
-    let rc = unsafe { sigemptyset(&mut mask) };
+    let rc = unsafe { sigemptyset(&raw mut mask) };
     if rc != 0 {
         return Err(format!(
             "sigemptyset failed: {}",
@@ -61,7 +61,7 @@ pub(crate) fn build_sigset(signals: &[i32]) -> Result<SigSet, String> {
     }
     for &sig in signals {
         // SAFETY: `mask` was initialized by `sigemptyset` above.
-        let rc = unsafe { sigaddset(&mut mask, sig) };
+        let rc = unsafe { sigaddset(&raw mut mask, sig) };
         if rc != 0 {
             return Err(format!(
                 "sigaddset({sig}) failed: {}",
@@ -75,7 +75,7 @@ pub(crate) fn build_sigset(signals: &[i32]) -> Result<SigSet, String> {
 #[cfg(test)]
 pub(crate) fn sigset_contains(mask: &SigSet, sig: i32) -> bool {
     // SAFETY: `mask` is a valid `sigset_t` initialized by `build_sigset`.
-    unsafe { sigismember(mask, sig) == 1 }
+    unsafe { sigismember(&raw const *mask, sig) == 1 }
 }
 
 /// Owned Linux `signalfd` file descriptor with optional signal mask restoration on drop.
@@ -94,7 +94,7 @@ impl SignalFdHandle {
         let mask = build_sigset(signals)?;
         let mut prev_mask = SigSet([0; 16]);
         // SAFETY: `mask` and `prev_mask` are valid aligned `sigset_t` buffers.
-        let rc = unsafe { sigprocmask(SIG_BLOCK, &mask, &mut prev_mask) };
+        let rc = unsafe { sigprocmask(SIG_BLOCK, &raw const mask, &raw mut prev_mask) };
         if rc != 0 {
             return Err(format!(
                 "sigprocmask failed: {}",
@@ -102,11 +102,11 @@ impl SignalFdHandle {
             ));
         }
         // SAFETY: `mask` is an initialized, aligned `sigset_t`.
-        let fd = unsafe { signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK) };
+        let fd = unsafe { signalfd(-1, &raw const mask, SFD_CLOEXEC | SFD_NONBLOCK) };
         if fd < 0 {
             let err = io::Error::last_os_error();
             // SAFETY: `prev_mask` was populated by `sigprocmask` above.
-            let _ = unsafe { sigprocmask(SIG_SETMASK, &prev_mask, std::ptr::null_mut()) };
+            let _ = unsafe { sigprocmask(SIG_SETMASK, &raw const prev_mask, std::ptr::null_mut()) };
             return Err(format!("signalfd failed: {err}"));
         }
         Ok(Self {
@@ -122,7 +122,7 @@ impl SignalFdHandle {
     pub(crate) fn install_permanent(signals: &[i32]) -> Result<Self, String> {
         let mask = build_sigset(signals)?;
         // SAFETY: `mask` is an initialized, aligned `sigset_t`.
-        let rc = unsafe { sigprocmask(SIG_BLOCK, &mask, std::ptr::null_mut()) };
+        let rc = unsafe { sigprocmask(SIG_BLOCK, &raw const mask, std::ptr::null_mut()) };
         if rc != 0 {
             return Err(format!(
                 "sigprocmask failed: {}",
@@ -130,7 +130,7 @@ impl SignalFdHandle {
             ));
         }
         // SAFETY: `mask` is an initialized, aligned `sigset_t`.
-        let fd = unsafe { signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK) };
+        let fd = unsafe { signalfd(-1, &raw const mask, SFD_CLOEXEC | SFD_NONBLOCK) };
         if fd < 0 {
             return Err(format!("signalfd failed: {}", io::Error::last_os_error()));
         }
@@ -173,7 +173,8 @@ impl Drop for SignalFdHandle {
         unsafe { c_close(self.fd) };
         if let Some(prev_mask) = &self.prev_mask {
             // SAFETY: `prev_mask` was populated by `sigprocmask` in `install_restoring`.
-            let _ = unsafe { sigprocmask(SIG_SETMASK, prev_mask, std::ptr::null_mut()) };
+            let _ =
+                unsafe { sigprocmask(SIG_SETMASK, &raw const *prev_mask, std::ptr::null_mut()) };
         }
     }
 }
