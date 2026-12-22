@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Local pre-commit checks matching the fast offline subset of CI.
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P))"
+cd "$repo_root"
+
+cargo fmt --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+./scripts/verify-repo.sh

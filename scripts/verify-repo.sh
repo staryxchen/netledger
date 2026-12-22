@@ -98,7 +98,7 @@ dump_streams() {
 }
 
 check_bash_syntax() {
-  local script found=0 self_seen=0 tests_seen=0
+  local script found=0 self_seen=0 tests_seen=0 hook_seen=0
   local nullglob_was=0
   local -a scripts=()
   if shopt -q nullglob; then
@@ -107,11 +107,17 @@ check_bash_syntax() {
   shopt -s nullglob
   scripts+=("$repo_root"/scripts/*.sh)
   scripts+=("$repo_root"/scripts/tests/*.sh)
+  if [[ -f "$repo_root/.githooks/pre-commit" ]]; then
+    scripts+=("$repo_root/.githooks/pre-commit")
+  fi
   for script in "${scripts[@]}"; do
     bash -n "$script"
     found=1
     if [[ "$script" == "$repo_root/scripts/verify-repo.sh" ]]; then
       self_seen=1
+    fi
+    if [[ "$script" == "$repo_root/.githooks/pre-commit" ]]; then
+      hook_seen=1
     fi
     case "$script" in
       "$repo_root"/scripts/tests/*.sh) tests_seen=1 ;;
@@ -128,6 +134,9 @@ check_bash_syntax() {
   fi
   if ((tests_seen == 0)); then
     die "bash -n did not include scripts/tests/*.sh"
+  fi
+  if ((hook_seen == 0)); then
+    die "bash -n did not include .githooks/pre-commit"
   fi
 }
 
