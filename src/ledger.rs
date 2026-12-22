@@ -600,26 +600,30 @@ fn merge_snapshot(
     pending: Option<&PendingCommit>,
 ) -> Result<BTreeMap<Date, DayBucket>, LedgerError> {
     let mut merged: BTreeMap<Date, DayBucket> = BTreeMap::new();
+    if start > end {
+        return Ok(merged);
+    }
+
+    let start_key = start.to_string();
+    let end_key = end.to_string();
 
     for ledger in year_ledgers.values() {
-        for (key, bucket) in &ledger.days {
-            let date = validate_bucket_key(key, bucket)?;
-            if date >= start && date <= end {
-                merged
-                    .entry(date)
-                    .or_insert_with(|| DayBucket::new(date))
-                    .merge_from(bucket);
-            }
+        for (_, bucket) in ledger.days.range::<String, _>(&start_key..=&end_key) {
+            let date = bucket.parsed_date()?;
+            merged
+                .entry(date)
+                .or_insert_with(|| DayBucket::new(date))
+                .merge_from(bucket);
         }
     }
 
     if let Some(pending) = pending {
         // Apply any pending flushed days for years that have not yet committed `pending.seq`.
-        for (key, bucket) in &pending.flushed_days {
-            let date = validate_bucket_key(key, bucket)?;
-            if date < start || date > end {
-                continue;
-            }
+        for (_, bucket) in pending
+            .flushed_days
+            .range::<String, _>(&start_key..=&end_key)
+        {
+            let date = bucket.parsed_date()?;
             let year_seq = year_ledgers
                 .get(&date.year())
                 .map(|y| y.last_flush_seq)
@@ -658,6 +662,12 @@ fn merge_snapshot(
 
 fn validate_bucket_key(key: &str, bucket: &DayBucket) -> Result<Date, LedgerError> {
     let date = bucket.parsed_date()?;
+    if !is_canonical_date_str(&bucket.date, date) {
+        return Err(LedgerError::new(format!(
+            "day bucket date '{}' is not canonical ISO date '{date}'",
+            bucket.date
+        )));
+    }
     if key != bucket.date {
         return Err(LedgerError::new(format!(
             "day bucket key '{key}' does not match date '{}'",
@@ -665,6 +675,30 @@ fn validate_bucket_key(key: &str, bucket: &DayBucket) -> Result<Date, LedgerErro
         )));
     }
     Ok(date)
+}
+
+fn is_canonical_date_str(s: &str, date: Date) -> bool {
+    if let (Ok(y), Ok(m), Ok(d)) = (
+        u16::try_from(date.year()),
+        u8::try_from(date.month()),
+        u8::try_from(date.day()),
+    ) && y <= 9999
+    {
+        let expected = [
+            b'0' + (y / 1000) as u8,
+            b'0' + ((y / 100) % 10) as u8,
+            b'0' + ((y / 10) % 10) as u8,
+            b'0' + (y % 10) as u8,
+            b'-',
+            b'0' + (m / 10),
+            b'0' + (m % 10),
+            b'-',
+            b'0' + (d / 10),
+            b'0' + (d % 10),
+        ];
+        return s.as_bytes() == expected;
+    }
+    s == date.to_string()
 }
 
 fn validate_day_map(days: &BTreeMap<String, DayBucket>) -> Result<(), LedgerError> {
@@ -1379,6 +1413,317 @@ mod tests {
         assert!(err.to_string().contains("failed to remove"), "{err}");
         assert!(store.pending_path().is_dir());
         drop(lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn populated_year_ledger(year: i16, rx_base: u64, tx_base: u64) -> YearLedger {
+        let mut ledger = YearLedger::empty(year);
+        ledger.last_flush_seq = 10;
+        let mut date = Date::constant(year, 1, 1);
+        let mut idx = 0u64;
+        while date.year() == year {
+            ledger.days.insert(
+                date.to_string(),
+                iface_bucket(date, rx_base + idx, tx_base + idx * 2),
+            );
+            idx += 1;
+            date = date.tomorrow().unwrap();
+        }
+        ledger
+    }
+
+    #[test]
+    fn read_range_slices_populated_archives_for_day_month_and_multi_year_windows() {
+        let dir = temp_dir("range-slice");
+        let store = LedgerStore::new(&dir);
+        let y2025 = populated_year_ledger(2025, 1_000, 2_000);
+        let y2026 = populated_year_ledger(2026, 10_000, 20_000);
+        let y2027 = populated_year_ledger(2027, 100_000, 200_000);
+        write_json(&store.year_path(2025), &y2025);
+        write_json(&store.year_path(2026), &y2026);
+        write_json(&store.year_path(2027), &y2027);
+
+        let mut state = CurrentState::empty();
+        state.seq = 10;
+        write_json(&store.current_path(), &state);
+
+        // 1-day range on a 365-day archive.
+        let one_day = Date::constant(2026, 7, 15);
+        let single = store.read_range(one_day, one_day).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(
+            single[&one_day].interfaces["eth0"],
+            y2026.days["2026-07-15"].interfaces["eth0"]
+        );
+
+        // Month-window range (31 days).
+        let jul_start = Date::constant(2026, 7, 1);
+        let jul_end = Date::constant(2026, 7, 31);
+        let month = store.read_range(jul_start, jul_end).unwrap();
+        assert_eq!(month.len(), 31);
+        assert_eq!(month.first_key_value().unwrap().0, &jul_start);
+        assert_eq!(month.last_key_value().unwrap().0, &jul_end);
+        assert_eq!(
+            month[&jul_start].interfaces["eth0"],
+            y2026.days["2026-07-01"].interfaces["eth0"]
+        );
+        assert_eq!(
+            month[&jul_end].interfaces["eth0"],
+            y2026.days["2026-07-31"].interfaces["eth0"]
+        );
+
+        // Multi-year range spanning tail of 2025, all of 2026 (365 days), and head of 2027.
+        let multi_start = Date::constant(2025, 12, 20);
+        let multi_end = Date::constant(2027, 1, 5);
+        let multi = store.read_range(multi_start, multi_end).unwrap();
+        assert_eq!(multi.len(), 12 + 365 + 5);
+        assert_eq!(multi.first_key_value().unwrap().0, &multi_start);
+        assert_eq!(multi.last_key_value().unwrap().0, &multi_end);
+        assert_eq!(
+            multi[&multi_start].interfaces["eth0"],
+            y2025.days["2025-12-20"].interfaces["eth0"]
+        );
+        assert_eq!(
+            multi[&Date::constant(2026, 1, 1)].interfaces["eth0"],
+            y2026.days["2026-01-01"].interfaces["eth0"]
+        );
+        assert_eq!(
+            multi[&Date::constant(2026, 12, 31)].interfaces["eth0"],
+            y2026.days["2026-12-31"].interfaces["eth0"]
+        );
+        assert_eq!(
+            multi[&multi_end].interfaces["eth0"],
+            y2027.days["2027-01-05"].interfaces["eth0"]
+        );
+
+        // Direct internal call to merge_snapshot with inverted bounds returns empty without panicking.
+        let ledgers = BTreeMap::from([(2026, y2026)]);
+        let inverted = merge_snapshot(jul_end, jul_start, &ledgers, Some(&state), None).unwrap();
+        assert!(inverted.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_non_canonical_date_keys_in_archive_and_pending() {
+        let dir = temp_dir("non-canonical");
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock = store.lock_exclusive().unwrap();
+
+        let non_canonical = "2026-01-01T00:00:00".to_string();
+        let bad_bucket = DayBucket {
+            date: non_canonical.clone(),
+            interfaces: BTreeMap::from([("eth0".to_string(), TrafficBytes::new(10, 20))]),
+            services: BTreeMap::new(),
+        };
+
+        let mut year = YearLedger::empty(2026);
+        year.days.insert(non_canonical.clone(), bad_bucket.clone());
+        write_json(&store.year_path(2026), &year);
+
+        let err = store.read_year(2026).unwrap_err();
+        assert!(err.to_string().contains("not canonical ISO date"), "{err}");
+
+        // Even a narrow query for an unrelated date in 2026 must fail closed on archive load.
+        let err = store
+            .read_range(Date::constant(2026, 6, 1), Date::constant(2026, 6, 7))
+            .unwrap_err();
+        assert!(err.to_string().contains("not canonical ISO date"), "{err}");
+
+        // Extended signed year formatting is also rejected as non-canonical.
+        let signed_key = "+002026-01-01".to_string();
+        let mut signed_year = YearLedger::empty(2026);
+        signed_year.days.insert(
+            signed_key.clone(),
+            DayBucket {
+                date: signed_key,
+                interfaces: BTreeMap::from([("eth0".to_string(), TrafficBytes::new(1, 2))]),
+                services: BTreeMap::new(),
+            },
+        );
+        write_json(&store.year_path(2026), &signed_year);
+        let err = store.read_year(2026).unwrap_err();
+        assert!(err.to_string().contains("not canonical ISO date"), "{err}");
+
+        fs::remove_file(store.year_path(2026)).unwrap();
+
+        let mut next = CurrentState::empty();
+        next.seq = 1;
+        let pending = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: 1,
+            flushed_days: BTreeMap::from([(non_canonical, bad_bucket)]),
+            next_state: next,
+        };
+        write_json(&store.pending_path(), &pending);
+
+        let err = store.read_pending().unwrap_err();
+        assert!(err.to_string().contains("not canonical ISO date"), "{err}");
+        let err = store
+            .read_range(Date::constant(2026, 6, 1), Date::constant(2026, 6, 7))
+            .unwrap_err();
+        assert!(err.to_string().contains("not canonical ISO date"), "{err}");
+        let err = store.recover_pending(&lock).unwrap_err();
+        assert!(err.to_string().contains("not canonical ISO date"), "{err}");
+        drop(lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_range_merges_pending_and_current_boundaries_with_sliced_archives() {
+        let dir = temp_dir("boundary-merge");
+        let store = LedgerStore::new(&dir);
+        let mut y2026 = populated_year_ledger(2026, 1_000, 2_000);
+        y2026.last_flush_seq = 10;
+        write_json(&store.year_path(2026), &y2026);
+
+        let before = Date::constant(2026, 6, 9);
+        let start = Date::constant(2026, 6, 10);
+        let end = Date::constant(2026, 6, 12);
+        let after = Date::constant(2026, 6, 13);
+
+        let arch_start = y2026.days["2026-06-10"].interfaces["eth0"];
+        let arch_mid = y2026.days["2026-06-11"].interfaces["eth0"];
+        let arch_end = y2026.days["2026-06-12"].interfaces["eth0"];
+
+        // Case 1: current.json active_day on the end boundary merges; outside-range active_day is ignored.
+        let mut current = CurrentState::empty();
+        current.seq = 10;
+        current.active_day = Some(iface_bucket(end, 50, 70));
+        write_json(&store.current_path(), &current);
+
+        let with_current = store.read_range(start, end).unwrap();
+        assert_eq!(with_current.len(), 3);
+        assert_eq!(with_current[&start].interfaces["eth0"], arch_start);
+        assert_eq!(
+            with_current[&Date::constant(2026, 6, 11)].interfaces["eth0"],
+            arch_mid
+        );
+        assert_eq!(
+            with_current[&end].interfaces["eth0"],
+            TrafficBytes::new(arch_end.rx_bytes + 50, arch_end.tx_bytes + 70)
+        );
+
+        current.active_day = Some(iface_bucket(after, 50, 70));
+        write_json(&store.current_path(), &current);
+        let outside_active = store.read_range(start, end).unwrap();
+        assert_eq!(outside_active.len(), 3);
+        assert_eq!(outside_active[&end].interfaces["eth0"], arch_end);
+
+        // Case 2: pending.json ahead of archive (seq=11 > 10) merges in-range flushed_days
+        // (start and end) and active_day (end), while excluding before/after flushed_days.
+        let mut next = CurrentState::empty();
+        next.seq = 11;
+        next.active_day = Some(iface_bucket(end, 5, 7));
+        let pending = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: 11,
+            flushed_days: BTreeMap::from([
+                (before.to_string(), iface_bucket(before, 900, 900)),
+                (start.to_string(), iface_bucket(start, 11, 22)),
+                (end.to_string(), iface_bucket(end, 33, 44)),
+                (after.to_string(), iface_bucket(after, 800, 800)),
+            ]),
+            next_state: next,
+        };
+        write_json(&store.pending_path(), &pending);
+
+        let with_pending = store.read_range(start, end).unwrap();
+        assert_eq!(with_pending.len(), 3);
+        assert_eq!(
+            with_pending[&start].interfaces["eth0"],
+            TrafficBytes::new(arch_start.rx_bytes + 11, arch_start.tx_bytes + 22)
+        );
+        assert_eq!(
+            with_pending[&Date::constant(2026, 6, 11)].interfaces["eth0"],
+            arch_mid
+        );
+        assert_eq!(
+            with_pending[&end].interfaces["eth0"],
+            TrafficBytes::new(arch_end.rx_bytes + 33 + 5, arch_end.tx_bytes + 44 + 7)
+        );
+
+        // Case 3: once archive reaches pending.seq (11), pending.flushed_days are skipped
+        // while pending.next_state.active_day is still merged.
+        y2026.last_flush_seq = 11;
+        write_json(&store.year_path(2026), &y2026);
+        let archive_caught_up = store.read_range(start, end).unwrap();
+        assert_eq!(archive_caught_up.len(), 3);
+        assert_eq!(archive_caught_up[&start].interfaces["eth0"], arch_start);
+        assert_eq!(
+            archive_caught_up[&end].interfaces["eth0"],
+            TrafficBytes::new(arch_end.rx_bytes + 5, arch_end.tx_bytes + 7)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "repeatable timing check; run with --release -- --ignored --nocapture"]
+    fn timing_narrow_queries_on_populated_year_archive() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let dir = temp_dir("timing-365");
+        let store = LedgerStore::new(&dir);
+        let ledger = populated_year_ledger(2026, 1_000, 2_000);
+        write_json(&store.year_path(2026), &ledger);
+
+        let mut state = CurrentState::empty();
+        state.seq = 10;
+        write_json(&store.current_path(), &state);
+
+        let day_start = Date::constant(2026, 7, 15);
+        let week_start = Date::constant(2026, 7, 9);
+        let week_end = Date::constant(2026, 7, 15);
+
+        let year_ledgers = BTreeMap::from([(2026, ledger)]);
+
+        let merge_iters = 5_000;
+        let t0 = Instant::now();
+        for _ in 0..merge_iters {
+            let days =
+                merge_snapshot(day_start, day_start, &year_ledgers, Some(&state), None).unwrap();
+            black_box(days);
+        }
+        let merge_1d = t0.elapsed();
+
+        let t1 = Instant::now();
+        for _ in 0..merge_iters {
+            let days =
+                merge_snapshot(week_start, week_end, &year_ledgers, Some(&state), None).unwrap();
+            black_box(days);
+        }
+        let merge_7d = t1.elapsed();
+
+        let read_iters = 500;
+        let t2 = Instant::now();
+        for _ in 0..read_iters {
+            let days = store.read_range(day_start, day_start).unwrap();
+            black_box(days);
+        }
+        let read_1d = t2.elapsed();
+
+        let t3 = Instant::now();
+        for _ in 0..read_iters {
+            let days = store.read_range(week_start, week_end).unwrap();
+            black_box(days);
+        }
+        let read_7d = t3.elapsed();
+
+        println!(
+            "merge_snapshot ({merge_iters} iters): 1-day={merge_1d:?} ({:.2} us/op), 7-day={merge_7d:?} ({:.2} us/op)",
+            merge_1d.as_secs_f64() * 1e6 / merge_iters as f64,
+            merge_7d.as_secs_f64() * 1e6 / merge_iters as f64,
+        );
+        println!(
+            "read_range     ({read_iters} iters): 1-day={read_1d:?} ({:.2} us/op), 7-day={read_7d:?} ({:.2} us/op)",
+            read_1d.as_secs_f64() * 1e6 / read_iters as f64,
+            read_7d.as_secs_f64() * 1e6 / read_iters as f64,
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
