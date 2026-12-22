@@ -462,7 +462,7 @@ mod tests {
         assert!(plain_json["rows"][0].get("unattributed").is_none());
         let plain_table = plain.render_table();
         assert!(!plain_table.contains("unattributed"));
-        assert!(plain_table.contains("-----------+-------------+-------------+------------"));
+        assert!(plain_table.contains("------------------------+--------------+-------------"));
         assert!(plain_table.lines().all(|line| !line.starts_with("  ")));
 
         let daily =
@@ -1180,5 +1180,136 @@ mod tests {
         assert_eq!(json["collect_health"]["reason"], reason);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn char_positions(line: &str, needle: char) -> Vec<usize> {
+        line.char_indices()
+            .filter_map(|(idx, ch)| (ch == needle).then_some(idx))
+            .collect()
+    }
+
+    #[test]
+    fn history_and_status_tables_align_dividers_with_negative_values_and_rounded_iec_units() {
+        let dir = temp_dir("table-alignment");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let dec4 = Date::constant(2026, 12, 4);
+        let mut active = DayBucket::new(dec4);
+        // 1_048_575 bytes rounds to 1024.00 KiB before promotion -> should render as 1.00 MiB.
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_048_575, 1_048_575),
+        );
+        // Make unattributed rx = 1_048_575 - 2_097_145 = -1_048_570 -> "-1023.99 KiB" (12 chars).
+        // Make unattributed tx = 1_048_575 - 2_097_150 = -1_048_575 -> "-1.00 MiB".
+        active.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(2_097_145, 2_097_150),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(active);
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+
+        let status = build_status(&cfg, None, now, &store).unwrap();
+        let status_table = status.render_table(&cfg.timezone());
+        assert!(status_table.contains("1.00 MiB"), "{status_table}");
+        assert!(!status_table.contains("1024.00 KiB"), "{status_table}");
+        assert!(status_table.contains("-1023.99 KiB"), "{status_table}");
+        assert!(status_table.contains("-1.00 MiB"), "{status_table}");
+
+        let status_lines: Vec<&str> = status_table.lines().collect();
+        let summary_slashes = char_positions(status_lines[1], '/');
+        assert_eq!(summary_slashes.len(), 3, "{status_table}");
+        assert_eq!(char_positions(status_lines[2], '/'), summary_slashes);
+        assert_eq!(char_positions(status_lines[3], '/'), summary_slashes);
+
+        let svc_header_idx = status_lines
+            .iter()
+            .position(|line| line.trim_start().starts_with("rx /") && !line.contains("estimated"))
+            .expect("services header present");
+        let svc_slashes = char_positions(status_lines[svc_header_idx], '/');
+        assert_eq!(svc_slashes.len(), 2, "{status_table}");
+        for line in &status_lines[svc_header_idx + 1..] {
+            if line.contains('/') {
+                assert_eq!(
+                    char_positions(line, '/'),
+                    svc_slashes,
+                    "misaligned service row: {line}\n{status_table}"
+                );
+            }
+        }
+
+        let compact = status.render_compact();
+        assert!(compact.contains("rx=1.00 MiB tx=1.00 MiB"), "{compact}");
+        assert!(!compact.contains("1024.00 KiB"), "{compact}");
+
+        let history =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, true).unwrap();
+        let history_table = history.render_table();
+        assert!(history_table.contains("1.00 MiB"), "{history_table}");
+        assert!(!history_table.contains("1024.00 KiB"), "{history_table}");
+        assert!(history_table.contains("-1023.99 KiB"), "{history_table}");
+        assert!(history_table.contains("-1.00 MiB"), "{history_table}");
+
+        let hist_lines: Vec<&str> = history_table.lines().collect();
+        let header_pipes = char_positions(hist_lines[1], '|');
+        assert_eq!(header_pipes.len(), 2, "{history_table}");
+        let sep_pluses = char_positions(hist_lines[2], '+');
+        assert_eq!(sep_pluses, header_pipes, "{history_table}");
+        assert_eq!(hist_lines[2].len(), hist_lines[1].len(), "{history_table}");
+        for line in &hist_lines[3..] {
+            assert_eq!(
+                char_positions(line, '|'),
+                header_pipes,
+                "misaligned history row: {line}\n{history_table}"
+            );
+            assert_eq!(line.len(), hist_lines[1].len(), "{history_table}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tables_expand_columns_cleanly_beyond_twelve_chars() {
+        let wide_signed = SignedByteCount {
+            rx_bytes: -1024_i128.pow(7),               // "-1024.00 EiB" -> 12 chars
+            tx_bytes: -10_240_i128 * 1024_i128.pow(6), // "-10240.00 EiB" -> 13 chars
+            total_bytes: -11_264_i128 * 1024_i128.pow(6), // "-11264.00 EiB" -> 13 chars
+        };
+        let history = HistoryReport {
+            schema_version: REPORT_SCHEMA_VERSION,
+            interface: "eth0".to_string(),
+            timezone: "UTC".to_string(),
+            granularity: HistoryGranularity::Daily,
+            limit: 7,
+            stale: false,
+            stale_age_seconds: None,
+            collect_health: None,
+            rows: vec![HistoryRow {
+                period: "2026-12-04".to_string(),
+                rx_bytes: 1_048_575,
+                tx_bytes: 0,
+                total_bytes: 1_048_575,
+                services: None,
+                unattributed: Some(wide_signed),
+            }],
+        };
+        let table = history.render_table();
+        let lines: Vec<&str> = table.lines().collect();
+        let header_pipes = char_positions(lines[1], '|');
+        assert_eq!(header_pipes.len(), 2, "{table}");
+        assert_eq!(char_positions(lines[2], '+'), header_pipes, "{table}");
+        assert_eq!(lines[2].len(), lines[1].len(), "{table}");
+        for line in &lines[3..] {
+            assert_eq!(char_positions(line, '|'), header_pipes, "{table}");
+            assert_eq!(line.len(), lines[1].len(), "{table}");
+        }
     }
 }

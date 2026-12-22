@@ -86,7 +86,7 @@ check_release_version() {
   if ! ebpf_version="$(read_package_version "${root}/netledger-ebpf/Cargo.toml")"; then
     return 1
   fi
-  if [[ "$root_version" != "$abi_version" || "$root_version" != "$ebpf_version" ]]; then
+  if [[ "$root_version" != "$abi_version" ]] || [[ "$root_version" != "$ebpf_version" ]]; then
     echo "error: package versions differ: Cargo.toml=${root_version} netledger-bpf-abi/Cargo.toml=${abi_version} netledger-ebpf/Cargo.toml=${ebpf_version}" >&2
     return 1
   fi
