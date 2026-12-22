@@ -2792,7 +2792,6 @@ mod tests {
                 format!("very-long-service-unit-name-{i}.service"),
                 Truncation {
                     dropped: u64::try_from(i + 1).unwrap(),
-                    sample: vec![],
                 },
             );
         }
