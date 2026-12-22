@@ -164,11 +164,20 @@ netledger history                  # 默认最近 7 个自然日
 netledger history --days 30
 netledger history --months 6
 netledger history --months 6 --json
+netledger history --begin 2026-01-01 --end 2026-01-31
+netledger history --begin 2026-01-01 --top 5
+netledger history --top 10 --by-service --json
 netledger history --by-service
 netledger history --days 30 --by-service --json
 ```
 
-默认只显示网卡。`--by-service` 可以和 `--days`、`--months` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`。某一期没有服务数据时，这一期只保留网卡行。数据文件过期时，标题下面会输出过期警告行，`--json` 也会带出 `stale` 和 `stale_age_seconds`。加上 `--by-service` 时，如果 `collect-health.json` 存在非空的 `ok` 警告，或者 `bpf` 是 `degraded`、`off`，状态行也会打在标题下面、列名上面，内容和 `status` 相同。
+`--begin <YYYY-MM-DD>`、`--end <YYYY-MM-DD>` 和 `--top <N>` 用于按日历史的时间区间筛选和峰值排行，仅适用于按日统计，不能与 `--days` 或 `--months` 组合使用（混用时退出码为 2）：
+
+- `--begin` 和 `--end` 接受严格的 `YYYY-MM-DD` 日期，按闭区间筛选数据。省略 `--end` 时默认截止到配置时区的当天；如果此时 `--begin` 晚于当天，命令会以退出码 1 失败。省略 `--begin` 时，从最早已有统计数据的年份开始查询。日期格式不合法或 `--begin` 晚于 `--end` 时，退出码为 2。
+- `--top <N>`（`1..=3650`）按 `total_bytes` 降序返回流量最高的前 `N` 天（总字节相同时按日期降序排列），可单独使用，也可与 `--begin`、`--end`、`--by-service`、`--json` 组合。
+- `--json` 输出的 `schema_version` 仍为 1。仅在指定对应选项时附带可选字段 `begin`、`end`、`top`；未指定时输出字段与原先一致。使用 `--begin` 或 `--end` 且未指定 `--top` 时，`limit` 反映实际返回的行数（范围内无数据时为 `0`），以保持 `schema_version` 1 的字段结构兼容。
+
+默认只显示网卡。`--by-service` 可以和 `--days`、`--months`、`--begin`、`--end`、`--top` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`。某一期没有服务数据时，这一期只保留网卡行。数据文件过期时，标题下面会输出过期警告行，`--json` 也会带出 `stale` 和 `stale_age_seconds`。加上 `--by-service` 时，如果 `collect-health.json` 存在非空的 `ok` 警告，或者 `bpf` 是 `degraded`、`off`，状态行也会打在标题下面、列名上面，内容和 `status` 相同。
 
 服务统计关闭时，`--by-service` 的退出码是 1，并说明服务统计没打开。`-i` 指向非主网卡时，这个选项也会失败。服务字节只和主网卡核对。
 

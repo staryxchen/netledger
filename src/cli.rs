@@ -1,6 +1,8 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use jiff::civil::Date;
+
 use crate::check::{EnvProbe, LinuxEnvProbe, run_check};
 use crate::clock::{Clock, LinuxClock};
 use crate::collect;
@@ -12,8 +14,8 @@ use crate::live::{
     MAX_LIVE_INTERVAL_SECS, run_live,
 };
 use crate::report::{
-    DEFAULT_HISTORY_DAYS, HistoryGranularity, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, build_history,
-    build_status, format_local_minute, resolve_interface,
+    DEFAULT_HISTORY_DAYS, HistoryGranularity, HistoryQuery, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS,
+    build_history_with_query, build_status, format_local_minute, resolve_interface,
 };
 use crate::sampler::sample_once;
 use crate::source::{CounterSource, EntityKey, ProcNetDevSource};
@@ -89,6 +91,9 @@ pub enum Command {
         interface: Option<String>,
         granularity: HistoryGranularity,
         limit: u32,
+        begin: Option<Date>,
+        end: Option<Date>,
+        top: Option<u32>,
         json: bool,
         by_service: bool,
     },
@@ -133,6 +138,9 @@ pub fn usage_text() -> &'static str {
      \x20   --duration <SECS>        Stop live monitoring after N seconds (for live)\n\
      \x20   --days <N>               Show last N days (for history, default: 7)\n\
      \x20   --months <N>             Show last N months (for history)\n\
+     \x20   --begin <YYYY-MM-DD>     Start date for history (inclusive)\n\
+     \x20   --end <YYYY-MM-DD>       End date for history (inclusive)\n\
+     \x20   --top <N>                Show top N days by total traffic (for history)\n\
      \x20   --by-service             Show services and unattributed (for history)\n\
      \x20   --compact                Single-line summary output (for status)\n\
      \x20   --quiet                  Suppress normal output (for sample/collect)\n\
@@ -204,6 +212,9 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   -i, --interface <NAME>   Target configured interface\n\
              \x20   --days <N>               Show last N days (1..=3650, default: 7)\n\
              \x20   --months <N>             Show last N months (1..=120, cannot be combined with --days)\n\
+             \x20   --begin <YYYY-MM-DD>     Start date for history (inclusive)\n\
+             \x20   --end <YYYY-MM-DD>       End date for history (inclusive)\n\
+             \x20   --top <N>                Show top N days by total traffic (1..=3650)\n\
              \x20   --by-service             Show services and unattributed (requires [services] enabled = true)\n\
              \x20   --json                   Emit JSON output\n\
              \x20   -h, --help               Print this help message\n",
@@ -275,6 +286,9 @@ where
     let mut months: Option<u32> = None;
     let mut write = false;
     let mut force = false;
+    let mut begin: Option<Date> = None;
+    let mut end: Option<Date> = None;
+    let mut top: Option<u32> = None;
     let mut interval: Option<u32> = None;
     let mut duration: Option<u32> = None;
     let mut compact = false;
@@ -364,6 +378,36 @@ where
                 months = Some(parse_positive_u32(val, "--months", MAX_HISTORY_MONTHS)?);
                 i += 1;
             }
+            "--begin" => {
+                let val = take_value(&items, i, arg)?;
+                begin = Some(parse_date(val, "--begin")?);
+                i += 2;
+            }
+            _ if arg.starts_with("--begin=") => {
+                let val = take_inline_value(arg, "--begin=")?;
+                begin = Some(parse_date(val, "--begin")?);
+                i += 1;
+            }
+            "--end" => {
+                let val = take_value(&items, i, arg)?;
+                end = Some(parse_date(val, "--end")?);
+                i += 2;
+            }
+            _ if arg.starts_with("--end=") => {
+                let val = take_inline_value(arg, "--end=")?;
+                end = Some(parse_date(val, "--end")?);
+                i += 1;
+            }
+            "--top" => {
+                let val = take_value(&items, i, arg)?;
+                top = Some(parse_positive_u32(val, "--top", MAX_HISTORY_DAYS)?);
+                i += 2;
+            }
+            _ if arg.starts_with("--top=") => {
+                let val = take_inline_value(arg, "--top=")?;
+                top = Some(parse_positive_u32(val, "--top", MAX_HISTORY_DAYS)?);
+                i += 1;
+            }
             "--interval" => {
                 let val = take_value(&items, i, arg)?;
                 interval = Some(parse_positive_u32(
@@ -449,11 +493,13 @@ where
     }
 
     let has_init_only_opt = write || force || timezone.is_some() || data_dir.is_some();
+    let has_range_or_top = begin.is_some() || end.is_some() || top.is_some();
     let has_any_opt = config_path.is_some()
         || interface.is_some()
         || has_init_only_opt
         || days.is_some()
         || months.is_some()
+        || has_range_or_top
         || interval.is_some()
         || duration.is_some()
         || compact
@@ -491,6 +537,7 @@ where
         Some("init") => {
             if days.is_some()
                 || months.is_some()
+                || has_range_or_top
                 || interval.is_some()
                 || duration.is_some()
                 || compact
@@ -520,6 +567,7 @@ where
                 || has_init_only_opt
                 || days.is_some()
                 || months.is_some()
+                || has_range_or_top
                 || interval.is_some()
                 || duration.is_some()
                 || compact
@@ -538,6 +586,7 @@ where
                 || has_init_only_opt
                 || days.is_some()
                 || months.is_some()
+                || has_range_or_top
                 || interval.is_some()
                 || duration.is_some()
                 || compact
@@ -556,6 +605,7 @@ where
                 || has_init_only_opt
                 || days.is_some()
                 || months.is_some()
+                || has_range_or_top
                 || interval.is_some()
                 || duration.is_some()
                 || compact
@@ -573,6 +623,7 @@ where
             if has_init_only_opt
                 || days.is_some()
                 || months.is_some()
+                || has_range_or_top
                 || interval.is_some()
                 || duration.is_some()
                 || quiet
@@ -596,9 +647,22 @@ where
         Some("history") => {
             if has_init_only_opt || interval.is_some() || duration.is_some() || compact || quiet {
                 return Err(
-                    "'history' only accepts '-c/--config', '-i/--interface', '--days', '--months', '--by-service', and '--json'"
+                    "'history' only accepts '-c/--config', '-i/--interface', '--days', '--months', '--begin', '--end', '--top', '--by-service', and '--json'"
                         .to_string(),
                 );
+            }
+            if (days.is_some() || months.is_some()) && has_range_or_top {
+                return Err(
+                    "'--days' and '--months' cannot be used together with '--begin', '--end', or '--top'"
+                        .to_string(),
+                );
+            }
+            if let (Some(b), Some(e)) = (begin, end) {
+                if b > e {
+                    return Err(format!(
+                        "'--begin' ({b}) cannot be later than '--end' ({e})"
+                    ));
+                }
             }
             let (granularity, limit) = match (days, months) {
                 (Some(_), Some(_)) => {
@@ -613,6 +677,9 @@ where
                 interface,
                 granularity,
                 limit,
+                begin,
+                end,
+                top,
                 json,
                 by_service,
             }
@@ -621,6 +688,7 @@ where
             if has_init_only_opt
                 || days.is_some()
                 || months.is_some()
+                || has_range_or_top
                 || compact
                 || quiet
                 || by_service
@@ -659,8 +727,10 @@ fn take_value<'a>(items: &'a [String], idx: usize, flag: &str) -> Result<&'a str
     let next = items
         .get(idx + 1)
         .ok_or_else(|| format!("missing value for '{flag}'"))?;
-    let allow_negative_num = matches!(flag, "--days" | "--months" | "--interval" | "--duration")
-        && is_negative_number(next);
+    let allow_negative_num = matches!(
+        flag,
+        "--days" | "--months" | "--top" | "--interval" | "--duration"
+    ) && is_negative_number(next);
     if next.is_empty() || (next.starts_with('-') && !allow_negative_num) {
         return Err(format!("missing value for '{flag}'"));
     }
@@ -686,6 +756,24 @@ fn parse_positive_u32(raw: &str, flag: &str, max: u32) -> Result<u32, String> {
         ));
     }
     Ok(n)
+}
+
+fn parse_date(raw: &str, flag: &str) -> Result<Date, String> {
+    let bytes = raw.as_bytes();
+    let valid_shape = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(idx, b)| idx == 4 || idx == 7 || b.is_ascii_digit());
+    if !valid_shape {
+        return Err(format!(
+            "invalid value '{raw}' for '{flag}' (expected YYYY-MM-DD)"
+        ));
+    }
+    raw.parse::<Date>()
+        .map_err(|_| format!("invalid value '{raw}' for '{flag}' (expected YYYY-MM-DD)"))
 }
 
 fn write_config_error<E: Write>(err: &mut E, e: &ConfigError) {
@@ -886,6 +974,9 @@ where
             interface,
             granularity,
             limit,
+            begin,
+            end,
+            top,
             json,
             by_service,
         } => {
@@ -904,14 +995,19 @@ where
                 }
             };
             let store = LedgerStore::new(&cfg.general.data_dir);
-            match build_history(
+            match build_history_with_query(
                 &cfg,
                 interface.as_deref(),
-                granularity,
-                limit,
+                HistoryQuery {
+                    granularity,
+                    limit,
+                    begin,
+                    end,
+                    top,
+                    by_service,
+                },
                 snap.wall_time,
                 &store,
-                by_service,
             ) {
                 Ok(report) => {
                     if json {
@@ -1391,6 +1487,9 @@ mod tests {
                 interface: Some("wg0".to_string()),
                 granularity: HistoryGranularity::Monthly,
                 limit: 6,
+                begin: None,
+                end: None,
+                top: None,
                 json: true,
                 by_service: false,
             }
@@ -1402,6 +1501,9 @@ mod tests {
                 interface: None,
                 granularity: HistoryGranularity::Daily,
                 limit: 30,
+                begin: None,
+                end: None,
+                top: None,
                 json: false,
                 by_service: true,
             }
@@ -1413,6 +1515,61 @@ mod tests {
                 interface: None,
                 granularity: HistoryGranularity::Daily,
                 limit: DEFAULT_HISTORY_DAYS,
+                begin: None,
+                end: None,
+                top: None,
+                json: false,
+                by_service: false,
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "history",
+                "--begin",
+                "2026-01-01",
+                "--end=2026-01-31",
+                "--top",
+                "5",
+                "--by-service",
+                "--json"
+            ])
+            .unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: Some(Date::constant(2026, 1, 1)),
+                end: Some(Date::constant(2026, 1, 31)),
+                top: Some(5),
+                json: true,
+                by_service: true,
+            }
+        );
+        assert_eq!(
+            parse_args(["history", "--begin=2026-02-01", "--top=10"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: Some(Date::constant(2026, 2, 1)),
+                end: None,
+                top: Some(10),
+                json: false,
+                by_service: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["history", "--end", "2026-03-15"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: None,
+                end: Some(Date::constant(2026, 3, 15)),
+                top: None,
                 json: false,
                 by_service: false,
             }
@@ -1460,16 +1617,41 @@ mod tests {
             vec!["--config="],
             vec!["-c", "/tmp/a.toml"],
             vec!["help", "--json"],
+            vec!["help", "--top", "5"],
             vec!["version", "--json"],
+            vec!["version", "--begin", "2026-01-01"],
             vec!["check-config", "extra"],
             vec!["check-config", "--quiet"],
+            vec!["check-config", "--begin", "2026-01-01"],
             vec!["sample", "--json"],
+            vec!["sample", "--end", "2026-01-01"],
             vec!["collect", "--json"],
+            vec!["collect", "--top", "5"],
             vec!["status", "--compact", "--json"],
             vec!["status", "--days", "5"],
             vec!["status", "--by-service"],
+            vec!["status", "--begin", "2026-01-01"],
+            vec!["status", "--end", "2026-01-01"],
+            vec!["status", "--top", "5"],
             vec!["history", "--by-service", "--compact"],
             vec!["history", "--days", "7", "--months", "2"],
+            vec!["history", "--days", "7", "--begin", "2026-01-01"],
+            vec!["history", "--days", "7", "--end", "2026-01-31"],
+            vec!["history", "--days", "7", "--top", "5"],
+            vec!["history", "--months", "2", "--begin", "2026-01-01"],
+            vec!["history", "--months", "2", "--end", "2026-01-31"],
+            vec!["history", "--months", "2", "--top", "5"],
+            vec!["history", "--begin", "2026-02-30"],
+            vec!["history", "--end", "2026-13-01"],
+            vec!["history", "--begin", "2026-1-1"],
+            vec!["history", "--begin", "2026-01-01T00:00:00"],
+            vec!["history", "--begin="],
+            vec!["history", "--end="],
+            vec!["history", "--top="],
+            vec!["history", "--begin", "2026-02-10", "--end", "2026-02-01"],
+            vec!["history", "--top", "0"],
+            vec!["history", "--top", "abc"],
+            vec!["history", "--top", "3651"],
             vec!["history", "--days", "0"],
             vec!["history", "--months", "abc"],
             vec!["history", "--compact"],
@@ -1483,6 +1665,9 @@ mod tests {
             vec!["live", "--compact"],
             vec!["live", "--quiet"],
             vec!["live", "--days", "7"],
+            vec!["live", "--begin", "2026-01-01"],
+            vec!["live", "--end", "2026-01-01"],
+            vec!["live", "--top", "5"],
             vec!["live", "--by-service"],
         ] {
             let mut out = Vec::new();
@@ -2100,6 +2285,9 @@ mod tests {
             vec!["init", "--json"],
             vec!["init", "--quiet"],
             vec!["init", "--days", "7"],
+            vec!["init", "--begin", "2026-01-01"],
+            vec!["init", "--end", "2026-01-31"],
+            vec!["init", "--top", "5"],
             vec!["init", "--interval", "2"],
             vec!["init", "--duration", "5"],
             vec!["init", "--timezone"],
@@ -2292,6 +2480,124 @@ mod tests {
         assert_eq!(run(["init"], &empty_rt, &mut out, &mut err), 1);
         assert!(out.is_empty());
         assert!(String::from_utf8(err).unwrap().contains("-i <NAME>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_cli_supports_begin_end_top_and_rejects_future_begin() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "netledger-cli-history-range-{}-{nanos}",
+            std::process::id()
+        ));
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\nprimary = true\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let store = LedgerStore::new(&data_dir);
+        let lock = store.lock_exclusive().unwrap();
+        let d1 = Date::constant(2025, 12, 30);
+        let d2 = Date::constant(2025, 12, 31);
+        let d3 = Date::constant(2026, 1, 1);
+
+        let mut flushed = std::collections::BTreeMap::new();
+        for (date, rx, tx) in [(d1, 100, 100), (d2, 500, 500)] {
+            let mut b = crate::ledger::DayBucket::new(date);
+            b.add_traffic(
+                &EntityKey::Interface("eth0".to_string()),
+                crate::source::TrafficBytes::new(rx, tx),
+            );
+            flushed.insert(date, b);
+        }
+        let mut active = crate::ledger::DayBucket::new(d3);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            crate::source::TrafficBytes::new(200, 200),
+        );
+        let mut state = crate::ledger::CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-01-01T12:00:00Z".to_string());
+        state.active_day = Some(active);
+        store.commit(&lock, &flushed, &state).unwrap();
+        drop(lock);
+
+        let rt = MockRuntime::new("2026-01-01T12:00:00Z", 1_000, vec![]);
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+
+        // --begin + --end + --top + --json
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                [
+                    "history",
+                    "-c",
+                    &cfg_str,
+                    "--begin",
+                    "2025-12-30",
+                    "--end",
+                    "2026-01-01",
+                    "--top",
+                    "2",
+                    "--json"
+                ],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["begin"], "2025-12-30");
+        assert_eq!(json["end"], "2026-01-01");
+        assert_eq!(json["top"], 2);
+        assert_eq!(json["rows"][0]["period"], "2025-12-31");
+        assert_eq!(json["rows"][1]["period"], "2026-01-01");
+
+        // Table output includes header metadata
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["history", "-c", &cfg_str, "--top", "1"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let table = String::from_utf8(out).unwrap();
+        assert!(table.starts_with("eth0 daily (UTC, top 1)\n"));
+        assert!(table.contains("2025-12-31"));
+
+        // --begin > today (when --end omitted) fails with exit code 1
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["history", "-c", &cfg_str, "--begin", "2026-01-05"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            1
+        );
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("today"));
 
         let _ = fs::remove_dir_all(&dir);
     }
