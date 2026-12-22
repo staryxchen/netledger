@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Offline repository checks. No root and no network.
-# Syntax, scripts/tests, verifier path resolution, and metadata.
+# Syntax, shellcheck, actionlint, scripts/tests, verifier path resolution, and metadata.
 set -euo pipefail
 
 usage() {
@@ -138,6 +138,56 @@ check_bash_syntax() {
   if ((hook_seen == 0)); then
     die "bash -n did not include .githooks/pre-commit"
   fi
+}
+
+check_shellcheck() {
+  local nullglob_was=0
+  local -a scripts=()
+  if ! command -v shellcheck >/dev/null 2>&1; then
+    if [[ "${NETLEDGER_REQUIRE_LINTERS:-0}" == "1" ]]; then
+      die "shellcheck is not installed (required by NETLEDGER_REQUIRE_LINTERS=1)"
+    fi
+    return 0
+  fi
+  if shopt -q nullglob; then
+    nullglob_was=1
+  fi
+  shopt -s nullglob
+  scripts+=("$repo_root"/scripts/*.sh)
+  scripts+=("$repo_root"/scripts/tests/*.sh)
+  if [[ -f "$repo_root/.githooks/pre-commit" ]]; then
+    scripts+=("$repo_root/.githooks/pre-commit")
+  fi
+  if ((nullglob_was == 0)); then
+    shopt -u nullglob
+  fi
+  if ((${#scripts[@]} == 0)); then
+    die "no shell scripts found under scripts/"
+  fi
+  shellcheck -x "${scripts[@]}"
+}
+
+check_actionlint() {
+  local nullglob_was=0
+  local -a workflows=()
+  if ! command -v actionlint >/dev/null 2>&1; then
+    if [[ "${NETLEDGER_REQUIRE_LINTERS:-0}" == "1" ]]; then
+      die "actionlint is not installed (required by NETLEDGER_REQUIRE_LINTERS=1)"
+    fi
+    return 0
+  fi
+  if shopt -q nullglob; then
+    nullglob_was=1
+  fi
+  shopt -s nullglob
+  workflows+=("$repo_root"/.github/workflows/*.yml)
+  if ((nullglob_was == 0)); then
+    shopt -u nullglob
+  fi
+  if ((${#workflows[@]} == 0)); then
+    die "no workflow files found under .github/workflows/"
+  fi
+  actionlint "${workflows[@]}"
 }
 
 check_workspace_version() {
@@ -300,6 +350,8 @@ check_service_unit() {
 }
 
 check_bash_syntax
+check_shellcheck
+check_actionlint
 
 check_workspace_version
 run_script_tests
