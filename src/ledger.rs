@@ -747,7 +747,7 @@ pub(crate) fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> Resul
         .and_then(|n| n.to_str())
         .ok_or_else(|| LedgerError::new(format!("invalid target path '{}'", target.display())))?;
 
-    let mut payload = serde_json::to_vec_pretty(value)
+    let mut payload = serde_json::to_vec(value)
         .map_err(|err| LedgerError::new(format!("failed to serialize JSON: {err}")))?;
     payload.push(b'\n');
 
@@ -1379,6 +1379,148 @@ mod tests {
         assert!(err.to_string().contains("failed to remove"), "{err}");
         assert!(store.pending_path().is_dir());
         drop(lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_json_writes_compact_single_line_json() {
+        let dir = temp_dir("compact-json");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("current.json");
+
+        let d1 = Date::constant(2026, 12, 10);
+        let mut active = DayBucket::new(d1);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1024, 2048),
+        );
+        active.add_traffic(
+            &EntityKey::Service("nginx.service".to_string()),
+            TrafficBytes::new(512, 768),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 7;
+        state.updated_at = Some("2026-12-10T12:00:00Z".to_string());
+        state.cursors.insert(
+            EntityKey::Interface("eth0".to_string()),
+            EntityCursor {
+                boot_id: "boot-1".to_string(),
+                generation_id: 2,
+                boot_time_ns: 123_456_789,
+                wall_time: "2026-12-10T12:00:00Z".to_string(),
+                rx_bytes: 10_000,
+                tx_bytes: 20_000,
+                missing: false,
+            },
+        );
+        state.active_day = Some(active);
+
+        atomic_write_json(&target, &state).unwrap();
+
+        let raw = fs::read(&target).unwrap();
+        assert_eq!(raw.last(), Some(&b'\n'));
+        let body = &raw[..raw.len() - 1];
+        assert!(
+            !body.contains(&b'\n'),
+            "unexpected embedded newline in JSON"
+        );
+        assert!(!body.contains(&b'\r'), "unexpected CR in JSON");
+        assert_eq!(body, serde_json::to_vec(&state).unwrap().as_slice());
+
+        let parsed: CurrentState = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(parsed, state);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pretty_printed_files_round_trip_to_compact_on_commit() {
+        let dir = temp_dir("pretty-compat");
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let d1 = Date::constant(2026, 12, 1);
+        let d2 = Date::constant(2026, 12, 2);
+        let d3 = Date::constant(2026, 12, 3);
+
+        let mut b1 = DayBucket::new(d1);
+        b1.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(100, 200),
+        );
+        b1.add_traffic(
+            &EntityKey::Service("sshd.service".to_string()),
+            TrafficBytes::new(10, 20),
+        );
+
+        let mut legacy_year = YearLedger::empty(2026);
+        legacy_year.last_flush_seq = 1;
+        legacy_year.days.insert(d1.to_string(), b1.clone());
+        write_json(&store.year_path(2026), &legacy_year);
+
+        let mut b2 = DayBucket::new(d2);
+        b2.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(300, 400),
+        );
+
+        let mut legacy_current = CurrentState::empty();
+        legacy_current.seq = 2;
+        legacy_current.updated_at = Some("2026-12-02T23:59:00Z".to_string());
+        legacy_current.active_day = Some(b2.clone());
+        write_json(&store.current_path(), &legacy_current);
+
+        // Confirm legacy fixtures on disk are pretty-printed and readable.
+        assert!(fs::read(store.current_path()).unwrap().contains(&b'\n'));
+        assert_eq!(store.read_current().unwrap(), Some(legacy_current));
+        assert_eq!(store.read_year(2026).unwrap(), Some(legacy_year));
+
+        // Commit a day rollover that rewrites both ledger-2026.json and current.json.
+        let mut b3 = DayBucket::new(d3);
+        b3.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(50, 75),
+        );
+        b3.add_traffic(
+            &EntityKey::Service("sshd.service".to_string()),
+            TrafficBytes::new(5, 15),
+        );
+
+        let mut next_current = CurrentState::empty();
+        next_current.seq = 3;
+        next_current.updated_at = Some("2026-12-03T00:05:00Z".to_string());
+        next_current.active_day = Some(b3.clone());
+
+        let flushed = BTreeMap::from([(d2, b2.clone())]);
+        let lock = store.lock_exclusive().unwrap();
+        store.commit(&lock, &flushed, &next_current).unwrap();
+        drop(lock);
+
+        let mut expected_year = YearLedger::empty(2026);
+        expected_year.last_flush_seq = 3;
+        expected_year.days.insert(d1.to_string(), b1);
+        expected_year.days.insert(d2.to_string(), b2);
+
+        for path in [store.current_path(), store.year_path(2026)] {
+            let raw = fs::read(&path).unwrap();
+            assert_eq!(raw.last(), Some(&b'\n'));
+            assert!(
+                !raw[..raw.len() - 1].contains(&b'\n'),
+                "rewritten {} should be single-line compact JSON",
+                path.display()
+            );
+        }
+
+        assert_eq!(store.read_current().unwrap(), Some(next_current));
+        assert_eq!(store.read_year(2026).unwrap(), Some(expected_year));
+
+        let range = store.read_range(d1, d3).unwrap();
+        assert_eq!(range.len(), 3);
+        assert_eq!(range[&d1].interfaces["eth0"], TrafficBytes::new(100, 200));
+        assert_eq!(range[&d2].interfaces["eth0"], TrafficBytes::new(300, 400));
+        assert_eq!(range[&d3].interfaces["eth0"], TrafficBytes::new(50, 75));
 
         let _ = fs::remove_dir_all(&dir);
     }
