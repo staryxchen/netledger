@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::check::{EnvProbe, LinuxEnvProbe, run_check};
 use crate::clock::{Clock, LinuxClock};
 use crate::collect;
-use crate::config::{Config, DEFAULT_CONFIG_PATH};
+use crate::config::{Config, ConfigError, DEFAULT_CONFIG_PATH};
 use crate::ledger::LedgerStore;
 use crate::report::{
     DEFAULT_HISTORY_DAYS, HistoryGranularity, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, build_history,
@@ -46,7 +46,7 @@ impl Runtime for LinuxRuntime {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Help,
+    Help(Option<String>),
     Version,
     CheckConfig {
         config_path: PathBuf,
@@ -93,7 +93,7 @@ pub fn usage_text() -> &'static str {
      \x20   history         Show daily or monthly traffic history\n\
      \x20   check-config    Validate config file and runtime environment\n\
      \x20   version         Print version information\n\
-     \x20   help            Print this help message\n\
+     \x20   help [COMMAND]  Print global or command-specific help\n\
      \n\
      OPTIONS:\n\
      \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
@@ -108,6 +108,91 @@ pub fn usage_text() -> &'static str {
      \x20   -h, --help               Print this help message\n"
 }
 
+pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
+    match subcommand {
+        "sample" => Some(
+            "netledger sample - collect one counter snapshot and persist atomically\n\
+             \n\
+             USAGE:\n\
+             \x20   netledger sample [OPTIONS]\n\
+             \n\
+             OPTIONS:\n\
+             \x20   -c, --config <PATH>   Path to config file (default: /etc/netledger/config.toml)\n\
+             \x20   --quiet               Suppress normal output\n\
+             \x20   -h, --help            Print this help message\n",
+        ),
+        "collect" => Some(
+            "netledger collect - run the resident sampler until SIGTERM\n\
+             \n\
+             USAGE:\n\
+             \x20   netledger collect [OPTIONS]\n\
+             \n\
+             OPTIONS:\n\
+             \x20   -c, --config <PATH>   Path to config file (default: /etc/netledger/config.toml)\n\
+             \x20   --quiet               Suppress normal output\n\
+             \x20   -h, --help            Print this help message\n",
+        ),
+        "status" => Some(
+            "netledger status - show today and current-month traffic summary\n\
+             \n\
+             USAGE:\n\
+             \x20   netledger status [OPTIONS]\n\
+             \n\
+             OPTIONS:\n\
+             \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
+             \x20   -i, --interface <NAME>   Target configured interface\n\
+             \x20   --compact                Single-line summary output\n\
+             \x20   --json                   Emit JSON output (cannot be combined with --compact)\n\
+             \x20   -h, --help               Print this help message\n",
+        ),
+        "history" => Some(
+            "netledger history - show daily or monthly traffic history\n\
+             \n\
+             USAGE:\n\
+             \x20   netledger history [OPTIONS]\n\
+             \n\
+             OPTIONS:\n\
+             \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
+             \x20   -i, --interface <NAME>   Target configured interface\n\
+             \x20   --days <N>               Show last N days (1..=3650, default: 7)\n\
+             \x20   --months <N>             Show last N months (1..=120, cannot be combined with --days)\n\
+             \x20   --by-service             Show services and unattributed (requires [services] enabled = true)\n\
+             \x20   --json                   Emit JSON output\n\
+             \x20   -h, --help               Print this help message\n",
+        ),
+        "check-config" => Some(
+            "netledger check-config - validate config file and runtime environment\n\
+             \n\
+             USAGE:\n\
+             \x20   netledger check-config [OPTIONS]\n\
+             \n\
+             OPTIONS:\n\
+             \x20   -c, --config <PATH>   Path to config file (default: /etc/netledger/config.toml)\n\
+             \x20   --json                Emit JSON output\n\
+             \x20   -h, --help            Print this help message\n",
+        ),
+        "version" => Some(
+            "netledger version - print version information\n\
+             \n\
+             USAGE:\n\
+             \x20   netledger version\n\
+             \n\
+             OPTIONS:\n\
+             \x20   -h, --help   Print this help message\n",
+        ),
+        "help" => Some(
+            "netledger help - print global or command-specific help\n\
+             \n\
+             USAGE:\n\
+             \x20   netledger help [COMMAND]\n\
+             \n\
+             OPTIONS:\n\
+             \x20   -h, --help   Print this help message\n",
+        ),
+        _ => None,
+    }
+}
+
 pub fn parse_args<I, S>(args: I) -> Result<Command, String>
 where
     I: IntoIterator<Item = S>,
@@ -115,25 +200,34 @@ where
 {
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_string()).collect();
     if items.is_empty() {
-        return Ok(Command::Help);
+        return Ok(Command::Help(None));
     }
 
     let mut config_path: Option<PathBuf> = None;
     let mut interface: Option<String> = None;
     let mut subcommand: Option<String> = None;
+    let mut help_topic: Option<String> = None;
     let mut days: Option<u32> = None;
     let mut months: Option<u32> = None;
     let mut compact = false;
     let mut quiet = false;
     let mut json = false;
     let mut by_service = false;
+    let mut help = false;
+    let mut version = false;
 
     let mut i = 0;
     while i < items.len() {
         let arg = items[i].as_str();
         match arg {
-            "-h" | "--help" => return Ok(Command::Help),
-            "-V" | "--version" if items.len() == 1 => return Ok(Command::Version),
+            "-h" | "--help" => {
+                help = true;
+                i += 1;
+            }
+            "-V" | "--version" => {
+                version = true;
+                i += 1;
+            }
             "-c" | "--config" => {
                 let val = take_value(&items, i, arg)?;
                 config_path = Some(PathBuf::from(val));
@@ -197,11 +291,29 @@ where
                 if subcommand.is_none() {
                     subcommand = Some(arg.to_string());
                     i += 1;
+                } else if subcommand.as_deref() == Some("help") && help_topic.is_none() {
+                    help_topic = Some(arg.to_string());
+                    i += 1;
                 } else {
                     return Err(format!("unexpected argument '{arg}'"));
                 }
             }
         }
+    }
+
+    if help {
+        let target = if subcommand.as_deref() == Some("help") {
+            help_topic.or(subcommand)
+        } else {
+            subcommand
+        };
+        if let Some(cmd) = target {
+            if subcommand_usage_text(&cmd).is_none() {
+                return Err(format!("unknown command '{cmd}'"));
+            }
+            return Ok(Command::Help(Some(cmd)));
+        }
+        return Ok(Command::Help(None));
     }
 
     let has_any_opt = config_path.is_some()
@@ -213,19 +325,32 @@ where
         || json
         || by_service;
 
-    match subcommand.as_deref() {
-        None => Err("missing command".to_string()),
+    let cmd = match subcommand.as_deref() {
+        None if version => {
+            if has_any_opt {
+                return Err("'--version' does not accept extra options".to_string());
+            }
+            return Ok(Command::Version);
+        }
+        None => return Err("missing command".to_string()),
         Some("help") => {
             if has_any_opt {
                 return Err("'help' does not accept extra options".to_string());
             }
-            Ok(Command::Help)
+            if let Some(topic) = help_topic {
+                if subcommand_usage_text(&topic).is_none() {
+                    return Err(format!("unknown command '{topic}'"));
+                }
+                Command::Help(Some(topic))
+            } else {
+                Command::Help(None)
+            }
         }
         Some("version") => {
             if has_any_opt {
                 return Err("'version' does not accept extra options".to_string());
             }
-            Ok(Command::Version)
+            Command::Version
         }
         Some("check-config") => {
             if interface.is_some()
@@ -237,10 +362,10 @@ where
             {
                 return Err("'check-config' only accepts '-c/--config' and '--json'".to_string());
             }
-            Ok(Command::CheckConfig {
+            Command::CheckConfig {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 json,
-            })
+            }
         }
         Some("sample") => {
             if interface.is_some()
@@ -252,10 +377,10 @@ where
             {
                 return Err("'sample' only accepts '-c/--config' and '--quiet'".to_string());
             }
-            Ok(Command::Sample {
+            Command::Sample {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 quiet,
-            })
+            }
         }
         Some("collect") => {
             if interface.is_some()
@@ -267,10 +392,10 @@ where
             {
                 return Err("'collect' only accepts '-c/--config' and '--quiet'".to_string());
             }
-            Ok(Command::Collect {
+            Command::Collect {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 quiet,
-            })
+            }
         }
         Some("status") => {
             if days.is_some() || months.is_some() || quiet || by_service {
@@ -282,12 +407,12 @@ where
             if compact && json {
                 return Err("'--compact' and '--json' cannot be used together".to_string());
             }
-            Ok(Command::Status {
+            Command::Status {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 interface,
                 compact,
                 json,
-            })
+            }
         }
         Some("history") => {
             if compact || quiet {
@@ -304,24 +429,38 @@ where
                 (None, Some(m)) => (HistoryGranularity::Monthly, m),
                 (None, None) => (HistoryGranularity::Daily, DEFAULT_HISTORY_DAYS),
             };
-            Ok(Command::History {
+            Command::History {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 interface,
                 granularity,
                 limit,
                 json,
                 by_service,
-            })
+            }
         }
-        Some(other) => Err(format!("unknown command '{other}'")),
+        Some(other) => return Err(format!("unknown command '{other}'")),
+    };
+
+    if version {
+        return Ok(Command::Version);
     }
+
+    Ok(cmd)
+}
+
+fn is_negative_number(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn take_value<'a>(items: &'a [String], idx: usize, flag: &str) -> Result<&'a str, String> {
     let next = items
         .get(idx + 1)
         .ok_or_else(|| format!("missing value for '{flag}'"))?;
-    if next.is_empty() || next.starts_with('-') {
+    let allow_negative_num = matches!(flag, "--days" | "--months") && is_negative_number(next);
+    if next.is_empty() || (next.starts_with('-') && !allow_negative_num) {
         return Err(format!("missing value for '{flag}'"));
     }
     Ok(next.as_str())
@@ -348,6 +487,23 @@ fn parse_positive_u32(raw: &str, flag: &str, max: u32) -> Result<u32, String> {
     Ok(n)
 }
 
+fn write_config_error<E: Write>(err: &mut E, e: &ConfigError) {
+    if matches!(
+        e,
+        ConfigError::Io {
+            not_found: true,
+            ..
+        }
+    ) {
+        let _ = writeln!(
+            err,
+            "error: {e} (hint: pass '-c <PATH>' to specify a config file)"
+        );
+    } else {
+        let _ = writeln!(err, "error: {e}");
+    }
+}
+
 pub fn run<I, S, W, E>(args: I, runtime: &dyn Runtime, mut out: W, mut err: E) -> u8
 where
     I: IntoIterator<Item = S>,
@@ -364,8 +520,12 @@ where
     };
 
     match cmd {
-        Command::Help => {
-            let _ = out.write_all(usage_text().as_bytes());
+        Command::Help(topic) => {
+            let text = topic
+                .as_deref()
+                .and_then(subcommand_usage_text)
+                .unwrap_or_else(usage_text);
+            let _ = out.write_all(text.as_bytes());
             0
         }
         Command::Version => {
@@ -385,7 +545,7 @@ where
             let cfg = match Config::load(&config_path) {
                 Ok(cfg) => cfg,
                 Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
+                    write_config_error(&mut err, &e);
                     return 1;
                 }
             };
@@ -432,7 +592,7 @@ where
             let cfg = match Config::load(&config_path) {
                 Ok(cfg) => cfg,
                 Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
+                    write_config_error(&mut err, &e);
                     return 1;
                 }
             };
@@ -453,7 +613,7 @@ where
             let cfg = match Config::load(&config_path) {
                 Ok(cfg) => cfg,
                 Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
+                    write_config_error(&mut err, &e);
                     return 1;
                 }
             };
@@ -493,7 +653,7 @@ where
             let cfg = match Config::load(&config_path) {
                 Ok(cfg) => cfg,
                 Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
+                    write_config_error(&mut err, &e);
                     return 1;
                 }
             };
@@ -636,10 +796,16 @@ mod tests {
     #[test]
     fn prints_version_for_flag_and_subcommand() {
         let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
-        for arg in ["--version", "-V", "version"] {
+        for args in [
+            vec!["--version"],
+            vec!["-V"],
+            vec!["version"],
+            vec!["status", "--version"],
+            vec!["status", "-V"],
+        ] {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let code = run([arg], &rt, &mut out, &mut err);
+            let code = run(args, &rt, &mut out, &mut err);
             assert_eq!(code, 0);
             assert!(err.is_empty());
             assert_eq!(String::from_utf8(out).unwrap().trim_end(), version_line());
@@ -657,6 +823,168 @@ mod tests {
             assert!(err.is_empty());
             assert!(String::from_utf8(out).unwrap().contains("USAGE:"));
         }
+    }
+
+    #[test]
+    fn prints_per_subcommand_help_and_rejects_invalid_help_topics() {
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
+        assert_eq!(
+            parse_args(["help", "status"]).unwrap(),
+            Command::Help(Some("status".to_string()))
+        );
+        assert_eq!(
+            parse_args(["status", "--help"]).unwrap(),
+            Command::Help(Some("status".to_string()))
+        );
+        assert_eq!(
+            parse_args(["status", "-h"]).unwrap(),
+            Command::Help(Some("status".to_string()))
+        );
+
+        for sub in [
+            "sample",
+            "collect",
+            "status",
+            "history",
+            "check-config",
+            "version",
+            "help",
+        ] {
+            for args in [vec!["help", sub], vec![sub, "--help"], vec![sub, "-h"]] {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = run(args, &rt, &mut out, &mut err);
+                assert_eq!(code, 0, "failed for {sub}");
+                assert!(err.is_empty());
+                let text = String::from_utf8(out).unwrap();
+                assert!(text.contains(&format!("netledger {sub}")), "{text}");
+                assert!(text.contains("USAGE:"), "{text}");
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(["status", "--help"], &rt, &mut out, &mut err);
+        assert_eq!(code, 0);
+        let status_help = String::from_utf8(out).unwrap();
+        assert!(status_help.contains("--compact"));
+        assert!(!status_help.contains("--by-service"));
+
+        for bad in [
+            vec!["help", "unknown"],
+            vec!["help", "status", "extra"],
+            vec!["unknown", "--help"],
+            vec!["status", "--help", "--bogus"],
+            vec!["--help", "--bogus"],
+            vec!["unknown", "--version"],
+            vec!["unknown", "-V"],
+            vec!["status", "--version", "--bogus"],
+            vec!["status", "-V", "--bogus"],
+            vec!["--version", "--bogus"],
+            vec!["--version", "--json"],
+            vec!["status", "--days", "5", "--version"],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(bad.clone(), &rt, &mut out, &mut err);
+            assert_eq!(code, 2, "expected exit code 2 for {bad:?}");
+            assert!(out.is_empty(), "expected empty stdout for {bad:?}");
+            assert!(
+                String::from_utf8(err).unwrap().contains("error:"),
+                "expected error message for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_config_hint_is_only_emitted_by_cli_not_check_config_report() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "netledger-cli-missing-cfg-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.toml");
+        let missing_str = missing.to_string_lossy().to_string();
+        let dir_str = dir.to_string_lossy().to_string();
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
+
+        // Non-check-config subcommands get a CLI hint to pass -c <PATH>, without suggesting check-config.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(["status", "-c", &missing_str], &rt, &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("failed to read config"), "{stderr}");
+        assert!(stderr.contains("-c <PATH>"), "{stderr}");
+        assert!(!stderr.contains("netledger check-config"), "{stderr}");
+
+        // Non-NotFound I/O errors (e.g. reading a directory) do not emit the missing-file hint.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(["status", "-c", &dir_str], &rt, &mut out, &mut err);
+        assert_eq!(code, 1);
+        let dir_stderr = String::from_utf8(err).unwrap();
+        assert!(dir_stderr.contains("failed to read config"), "{dir_stderr}");
+        assert!(!dir_stderr.contains("-c <PATH>"), "{dir_stderr}");
+
+        // check-config (text and JSON) keeps the concise library error without CLI hints.
+        for args in [
+            vec!["check-config", "-c", &missing_str],
+            vec!["check-config", "-c", &missing_str, "--json"],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(args, &rt, &mut out, &mut err);
+            assert_eq!(code, 1);
+            assert!(err.is_empty());
+            let stdout = String::from_utf8(out).unwrap();
+            assert!(stdout.contains("failed to read config"), "{stdout}");
+            assert!(!stdout.contains("-c <PATH>"), "{stdout}");
+            assert!(!stdout.contains("netledger check-config"), "{stdout}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reports_range_error_for_negative_numeric_flags_and_missing_value_for_flag_tokens() {
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(["history", "--days", "-5"], &rt, &mut out, &mut err);
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(
+            stderr.contains("invalid value '-5' for '--days'"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("expected 1..="), "{stderr}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(["history", "--months", "-2"], &rt, &mut out, &mut err);
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(
+            stderr.contains("invalid value '-2' for '--months'"),
+            "{stderr}"
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(["history", "--days", "--json"], &rt, &mut out, &mut err);
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("missing value for '--days'"), "{stderr}");
     }
 
     #[test]

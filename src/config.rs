@@ -40,7 +40,11 @@ pub struct ServicesConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
-    Io { path: PathBuf, message: String },
+    Io {
+        path: PathBuf,
+        message: String,
+        not_found: bool,
+    },
     Parse(String),
     Validation(String),
 }
@@ -48,7 +52,7 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io { path, message } => {
+            Self::Io { path, message, .. } => {
                 write!(f, "failed to read config '{}': {message}", path.display())
             }
             Self::Parse(msg) => write!(f, "invalid TOML config: {msg}"),
@@ -116,6 +120,7 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let content = fs::read_to_string(path).map_err(|err| ConfigError::Io {
             path: path.to_path_buf(),
+            not_found: err.kind() == std::io::ErrorKind::NotFound,
             message: err.to_string(),
         })?;
         Self::from_toml_str(&content)
@@ -678,9 +683,33 @@ mod tests {
 
         let missing = dir.join("missing.toml");
         let err = Config::load(&missing).unwrap_err();
-        assert!(matches!(err, ConfigError::Io { .. }));
-        assert!(err.to_string().contains("failed to read config"));
-        assert!(err.to_string().contains("missing.toml"));
+        assert!(matches!(
+            err,
+            ConfigError::Io {
+                not_found: true,
+                ..
+            }
+        ));
+        let rendered = err.to_string();
+        assert!(rendered.contains("failed to read config"), "{rendered}");
+        assert!(rendered.contains("missing.toml"), "{rendered}");
+        assert!(!rendered.contains("-c <PATH>"), "{rendered}");
+        assert!(!rendered.contains("netledger check-config"), "{rendered}");
+
+        let dir_err = Config::load(&dir).unwrap_err();
+        assert!(matches!(
+            dir_err,
+            ConfigError::Io {
+                not_found: false,
+                ..
+            }
+        ));
+        let dir_rendered = dir_err.to_string();
+        assert!(
+            dir_rendered.contains("failed to read config"),
+            "{dir_rendered}"
+        );
+        assert!(!dir_rendered.contains("-c <PATH>"), "{dir_rendered}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
