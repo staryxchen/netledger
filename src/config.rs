@@ -52,20 +52,8 @@ pub enum ConfigError {
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io {
-                path,
-                message,
-                not_found,
-            } => {
-                if *not_found {
-                    write!(
-                        f,
-                        "failed to read config '{}': {message} (hint: pass '-c <PATH>' or run 'netledger check-config')",
-                        path.display()
-                    )
-                } else {
-                    write!(f, "failed to read config '{}': {message}", path.display())
-                }
+            Self::Io { path, message, .. } => {
+                write!(f, "failed to read config '{}': {message}", path.display())
             }
             Self::Parse(msg) => write!(f, "invalid TOML config: {msg}"),
             Self::Validation(msg) => write!(f, "invalid config: {msg}"),
@@ -705,8 +693,8 @@ mod tests {
         let rendered = err.to_string();
         assert!(rendered.contains("failed to read config"), "{rendered}");
         assert!(rendered.contains("missing.toml"), "{rendered}");
-        assert!(rendered.contains("-c <PATH>"), "{rendered}");
-        assert!(rendered.contains("netledger check-config"), "{rendered}");
+        assert!(!rendered.contains("-c <PATH>"), "{rendered}");
+        assert!(!rendered.contains("netledger check-config"), "{rendered}");
 
         let dir_err = Config::load(&dir).unwrap_err();
         assert!(matches!(

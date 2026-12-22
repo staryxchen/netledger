@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use crate::check::{EnvProbe, LinuxEnvProbe, run_check};
 use crate::clock::{Clock, LinuxClock};
 use crate::collect;
-use crate::config::{Config, DEFAULT_CONFIG_PATH};
+use crate::config::{Config, ConfigError, DEFAULT_CONFIG_PATH};
 use crate::ledger::LedgerStore;
 use crate::report::{
     DEFAULT_HISTORY_DAYS, HistoryGranularity, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, build_history,
@@ -213,26 +213,21 @@ where
     let mut quiet = false;
     let mut json = false;
     let mut by_service = false;
+    let mut help = false;
+    let mut version = false;
 
     let mut i = 0;
     while i < items.len() {
         let arg = items[i].as_str();
         match arg {
             "-h" | "--help" => {
-                let target = if subcommand.as_deref() == Some("help") {
-                    help_topic.or(subcommand)
-                } else {
-                    subcommand
-                };
-                if let Some(cmd) = target {
-                    if subcommand_usage_text(&cmd).is_none() {
-                        return Err(format!("unknown command '{cmd}'"));
-                    }
-                    return Ok(Command::Help(Some(cmd)));
-                }
-                return Ok(Command::Help(None));
+                help = true;
+                i += 1;
             }
-            "-V" | "--version" => return Ok(Command::Version),
+            "-V" | "--version" => {
+                version = true;
+                i += 1;
+            }
             "-c" | "--config" => {
                 let val = take_value(&items, i, arg)?;
                 config_path = Some(PathBuf::from(val));
@@ -306,6 +301,21 @@ where
         }
     }
 
+    if help {
+        let target = if subcommand.as_deref() == Some("help") {
+            help_topic.or(subcommand)
+        } else {
+            subcommand
+        };
+        if let Some(cmd) = target {
+            if subcommand_usage_text(&cmd).is_none() {
+                return Err(format!("unknown command '{cmd}'"));
+            }
+            return Ok(Command::Help(Some(cmd)));
+        }
+        return Ok(Command::Help(None));
+    }
+
     let has_any_opt = config_path.is_some()
         || interface.is_some()
         || days.is_some()
@@ -315,8 +325,14 @@ where
         || json
         || by_service;
 
-    match subcommand.as_deref() {
-        None => Err("missing command".to_string()),
+    let cmd = match subcommand.as_deref() {
+        None if version => {
+            if has_any_opt {
+                return Err("'--version' does not accept extra options".to_string());
+            }
+            return Ok(Command::Version);
+        }
+        None => return Err("missing command".to_string()),
         Some("help") => {
             if has_any_opt {
                 return Err("'help' does not accept extra options".to_string());
@@ -325,15 +341,16 @@ where
                 if subcommand_usage_text(&topic).is_none() {
                     return Err(format!("unknown command '{topic}'"));
                 }
-                return Ok(Command::Help(Some(topic)));
+                Command::Help(Some(topic))
+            } else {
+                Command::Help(None)
             }
-            Ok(Command::Help(None))
         }
         Some("version") => {
             if has_any_opt {
                 return Err("'version' does not accept extra options".to_string());
             }
-            Ok(Command::Version)
+            Command::Version
         }
         Some("check-config") => {
             if interface.is_some()
@@ -345,10 +362,10 @@ where
             {
                 return Err("'check-config' only accepts '-c/--config' and '--json'".to_string());
             }
-            Ok(Command::CheckConfig {
+            Command::CheckConfig {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 json,
-            })
+            }
         }
         Some("sample") => {
             if interface.is_some()
@@ -360,10 +377,10 @@ where
             {
                 return Err("'sample' only accepts '-c/--config' and '--quiet'".to_string());
             }
-            Ok(Command::Sample {
+            Command::Sample {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 quiet,
-            })
+            }
         }
         Some("collect") => {
             if interface.is_some()
@@ -375,10 +392,10 @@ where
             {
                 return Err("'collect' only accepts '-c/--config' and '--quiet'".to_string());
             }
-            Ok(Command::Collect {
+            Command::Collect {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 quiet,
-            })
+            }
         }
         Some("status") => {
             if days.is_some() || months.is_some() || quiet || by_service {
@@ -390,12 +407,12 @@ where
             if compact && json {
                 return Err("'--compact' and '--json' cannot be used together".to_string());
             }
-            Ok(Command::Status {
+            Command::Status {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 interface,
                 compact,
                 json,
-            })
+            }
         }
         Some("history") => {
             if compact || quiet {
@@ -412,17 +429,23 @@ where
                 (None, Some(m)) => (HistoryGranularity::Monthly, m),
                 (None, None) => (HistoryGranularity::Daily, DEFAULT_HISTORY_DAYS),
             };
-            Ok(Command::History {
+            Command::History {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 interface,
                 granularity,
                 limit,
                 json,
                 by_service,
-            })
+            }
         }
-        Some(other) => Err(format!("unknown command '{other}'")),
+        Some(other) => return Err(format!("unknown command '{other}'")),
+    };
+
+    if version {
+        return Ok(Command::Version);
     }
+
+    Ok(cmd)
 }
 
 fn is_negative_number(token: &str) -> bool {
@@ -462,6 +485,23 @@ fn parse_positive_u32(raw: &str, flag: &str, max: u32) -> Result<u32, String> {
         ));
     }
     Ok(n)
+}
+
+fn write_config_error<E: Write>(err: &mut E, e: &ConfigError) {
+    if matches!(
+        e,
+        ConfigError::Io {
+            not_found: true,
+            ..
+        }
+    ) {
+        let _ = writeln!(
+            err,
+            "error: {e} (hint: pass '-c <PATH>' to specify a config file)"
+        );
+    } else {
+        let _ = writeln!(err, "error: {e}");
+    }
 }
 
 pub fn run<I, S, W, E>(args: I, runtime: &dyn Runtime, mut out: W, mut err: E) -> u8
@@ -505,7 +545,7 @@ where
             let cfg = match Config::load(&config_path) {
                 Ok(cfg) => cfg,
                 Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
+                    write_config_error(&mut err, &e);
                     return 1;
                 }
             };
@@ -552,7 +592,7 @@ where
             let cfg = match Config::load(&config_path) {
                 Ok(cfg) => cfg,
                 Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
+                    write_config_error(&mut err, &e);
                     return 1;
                 }
             };
@@ -573,7 +613,7 @@ where
             let cfg = match Config::load(&config_path) {
                 Ok(cfg) => cfg,
                 Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
+                    write_config_error(&mut err, &e);
                     return 1;
                 }
             };
@@ -613,7 +653,7 @@ where
             let cfg = match Config::load(&config_path) {
                 Ok(cfg) => cfg,
                 Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
+                    write_config_error(&mut err, &e);
                     return 1;
                 }
             };
@@ -834,14 +874,81 @@ mod tests {
             vec!["help", "unknown"],
             vec!["help", "status", "extra"],
             vec!["unknown", "--help"],
+            vec!["status", "--help", "--bogus"],
+            vec!["--help", "--bogus"],
+            vec!["unknown", "--version"],
+            vec!["unknown", "-V"],
+            vec!["status", "--version", "--bogus"],
+            vec!["status", "-V", "--bogus"],
+            vec!["--version", "--bogus"],
+            vec!["--version", "--json"],
+            vec!["status", "--days", "5", "--version"],
         ] {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let code = run(bad, &rt, &mut out, &mut err);
-            assert_eq!(code, 2);
-            assert!(out.is_empty());
-            assert!(String::from_utf8(err).unwrap().contains("error:"));
+            let code = run(bad.clone(), &rt, &mut out, &mut err);
+            assert_eq!(code, 2, "expected exit code 2 for {bad:?}");
+            assert!(out.is_empty(), "expected empty stdout for {bad:?}");
+            assert!(
+                String::from_utf8(err).unwrap().contains("error:"),
+                "expected error message for {bad:?}"
+            );
         }
+    }
+
+    #[test]
+    fn missing_config_hint_is_only_emitted_by_cli_not_check_config_report() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "netledger-cli-missing-cfg-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.toml");
+        let missing_str = missing.to_string_lossy().to_string();
+        let dir_str = dir.to_string_lossy().to_string();
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
+
+        // Non-check-config subcommands get a CLI hint to pass -c <PATH>, without suggesting check-config.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(["status", "-c", &missing_str], &rt, &mut out, &mut err);
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(stderr.contains("failed to read config"), "{stderr}");
+        assert!(stderr.contains("-c <PATH>"), "{stderr}");
+        assert!(!stderr.contains("netledger check-config"), "{stderr}");
+
+        // Non-NotFound I/O errors (e.g. reading a directory) do not emit the missing-file hint.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(["status", "-c", &dir_str], &rt, &mut out, &mut err);
+        assert_eq!(code, 1);
+        let dir_stderr = String::from_utf8(err).unwrap();
+        assert!(dir_stderr.contains("failed to read config"), "{dir_stderr}");
+        assert!(!dir_stderr.contains("-c <PATH>"), "{dir_stderr}");
+
+        // check-config (text and JSON) keeps the concise library error without CLI hints.
+        for args in [
+            vec!["check-config", "-c", &missing_str],
+            vec!["check-config", "-c", &missing_str, "--json"],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(args, &rt, &mut out, &mut err);
+            assert_eq!(code, 1);
+            assert!(err.is_empty());
+            let stdout = String::from_utf8(out).unwrap();
+            assert!(stdout.contains("failed to read config"), "{stdout}");
+            assert!(!stdout.contains("-c <PATH>"), "{stdout}");
+            assert!(!stdout.contains("netledger check-config"), "{stdout}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
