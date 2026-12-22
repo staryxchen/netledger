@@ -25,18 +25,27 @@ fn format_magnitude(bytes: u128) -> String {
 
 /// Formats a daily byte rate using vnstat-aligned IEC binary units per day.
 pub fn format_rate_per_day(bytes_per_day: f64) -> String {
-    if !bytes_per_day.is_finite() || bytes_per_day <= 0.0 {
-        return "0 B/d".to_string();
+    format_rate(bytes_per_day, "/d")
+}
+
+/// Formats a per-second byte rate using vnstat-aligned IEC binary units per second.
+pub fn format_rate_per_sec(bytes_per_sec: f64) -> String {
+    format_rate(bytes_per_sec, "/s")
+}
+
+fn format_rate(bytes_per_unit: f64, suffix: &str) -> String {
+    if !bytes_per_unit.is_finite() || bytes_per_unit <= 0.0 {
+        return format!("0 B{suffix}");
     }
-    if bytes_per_day < 1024.0 {
-        let rounded = format!("{bytes_per_day:.0}");
+    if bytes_per_unit < 1024.0 {
+        let rounded = format!("{bytes_per_unit:.0}");
         if rounded != "1024" {
-            return format!("{rounded} B/d");
+            return format!("{rounded} B{suffix}");
         }
     }
 
-    let (formatted, unit) = format_scaled_iec(bytes_per_day);
-    format!("{formatted} {unit}/d")
+    let (formatted, unit) = format_scaled_iec(bytes_per_unit);
+    format!("{formatted} {unit}{suffix}")
 }
 
 fn format_scaled_iec(bytes: f64) -> (String, &'static str) {
@@ -106,5 +115,20 @@ mod tests {
             "19.65 GiB/d"
         );
         assert_eq!(format_rate_per_day(1024.0_f64.powi(7)), "1024.00 EiB/d");
+    }
+
+    #[test]
+    fn formats_per_second_rates_in_iec_units() {
+        assert_eq!(format_rate_per_sec(-5.0), "0 B/s");
+        assert_eq!(format_rate_per_sec(f64::NAN), "0 B/s");
+        assert_eq!(format_rate_per_sec(f64::INFINITY), "0 B/s");
+        assert_eq!(format_rate_per_sec(0.0), "0 B/s");
+        assert_eq!(format_rate_per_sec(500.0), "500 B/s");
+        assert_eq!(format_rate_per_sec(1023.4), "1023 B/s");
+        assert_eq!(format_rate_per_sec(1023.6), "1.00 KiB/s");
+        assert_eq!(format_rate_per_sec(2048.0), "2.00 KiB/s");
+        assert_eq!(format_rate_per_sec(1_048_575.0), "1.00 MiB/s");
+        assert_eq!(format_rate_per_sec(2.5 * 1024.0_f64.powi(3)), "2.50 GiB/s");
+        assert_eq!(format_rate_per_sec(1024.0_f64.powi(4)), "1.00 TiB/s");
     }
 }

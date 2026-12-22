@@ -158,6 +158,25 @@ netledger history --days 30 --by-service --json
 
 服务统计关闭时，`--by-service` 的退出码是 1，并说明服务统计没打开。`-i` 指向非主网卡时，这个选项也会失败。服务字节只和主网卡核对。
 
+### 2.6 `live`
+
+实时查看网卡吞吐速率，风格接近 `vnstat -l` / `vnstat -tr`。
+
+```sh
+netledger live
+netledger live -i wg0 --interval 2 --duration 6
+netledger live --duration 3 --json
+```
+
+`live` 直接读取 `/proc/net/dev`、`/sys/class/net/<iface>/ifindex` 和 `CLOCK_BOOTTIME`，无需提权，不获取 `netledger.lock`，也不读写任何统计数据文件（即使 `data_dir` 尚无历史采样也能运行）。
+
+- `-i, --interface <NAME>` 指定配置里的网卡，默认使用主网卡。
+- `--interval <SECS>` 采样间隔秒数，默认 `1`，范围 `1..=60`。
+- `--duration <SECS>` 可选固定测量窗口秒数；到达后自动打印会话汇总并退出。
+- `--json` 输出换行分隔 JSON（NDJSON），每个采样周期输出一条 `type = "sample"` 记录，退出时输出一条 `type = "summary"` 汇总记录，`schema_version` 为 `1`。
+
+交互模式下收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 会平稳退出，并输出本次会话 RX、TX 与总流量的最小值、平均值、最大值和累计字节。单位固定为 IEC 1024（`B/s`、`KiB/s`、`MiB/s`、`GiB/s`、`TiB/s`）。如果监控期间网卡短暂消失、`ifindex` 变化或计数器重置，`live` 会显示等待或重置状态并重建基线，避免报告虚假尖峰。
+
 ## 3. 退出码
 
 退出码 0 表示成功。`check-config` 只有警告时也是 0。网卡还没出现在 `/sys/class/net`、相对路径 `data_dir`、`data_dir` 尚不存在但最近的已存在上级目录可写、`services.units` 为空，以及 unit 暂未出现在 `/sys/fs/cgroup` 中，都属于这种情况。
