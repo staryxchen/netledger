@@ -7,10 +7,11 @@ mod aggregate;
 mod format;
 
 pub use aggregate::{
-    ByteCount, DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface, HistoryGranularity, HistoryReport,
-    HistoryRow, HistoryServiceRow, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, MonthStatus,
-    REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS, ServiceStatusRow, SignedByteCount,
-    StatusReport, UnattributedStatus, build_history, build_status, resolve_interface,
+    ByteCount, DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface, HistoryGranularity, HistoryQuery,
+    HistoryReport, HistoryRow, HistoryServiceRow, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS,
+    MonthStatus, REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS, ServiceStatusRow,
+    SignedByteCount, StatusReport, UnattributedStatus, build_history, build_history_with_query,
+    build_status, resolve_interface,
 };
 pub use format::{format_local_minute, format_stale_age};
 
@@ -1292,6 +1293,9 @@ mod tests {
             timezone: "UTC".to_string(),
             granularity: HistoryGranularity::Daily,
             limit: 7,
+            begin: None,
+            end: None,
+            top: None,
             stale: false,
             stale_age_seconds: None,
             collect_health: None,
@@ -1314,5 +1318,278 @@ mod tests {
             assert_eq!(char_positions(line, '|'), header_pipes, "{table}");
             assert_eq!(line.len(), lines[1].len(), "{table}");
         }
+    }
+
+    #[test]
+    fn history_supports_begin_end_top_with_by_service_and_json() {
+        let dir = temp_dir("history-range-top");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let d1 = Date::constant(2025, 12, 30);
+        let d2 = Date::constant(2025, 12, 31);
+        let d3 = Date::constant(2026, 1, 1);
+        let d4 = Date::constant(2026, 1, 2);
+
+        let mut flushed = BTreeMap::new();
+        for (date, rx, tx, svc_rx, svc_tx) in [
+            (d1, 1_000, 1_000, 400, 400),     // total 2000
+            (d2, 2_000, 3_000, 1_000, 1_000), // total 5000 (tie with d4)
+            (d3, 4_000, 6_000, 2_000, 2_000), // total 10000 (peak)
+        ] {
+            let mut b = DayBucket::new(date);
+            b.add_traffic(
+                &EntityKey::Interface("eth0".to_string()),
+                TrafficBytes::new(rx, tx),
+            );
+            b.add_traffic(
+                &EntityKey::Service("app.service".to_string()),
+                TrafficBytes::new(svc_rx, svc_tx),
+            );
+            flushed.insert(date, b);
+        }
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-01-02T12:00:00Z".to_string());
+        let mut active = DayBucket::new(d4);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(2_500, 2_500), // total 5000 (tie with d2, newer period)
+        );
+        active.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(1_500, 500),
+        );
+        state.active_day = Some(active);
+        store.commit(&lock, &flushed, &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-01-02T12:00:00Z".parse().unwrap();
+
+        // 1. Existing rolling --days query keeps begin/end/top omitted in JSON and unchanged header.
+        let rolling =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
+        let rolling_json: serde_json::Value = serde_json::from_str(&rolling.render_json()).unwrap();
+        assert_eq!(rolling_json["schema_version"], 1);
+        assert!(rolling_json.get("begin").is_none());
+        assert!(rolling_json.get("end").is_none());
+        assert!(rolling_json.get("top").is_none());
+        assert!(rolling.render_table().starts_with("eth0 daily (UTC)\n"));
+
+        // 2. Bounded --begin / --end window across year boundary.
+        let bounded = build_history_with_query(
+            &cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: Some(d2),
+                end: Some(d3),
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(bounded.rows.len(), 2);
+        assert_eq!(bounded.rows[0].period, "2025-12-31");
+        assert_eq!(bounded.rows[1].period, "2026-01-01");
+        assert_eq!(bounded.begin.as_deref(), Some("2025-12-31"));
+        assert_eq!(bounded.end.as_deref(), Some("2026-01-01"));
+        assert_eq!(bounded.top, None);
+        assert!(
+            bounded
+                .render_table()
+                .starts_with("eth0 daily (UTC, 2025-12-31..2026-01-01)\n")
+        );
+        let bounded_json: serde_json::Value = serde_json::from_str(&bounded.render_json()).unwrap();
+        assert_eq!(bounded_json["schema_version"], 1);
+        assert_eq!(bounded_json["begin"], "2025-12-31");
+        assert_eq!(bounded_json["end"], "2026-01-01");
+        assert!(bounded_json.get("top").is_none());
+
+        // 3. --top without --begin discovers earliest archive year, sorts by total desc then period desc,
+        //    and preserves --by-service breakdown.
+        let top2 = build_history_with_query(
+            &cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: None,
+                end: None,
+                top: Some(2),
+                by_service: true,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(top2.rows.len(), 2);
+        assert_eq!(top2.rows[0].period, "2026-01-01");
+        assert_eq!(top2.rows[0].total_bytes, 10_000);
+        // Tie at 5000 bytes: 2026-01-02 ranks ahead of 2025-12-31.
+        assert_eq!(top2.rows[1].period, "2026-01-02");
+        assert_eq!(top2.rows[1].total_bytes, 5_000);
+        assert_eq!(
+            top2.rows[0].services.as_ref().unwrap()[0].unit,
+            "app.service"
+        );
+        assert_eq!(top2.rows[0].unattributed.unwrap().total_bytes, 6_000);
+        assert_eq!(top2.rows[1].unattributed.unwrap().total_bytes, 3_000);
+        assert!(top2.render_table().starts_with("eth0 daily (UTC, top 2)\n"));
+        let top2_json: serde_json::Value = serde_json::from_str(&top2.render_json()).unwrap();
+        assert_eq!(top2_json["top"], 2);
+        assert_eq!(top2_json["limit"], 2);
+        assert!(top2_json.get("begin").is_none());
+        assert!(top2_json.get("end").is_none());
+
+        // 4. Combined --begin + --end + --top.
+        let combo = build_history_with_query(
+            &cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: Some(d1),
+                end: Some(d2),
+                top: Some(1),
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(combo.rows.len(), 1);
+        assert_eq!(combo.rows[0].period, "2025-12-31");
+        assert!(
+            combo
+                .render_table()
+                .starts_with("eth0 daily (UTC, 2025-12-30..2025-12-31, top 1)\n")
+        );
+
+        // 5. --end alone before earliest stored year yields empty rows and "(no data)".
+        let earlier_end = build_history_with_query(
+            &cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: None,
+                end: Some(Date::constant(2024, 12, 31)),
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert!(earlier_end.rows.is_empty());
+        let earlier_table = earlier_end.render_table();
+        assert!(earlier_table.starts_with("eth0 daily (UTC, through 2024-12-31)\n"));
+        assert!(earlier_table.contains("(no data)"));
+
+        // 6. --begin alone (with end omitted) anchors end to today.
+        let from_only = build_history_with_query(
+            &cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: Some(d3),
+                end: None,
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(from_only.rows.len(), 2);
+        assert!(
+            from_only
+                .render_table()
+                .starts_with("eth0 daily (UTC, from 2026-01-01)\n")
+        );
+
+        // 7. Validation errors: begin > end, begin > today (when end omitted), top == 0.
+        let err_order = build_history_with_query(
+            &cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: Some(d3),
+                end: Some(d2),
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap_err();
+        assert!(err_order.to_string().contains("cannot be later than"));
+
+        let err_future = build_history_with_query(
+            &cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: Some(Date::constant(2026, 1, 5)),
+                end: None,
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap_err();
+        assert!(err_future.to_string().contains("today"));
+
+        let err_top0 = build_history_with_query(
+            &cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: None,
+                end: None,
+                top: Some(0),
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap_err();
+        assert!(err_top0.to_string().contains("--top"));
+
+        // 8. Empty data directory with --top returns empty rows and "(no data)".
+        let empty_dir = temp_dir("history-top-empty");
+        let empty_cfg = test_config(&empty_dir, "UTC");
+        let empty_store = LedgerStore::new(&empty_dir);
+        let empty_top = build_history_with_query(
+            &empty_cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: None,
+                end: None,
+                top: Some(5),
+                by_service: false,
+            },
+            now,
+            &empty_store,
+        )
+        .unwrap();
+        assert!(empty_top.rows.is_empty());
+        assert!(empty_top.render_table().contains("(no data)"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&empty_dir);
     }
 }

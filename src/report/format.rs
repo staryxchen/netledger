@@ -197,11 +197,23 @@ impl HistoryReport {
         };
         let width = self.label_width(header_col);
         let child_width = width.saturating_sub(2);
+        let mut meta = vec![self.timezone.clone()];
+        match (self.begin.as_deref(), self.end.as_deref()) {
+            (Some(b), Some(e)) => meta.push(format!("{b}..{e}")),
+            (Some(b), None) => meta.push(format!("from {b}")),
+            (None, Some(e)) => meta.push(format!("through {e}")),
+            (None, None) => {}
+        }
+        if let Some(top) = self.top {
+            meta.push(format!("top {top}"));
+        }
         let mut out = String::new();
         let _ = writeln!(
             out,
             "{} {} ({})",
-            self.interface, self.granularity, self.timezone
+            self.interface,
+            self.granularity,
+            meta.join(", ")
         );
         if self.stale {
             match self.stale_age_seconds {
