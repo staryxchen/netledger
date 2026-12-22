@@ -516,7 +516,10 @@ mod tests {
             true,
         )
         .unwrap_err();
-        assert_eq!(disabled_hist.to_string(), "service attribution is disabled");
+        assert_eq!(
+            disabled_hist.to_string(),
+            "service attribution is disabled (set [services] enabled = true in config to enable it)"
+        );
         let secondary_hist = build_history(
             &cfg,
             Some("wg0"),
