@@ -230,8 +230,10 @@ impl AllStatusReport {
                 .status
                 .append_summary_section(&mut out, tz, entry.primary, col_width, cells);
         }
-        if let Some(anomalies) = self.interfaces.first().map(|entry| &entry.status.anomalies)
-            && let Some(summary) = format_anomalies(anomalies)
+        if let Some(summary) = self
+            .interfaces
+            .first()
+            .and_then(|entry| format_anomalies(&entry.status.anomalies))
         {
             let _ = writeln!(out, "anomalies: {summary}");
         }

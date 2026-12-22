@@ -11,7 +11,7 @@
 没有 Rust 环境时，可以直接下载 `linux/amd64` 或 `linux/arm64` 静态二进制，并核对 `SHA256SUMS`。同时下载同一版本标签里的 `deploy/`。任何一步校验失败都会停下来，不会继续安装。
 
 ```sh
-VERSION="v0.1.2"
+VERSION="v0.1.3"
 case "$(uname -m)" in
   x86_64) ARCH="amd64" ;;
   aarch64) ARCH="arm64" ;;
@@ -38,6 +38,14 @@ TMP_DIR="$(mktemp -d)"
   curl -fsSL -o "${TMP_DIR}/src.tar.gz" "${SRC_URL}"
   tar -xzf "${TMP_DIR}/src.tar.gz" -C "${TMP_DIR}"
 ) && cd "${TMP_DIR}/netledger-${VERSION#v}" || { rm -rf "${TMP_DIR}"; exit 1; }
+```
+
+如果本机安装了 GitHub CLI（`gh`），也可以在 `SHA256SUMS` 校验之后、执行或 `install` 之前额外验证构建来源证明（可选）；如果已经安装，也可以直接对 `/usr/local/bin/netledger` 验证：
+
+```sh
+gh attestation verify "${TMP_DIR}/${BIN}" --repo staryxchen/netledger
+# 已安装时也可验证：
+# gh attestation verify /usr/local/bin/netledger --repo staryxchen/netledger
 ```
 
 做完第 2 节和第 3 节之后，再清理临时目录。

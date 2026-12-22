@@ -77,12 +77,15 @@ pub fn apply_capability_policy(
     Ok(())
 }
 
+const CAPS_DROP_HINT: &str =
+    "check container seccomp/capability restrictions or systemd unit settings";
+
 fn check_clear_ambient(rc: std::ffi::c_int, err: io::Error) -> Result<(), CapsError> {
     if rc == 0 {
         return Ok(());
     }
     Err(CapsError::new(format!(
-        "prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL) failed: {err}"
+        "failed to clear ambient capabilities during startup capability drop: {err}; {CAPS_DROP_HINT}"
     )))
 }
 
@@ -90,7 +93,9 @@ fn check_capset_zero(rc: std::ffi::c_int, err: io::Error) -> Result<(), CapsErro
     if rc == 0 {
         return Ok(());
     }
-    Err(CapsError::new(format!("capset failed: {err}")))
+    Err(CapsError::new(format!(
+        "failed to clear process capabilities during startup capability drop: {err}; {CAPS_DROP_HINT}"
+    )))
 }
 
 fn check_drop_bounding(cap: u32, rc: std::ffi::c_int, err: io::Error) -> Result<(), CapsError> {
@@ -98,8 +103,20 @@ fn check_drop_bounding(cap: u32, rc: std::ffi::c_int, err: io::Error) -> Result<
         return Ok(());
     }
     Err(CapsError::new(format!(
-        "prctl(PR_CAPBSET_DROP, {cap}) failed: {err}"
+        "failed to drop capability {cap} from bounding set during startup capability drop: {err}; {CAPS_DROP_HINT}"
     )))
+}
+
+fn read_bounding_error(cap: u32, err: io::Error) -> CapsError {
+    CapsError::new(format!(
+        "failed to read bounding set capability {cap} during startup capability drop: {err}; {CAPS_DROP_HINT}"
+    ))
+}
+
+fn empty_bounding_error() -> CapsError {
+    CapsError::new(format!(
+        "failed to determine bounding set capabilities during startup capability drop: kernel reported no capabilities; {CAPS_DROP_HINT}"
+    ))
 }
 
 #[derive(Debug, Default)]
@@ -163,13 +180,11 @@ impl CapabilitySyscalls for LinuxCaps {
                 if err.raw_os_error() == Some(EINVAL) {
                     break;
                 }
-                return Err(CapsError::new(format!(
-                    "prctl(PR_CAPBSET_READ, {cap}) failed: {err}"
-                )));
+                return Err(read_bounding_error(cap, err));
             }
             last = Some(cap);
         }
-        last.ok_or_else(|| CapsError::new("prctl(PR_CAPBSET_READ) returned no capabilities"))
+        last.ok_or_else(empty_bounding_error)
     }
 
     fn drop_bounding(&mut self, cap: u32) -> Result<(), CapsError> {
@@ -288,5 +303,40 @@ mod tests {
         assert!(check_drop_bounding(0, 0, einval()).is_ok());
         assert!(check_drop_bounding(0, -1, eperm()).is_ok());
         assert!(check_drop_bounding(0, -1, einval()).is_err());
+    }
+
+    #[test]
+    fn capability_drop_errors_describe_failing_stage_and_os_error() {
+        let eperm = || io::Error::from_raw_os_error(EPERM);
+        let einval = || io::Error::from_raw_os_error(EINVAL);
+
+        let ambient = check_clear_ambient(-1, eperm()).unwrap_err().to_string();
+        assert!(ambient.contains("clear ambient capabilities"));
+        assert!(ambient.contains("os error 1"));
+        assert!(ambient.contains("systemd"));
+        assert!(!ambient.contains("PR_CAP_AMBIENT"));
+
+        let capset = check_capset_zero(-1, eperm()).unwrap_err().to_string();
+        assert!(capset.contains("clear process capabilities"));
+        assert!(capset.contains("os error 1"));
+        assert!(capset.contains("systemd"));
+
+        let drop_bnd = check_drop_bounding(12, -1, einval())
+            .unwrap_err()
+            .to_string();
+        assert!(drop_bnd.contains("drop capability 12 from bounding set"));
+        assert!(drop_bnd.contains("os error 22"));
+        assert!(drop_bnd.contains("systemd"));
+        assert!(!drop_bnd.contains("PR_CAPBSET_DROP"));
+
+        let read_bnd = read_bounding_error(7, eperm()).to_string();
+        assert!(read_bnd.contains("read bounding set capability 7"));
+        assert!(read_bnd.contains("os error 1"));
+        assert!(!read_bnd.contains("PR_CAPBSET_READ"));
+
+        let empty_bnd = empty_bounding_error().to_string();
+        assert!(empty_bnd.contains("bounding set capabilities"));
+        assert!(empty_bnd.contains("kernel reported no capabilities"));
+        assert!(!empty_bnd.contains("PR_CAPBSET_READ"));
     }
 }

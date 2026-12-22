@@ -62,6 +62,43 @@ jobs:
           NETLEDGER_REQUIRE_LINTERS: '1'
         run: ./scripts/verify-repo.sh
 
+  msrv:
+    name: msrv
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Rust MSRV
+        run: |
+          set -euo pipefail
+          msrv="$(awk '
+            /^[[:space:]]*\[/ { in_pkg = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*$/) }
+            in_pkg && /^[[:space:]]*rust-version[[:space:]]*=/ {
+              if (match($0, /"[^"]+"/)) {
+                print substr($0, RSTART + 1, RLENGTH - 2)
+                exit
+              }
+            }
+          ' Cargo.toml)"
+          if [[ -z "$msrv" ]]; then
+            echo "error: missing [package] rust-version in Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            msrv="${msrv}.0"
+          elif [[ ! "$msrv" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: unexpected [package] rust-version '${msrv}' in Cargo.toml" >&2
+            exit 1
+          fi
+          rustup toolchain install "${msrv}" --profile minimal --no-self-update
+          rustup default "${msrv}"
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: msrv
+      - name: Check workspace on MSRV
+        run: cargo check --workspace --all-targets --locked
+
   publish-dry-run:
     name: publish-dry-run
     runs-on: ubuntu-latest

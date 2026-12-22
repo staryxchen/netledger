@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs;
@@ -6,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::cgroup::CGROUP_MOUNT;
-use crate::collect::{self, CgroupLayout};
+use crate::cgroup::{self, CGROUP_MOUNT, CgroupTree};
+use crate::collect::{self, CgroupLayout, FsCgroupTree};
 use crate::config::Config;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -85,10 +86,22 @@ pub trait EnvProbe {
     fn interface_exists(&self, name: &str) -> bool;
     fn check_data_dir(&self, path: &Path) -> DataDirStatus;
 
+    /// Available interface names (e.g. from `/sys/class/net`). Defaults to empty for
+    /// minimal test probes.
+    fn available_interfaces(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Host facts used only when service attribution is enabled. The default is a
     /// deterministic stand-in for tests. [`LinuxEnvProbe`] reads `/proc` and sysfs.
     fn attribution_facts(&self, _primary_interface: &str) -> AttributionFacts {
         AttributionFacts::unprobed()
+    }
+
+    /// Read-only cgroup tree used to probe configured `services.units` when unified
+    /// cgroup v2 is mounted. Defaults to `None` for minimal test probes.
+    fn cgroup_tree(&self) -> Option<&dyn CgroupTree> {
+        None
     }
 }
 
@@ -110,9 +123,40 @@ impl EnvProbe for LinuxEnvProbe {
         probe_data_dir(path)
     }
 
+    fn available_interfaces(&self) -> Vec<String> {
+        list_sys_class_net(Path::new("/sys/class/net"))
+    }
+
     fn attribution_facts(&self, primary_interface: &str) -> AttributionFacts {
         read_host_attribution(primary_interface)
     }
+
+    fn cgroup_tree(&self) -> Option<&dyn CgroupTree> {
+        Some(&FsCgroupTree)
+    }
+}
+
+fn list_sys_class_net(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        names.push(name.to_string());
+    }
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Reads kernel, cgroup, ifindex, capability bits, and BPF sysctls. Does not call `bpf(2)`.
@@ -311,11 +355,18 @@ pub struct CheckReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServicesSummary {
+    pub enabled: bool,
+    pub units: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigSummary {
     pub data_dir: String,
     pub timezone: String,
     pub primary_interface: String,
     pub interfaces: Vec<String>,
+    pub services: ServicesSummary,
 }
 
 pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
@@ -343,12 +394,46 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
         errors.push(format!("/proc/net/dev is not readable: {err}"));
     }
 
+    let mut available_ifaces: Option<Vec<String>> = None;
     for iface in &cfg.interfaces {
         if !probe.interface_exists(&iface.name) {
-            warnings.push(format!(
-                "interface '{}' not found under /sys/class/net",
-                iface.name
-            ));
+            let available = available_ifaces.get_or_insert_with(|| {
+                let mut names = probe.available_interfaces();
+                names.sort();
+                names.dedup();
+                names
+            });
+            if available.is_empty() {
+                warnings.push(format!(
+                    "interface '{}' not found under /sys/class/net",
+                    iface.name
+                ));
+            } else {
+                warnings.push(format!(
+                    "interface '{}' not found under /sys/class/net (available: {})",
+                    iface.name,
+                    available.join(", ")
+                ));
+            }
+        }
+    }
+
+    if cfg.general.data_dir.is_relative() {
+        match std::env::current_dir() {
+            Ok(cwd) => {
+                let resolved = cwd.join(&cfg.general.data_dir);
+                warnings.push(format!(
+                    "data_dir '{}' is a relative path (resolved to '{}'); netledger.service does not inherit your interactive shell's working directory",
+                    cfg.general.data_dir.display(),
+                    resolved.display()
+                ));
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "data_dir '{}' is a relative path (could not resolve current working directory: {err}); netledger.service does not inherit your interactive shell's working directory",
+                    cfg.general.data_dir.display()
+                ));
+            }
         }
     }
 
@@ -374,6 +459,10 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
         timezone: cfg.general.timezone.clone(),
         primary_interface: cfg.primary_interface().name.clone(),
         interfaces: cfg.interfaces.iter().map(|i| i.name.clone()).collect(),
+        services: ServicesSummary {
+            enabled: cfg.services.enabled,
+            units: cfg.services.units.clone(),
+        },
     };
     let (attribution, notes) = attribution_check(&cfg, probe, &mut warnings);
 
@@ -386,6 +475,95 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
         notes,
         warnings,
         errors,
+    }
+}
+
+const CAP_NET_ADMIN_BIT: u32 = 12;
+const CAP_PERFMON_BIT: u32 = 38;
+const CAP_BPF_BIT: u32 = 39;
+
+const REQUIRED_CAPABILITIES: [(&str, u32); 3] = [
+    ("CAP_BPF", CAP_BPF_BIT),
+    ("CAP_PERFMON", CAP_PERFMON_BIT),
+    ("CAP_NET_ADMIN", CAP_NET_ADMIN_BIT),
+];
+
+/// Decodes a 64-bit hexadecimal Linux capability mask from `/proc/self/status`
+/// into presence booleans for the capabilities required by `netledger.service`.
+fn decode_required_capabilities(mask_hex: &str) -> Option<[(&'static str, bool); 3]> {
+    let bits = u64::from_str_radix(mask_hex.trim(), 16).ok()?;
+    Some(REQUIRED_CAPABILITIES.map(|(name, bit)| (name, (bits & (1u64 << bit)) != 0)))
+}
+
+fn format_required_capabilities(mask_hex: &str) -> String {
+    match decode_required_capabilities(mask_hex) {
+        Some(caps) => {
+            let decoded: Vec<String> = caps
+                .into_iter()
+                .map(|(name, present)| {
+                    let state = if present { "present" } else { "missing" };
+                    format!("{name}={state}")
+                })
+                .collect();
+            format!("{} (CapEff={})", decoded.join(", "), mask_hex.trim())
+        }
+        None => {
+            "unreadable (CAP_BPF=unknown, CAP_PERFMON=unknown, CAP_NET_ADMIN=unknown)".to_string()
+        }
+    }
+}
+
+fn explain_unprivileged_bpf_disabled(value: Option<&str>) -> String {
+    match value {
+        Some("0") => {
+            "unprivileged_bpf_disabled=0 (unprivileged BPF allowed; netledger.service uses CAP_BPF)"
+                .to_string()
+        }
+        Some("1") => {
+            "unprivileged_bpf_disabled=1 (unprivileged BPF disabled until reboot; OK for netledger.service with CAP_BPF)"
+                .to_string()
+        }
+        Some("2") => {
+            "unprivileged_bpf_disabled=2 (unprivileged BPF disabled; OK for netledger.service with CAP_BPF)"
+                .to_string()
+        }
+        Some(other) => format!(
+            "unprivileged_bpf_disabled={other} (unrecognized sysctl value; netledger.service uses CAP_BPF)"
+        ),
+        None => {
+            "unprivileged_bpf_disabled=unreadable (could not read /proc/sys/kernel/unprivileged_bpf_disabled)"
+                .to_string()
+        }
+    }
+}
+
+fn explain_bpf_jit_enable(value: Option<&str>) -> String {
+    match value {
+        Some("0") => {
+            "bpf_jit_enable=0 (BPF JIT disabled; programs run in the kernel interpreter with higher overhead)"
+                .to_string()
+        }
+        Some("1") => {
+            "bpf_jit_enable=1 (BPF JIT enabled; recommended for low packet-accounting overhead)"
+                .to_string()
+        }
+        Some("2") => {
+            "bpf_jit_enable=2 (BPF JIT enabled with kernel debug output)".to_string()
+        }
+        Some(other) => format!("bpf_jit_enable={other} (unrecognized sysctl value)"),
+        None => {
+            "bpf_jit_enable=unreadable (could not read /proc/sys/net/core/bpf_jit_enable)"
+                .to_string()
+        }
+    }
+}
+
+fn explain_btf(present: bool) -> String {
+    if present {
+        "btf=present (kernel exposes /sys/kernel/btf/vmlinux)".to_string()
+    } else {
+        "btf=absent (/sys/kernel/btf/vmlinux not found; not required by netledger's fixed-ABI eBPF programs)"
+            .to_string()
     }
 }
 
@@ -402,6 +580,12 @@ fn attribution_check(
     if !cfg!(feature = "ebpf") {
         warnings.push(EBPF_BINARY_WARNING.to_string());
     }
+    if cfg.services.units.is_empty() {
+        warnings.push(
+            "services.enabled is true, but services.units is empty; no systemd services will be attributed"
+                .to_string(),
+        );
+    }
     let primary = cfg.primary_interface().name.as_str();
     let facts = probe.attribution_facts(primary);
     if facts.kernel_release == "unreadable" || facts.kernel_release.is_empty() {
@@ -414,29 +598,47 @@ fn attribution_check(
     }
     if facts.ifindex.is_none() {
         warnings.push(format!(
-            "primary interface '{primary}' ifindex is not readable"
+            "primary interface '{primary}' was not found or has no valid interface index; check the configured interface name and link state"
         ));
     }
-    let notes = vec![
-        format!(
-            "unprivileged_bpf_disabled={}",
-            facts
-                .unprivileged_bpf_disabled
-                .as_deref()
-                .unwrap_or("unreadable")
-        ),
-        format!(
-            "bpf_jit_enable={}",
-            facts.bpf_jit_enable.as_deref().unwrap_or("unreadable")
-        ),
-        format!(
-            "btf={}",
-            if facts.btf_present {
-                "present"
-            } else {
-                "absent"
+    if facts.cgroup_v2 && !cfg.services.units.is_empty() {
+        if let Some(tree) = probe.cgroup_tree() {
+            let unit_refs: Vec<&str> = cfg.services.units.iter().map(String::as_str).collect();
+            match cgroup::resolve_units(tree, &unit_refs) {
+                Ok(resolution) => {
+                    let search_limited: BTreeSet<&str> = resolution
+                        .search_limited
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    for (unit, found) in cfg.services.units.iter().zip(resolution.resolved) {
+                        if found.is_some() {
+                            continue;
+                        }
+                        if search_limited.contains(unit.as_str()) {
+                            warnings.push(format!(
+                                "service unit '{unit}' could not be resolved under {CGROUP_MOUNT} (cgroup search reached the {} directory limit); the unit may be stopped, not yet started, or socket-activated under another unit name (for example, ssh.socket)",
+                                cgroup::MAX_RESOLVE_NODES
+                            ));
+                        } else {
+                            warnings.push(format!(
+                                "service unit '{unit}' not found under {CGROUP_MOUNT}; the unit may be stopped, not yet started, or socket-activated under another unit name (for example, ssh.socket)"
+                            ));
+                        }
+                    }
+                }
+                Err(err) => {
+                    warnings.push(format!(
+                        "failed to probe services.units under {CGROUP_MOUNT}: {err}"
+                    ));
+                }
             }
-        ),
+        }
+    }
+    let notes = vec![
+        explain_unprivileged_bpf_disabled(facts.unprivileged_bpf_disabled.as_deref()),
+        explain_bpf_jit_enable(facts.bpf_jit_enable.as_deref()),
+        explain_btf(facts.btf_present),
     ];
     let attribution = AttributionCheck {
         kernel_release: facts.kernel_release,
@@ -471,6 +673,18 @@ impl CheckReport {
                 })
                 .collect();
             let _ = writeln!(out, "interfaces: {}", formatted_ifaces.join(", "));
+            let services_line = if summary.services.enabled {
+                if summary.services.units.is_empty() {
+                    "enabled (none)".to_string()
+                } else {
+                    format!("enabled ({})", summary.services.units.join(", "))
+                }
+            } else if summary.services.units.is_empty() {
+                "disabled".to_string()
+            } else {
+                format!("disabled ({})", summary.services.units.join(", "))
+            };
+            let _ = writeln!(out, "services: {services_line}");
         }
         if let Some(attr) = &self.attribution {
             let cgroup = if attr.cgroup_v2 {
@@ -506,10 +720,13 @@ impl CheckReport {
             }
             let _ = writeln!(
                 out,
-                "  capabilities: CapInh={} CapPrm={} CapEff={} CapAmb={}",
-                attr.cap_inh, attr.cap_prm, attr.cap_eff, attr.cap_amb
+                "  capabilities: {}",
+                format_required_capabilities(&attr.cap_eff)
             );
-            let _ = writeln!(out, "  capability hint: this command does not call bpf(2)");
+            let _ = writeln!(
+                out,
+                "  capability hint: this command does not call bpf(2) and runs unprivileged; netledger.service requires CAP_BPF, CAP_PERFMON, and CAP_NET_ADMIN"
+            );
         }
         if !self.notes.is_empty() {
             let _ = writeln!(out, "notes:");
@@ -825,16 +1042,38 @@ CapAmb:\t0000000000000000\n";
         assert!(text.contains("kernel: 6.8.0 (>= 5.10)"));
         assert!(text.contains("cgroup: unified v2"));
         assert!(text.contains("primary ifindex: eth0=2"));
+        assert!(text.contains("CAP_BPF=missing, CAP_PERFMON=missing, CAP_NET_ADMIN=missing"));
         assert!(text.contains("CapEff=0000000000000000"));
         assert!(text.contains("capability hint: this command does not call bpf(2)"));
-        assert!(text.contains("unprivileged_bpf_disabled=2"));
-        assert!(text.contains("bpf_jit_enable=1"));
-        assert!(text.contains("btf=present"));
+        assert!(text.contains("runs unprivileged"));
+        assert!(text.contains("unprivileged_bpf_disabled=2 (unprivileged BPF disabled"));
+        assert!(text.contains("bpf_jit_enable=1 (BPF JIT enabled"));
+        assert!(text.contains("btf=present (kernel exposes /sys/kernel/btf/vmlinux)"));
         let parsed: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
         assert_eq!(parsed["attribution"]["kernel_ok"], true);
         assert_eq!(parsed["attribution"]["ifindex"], 2);
-        assert_eq!(parsed["notes"][0], "unprivileged_bpf_disabled=2");
-        assert_eq!(parsed["notes"][2], "btf=present");
+        assert_eq!(parsed["attribution"]["cap_inh"], "0000000000000000");
+        assert_eq!(parsed["attribution"]["cap_prm"], "0000000000000000");
+        assert_eq!(parsed["attribution"]["cap_eff"], "0000000000000000");
+        assert_eq!(parsed["attribution"]["cap_amb"], "0000000000000000");
+        assert!(
+            parsed["notes"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("unprivileged_bpf_disabled=2 (")
+        );
+        assert!(
+            parsed["notes"][1]
+                .as_str()
+                .unwrap()
+                .starts_with("bpf_jit_enable=1 (")
+        );
+        assert!(
+            parsed["notes"][2]
+                .as_str()
+                .unwrap()
+                .starts_with("btf=present (")
+        );
         if cfg!(feature = "ebpf") {
             assert!(parsed["warnings"].as_array().unwrap().is_empty());
         } else {
@@ -868,7 +1107,7 @@ CapAmb:\t0000000000000000\n";
         let mut expected = vec![
             "kernel 4.19.0 is below 5.10".to_string(),
             "cgroup v2 unified hierarchy is not mounted".to_string(),
-            "primary interface 'eth0' ifindex is not readable".to_string(),
+            "primary interface 'eth0' was not found or has no valid interface index; check the configured interface name and link state".to_string(),
         ];
         if !cfg!(feature = "ebpf") {
             expected.insert(0, EBPF_BINARY_WARNING.to_string());
@@ -877,10 +1116,13 @@ CapAmb:\t0000000000000000\n";
         let text = report.render_text();
         assert!(text.contains("kernel 4.19.0 is below 5.10"));
         assert!(text.contains("cgroup v2 unified hierarchy is not mounted"));
-        assert!(text.contains("primary interface 'eth0' ifindex is not readable"));
+        assert!(text.contains("primary interface 'eth0' was not found or has no valid interface index; check the configured interface name and link state"));
+        assert!(text.contains(
+            "capabilities: unreadable (CAP_BPF=unknown, CAP_PERFMON=unknown, CAP_NET_ADMIN=unknown)"
+        ));
         assert!(text.contains("status: OK (with warnings)"));
-        assert!(text.contains("unprivileged_bpf_disabled=unreadable"));
-        assert!(text.contains("btf=absent"));
+        assert!(text.contains("unprivileged_bpf_disabled=unreadable ("));
+        assert!(text.contains("btf=absent ("));
         assert!(text.contains("primary ifindex: eth0 unreadable"));
         assert!(text.contains("kernel: 4.19.0 (below 5.10)"));
     }
@@ -918,6 +1160,72 @@ CapAmb:\t0000000000000000\n";
     }
 
     #[test]
+    fn decodes_required_capability_masks_and_explains_sysctl_values() {
+        assert_eq!(
+            decode_required_capabilities("0000000000000000"),
+            Some([
+                ("CAP_BPF", false),
+                ("CAP_PERFMON", false),
+                ("CAP_NET_ADMIN", false),
+            ])
+        );
+        // CAP_NET_ADMIN (12) only: 1 << 12 = 0x1000
+        assert_eq!(
+            decode_required_capabilities("0000000000001000"),
+            Some([
+                ("CAP_BPF", false),
+                ("CAP_PERFMON", false),
+                ("CAP_NET_ADMIN", true),
+            ])
+        );
+        // CAP_BPF (39) | CAP_PERFMON (38) | CAP_NET_ADMIN (12) = 0x000000c000001000
+        assert_eq!(
+            decode_required_capabilities("000000c000001000"),
+            Some([
+                ("CAP_BPF", true),
+                ("CAP_PERFMON", true),
+                ("CAP_NET_ADMIN", true),
+            ])
+        );
+        assert!(decode_required_capabilities("unreadable").is_none());
+        assert!(decode_required_capabilities("").is_none());
+
+        assert_eq!(
+            format_required_capabilities("000000c000001000"),
+            "CAP_BPF=present, CAP_PERFMON=present, CAP_NET_ADMIN=present (CapEff=000000c000001000)"
+        );
+        assert_eq!(
+            format_required_capabilities("0000008000000000"),
+            "CAP_BPF=present, CAP_PERFMON=missing, CAP_NET_ADMIN=missing (CapEff=0000008000000000)"
+        );
+        assert_eq!(
+            format_required_capabilities("unreadable"),
+            "unreadable (CAP_BPF=unknown, CAP_PERFMON=unknown, CAP_NET_ADMIN=unknown)"
+        );
+
+        assert!(explain_unprivileged_bpf_disabled(Some("0")).contains("unprivileged BPF allowed"));
+        assert!(
+            explain_unprivileged_bpf_disabled(Some("1"))
+                .contains("unprivileged BPF disabled until reboot")
+        );
+        assert!(explain_unprivileged_bpf_disabled(Some("2")).contains("unprivileged BPF disabled"));
+        assert!(explain_unprivileged_bpf_disabled(Some("9")).contains("unrecognized sysctl value"));
+        assert!(
+            explain_unprivileged_bpf_disabled(None)
+                .starts_with("unprivileged_bpf_disabled=unreadable (")
+        );
+
+        assert!(explain_bpf_jit_enable(Some("0")).contains("BPF JIT disabled"));
+        assert!(explain_bpf_jit_enable(Some("1")).contains("BPF JIT enabled"));
+        assert!(explain_bpf_jit_enable(Some("2")).contains("kernel debug output"));
+        assert!(explain_bpf_jit_enable(Some("7")).contains("unrecognized sysctl value"));
+        assert!(explain_bpf_jit_enable(None).starts_with("bpf_jit_enable=unreadable ("));
+
+        assert!(explain_btf(true).starts_with("btf=present ("));
+        assert!(explain_btf(false).starts_with("btf=absent ("));
+    }
+
+    #[test]
     fn reports_error_when_services_units_exceeds_limit() {
         let units = (0..=crate::cgroup::MAX_UNITS)
             .map(|i| format!("\"u{i}.service\""))
@@ -949,5 +1257,368 @@ CapAmb:\t0000000000000000\n";
         let _ = fs::remove_file(&path);
         assert!(!report.ok);
         assert!(report.errors.iter().any(|err| err.contains("32")));
+    }
+
+    struct CgroupMockProbe {
+        facts: AttributionFacts,
+        tree: crate::cgroup::MemoryCgroupTree,
+    }
+
+    impl EnvProbe for CgroupMockProbe {
+        fn proc_net_dev_readable(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn interface_exists(&self, _name: &str) -> bool {
+            true
+        }
+        fn check_data_dir(&self, _path: &Path) -> DataDirStatus {
+            DataDirStatus::Writable
+        }
+        fn attribution_facts(&self, _primary_interface: &str) -> AttributionFacts {
+            self.facts.clone()
+        }
+        fn cgroup_tree(&self) -> Option<&dyn CgroupTree> {
+            Some(&self.tree)
+        }
+    }
+
+    fn healthy_attribution_facts() -> AttributionFacts {
+        AttributionFacts {
+            kernel_release: "6.8.0".to_string(),
+            kernel_ok: true,
+            cgroup_v2: true,
+            ifindex: Some(2),
+            cap_inh: "0000000000000000".to_string(),
+            cap_prm: "0000000000000000".to_string(),
+            cap_eff: "0000000000000000".to_string(),
+            cap_amb: "0000000000000000".to_string(),
+            unprivileged_bpf_disabled: Some("2".to_string()),
+            bpf_jit_enable: Some("1".to_string()),
+            btf_present: true,
+        }
+    }
+
+    #[test]
+    fn warns_when_services_enabled_with_empty_units() {
+        let path = write_temp_config(
+            "empty-units",
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+
+            [services]
+            enabled = true
+            units = []
+            "#,
+        );
+        let probe = CgroupMockProbe {
+            facts: healthy_attribution_facts(),
+            tree: crate::cgroup::MemoryCgroupTree::default(),
+        };
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+
+        assert!(report.ok);
+        assert!(report.errors.is_empty());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("services.units is empty"))
+        );
+        let text = report.render_text();
+        assert!(text.contains("services: enabled (none)\n"));
+        assert!(text.contains("status: OK (with warnings)\n"));
+
+        let parsed: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["summary"]["services"]["enabled"], true);
+        assert_eq!(
+            parsed["summary"]["services"]["units"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn probes_configured_service_units_under_cgroup_tree_and_skips_user_slice() {
+        let path = write_temp_config(
+            "cgroup-units",
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+
+            [services]
+            enabled = true
+            units = ["edge-proxy.service", "ssh.service", "user-only.service"]
+            "#,
+        );
+        let mut tree = crate::cgroup::MemoryCgroupTree::default();
+        tree.insert("system.slice/edge-proxy.service", 10).unwrap();
+        tree.insert("user.slice/user-only.service", 20).unwrap();
+        let probe = CgroupMockProbe {
+            facts: healthy_attribution_facts(),
+            tree,
+        };
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+
+        assert!(report.ok);
+        assert!(report.errors.is_empty());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("edge-proxy.service"))
+        );
+        let ssh_warn = report
+            .warnings
+            .iter()
+            .find(|w| w.contains("ssh.service"))
+            .expect("missing ssh.service should warn");
+        assert!(ssh_warn.contains("/sys/fs/cgroup"));
+        assert!(ssh_warn.contains("stopped"));
+        assert!(ssh_warn.contains("ssh.socket"));
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("user-only.service") && w.contains("/sys/fs/cgroup")),
+            "user.slice must be skipped during unit resolution"
+        );
+
+        let text = report.render_text();
+        assert!(
+            text.contains(
+                "services: enabled (edge-proxy.service, ssh.service, user-only.service)\n"
+            )
+        );
+        assert!(text.contains("status: OK (with warnings)\n"));
+
+        let parsed: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert_eq!(parsed["summary"]["services"]["enabled"], true);
+        assert_eq!(
+            parsed["summary"]["services"]["units"],
+            serde_json::json!(["edge-proxy.service", "ssh.service", "user-only.service"])
+        );
+    }
+
+    #[test]
+    fn warns_when_cgroup_unit_probe_hits_search_limit() {
+        let path = write_temp_config(
+            "cgroup-limit",
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+
+            [services]
+            enabled = true
+            units = ["missing.service"]
+            "#,
+        );
+        let mut tree = crate::cgroup::MemoryCgroupTree::default();
+        for idx in 0..=crate::cgroup::MAX_RESOLVE_NODES {
+            tree.insert(&format!("other.slice/dir-{idx:04}"), (idx as u64) + 1)
+                .unwrap();
+        }
+        let probe = CgroupMockProbe {
+            facts: healthy_attribution_facts(),
+            tree,
+        };
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+
+        assert!(report.ok);
+        assert!(report.errors.is_empty());
+        let warn = report
+            .warnings
+            .iter()
+            .find(|w| w.contains("missing.service"))
+            .expect("search-limited unit should warn");
+        assert!(warn.contains("/sys/fs/cgroup"));
+        assert!(warn.contains(&crate::cgroup::MAX_RESOLVE_NODES.to_string()));
+        assert!(warn.contains("socket-activated"));
+    }
+
+    #[test]
+    fn warns_on_relative_data_dir_with_resolved_absolute_path() {
+        let path = write_temp_config(
+            "rel-data-dir",
+            r#"
+            [general]
+            data_dir = "rel-data"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        );
+        let probe = MockProbe {
+            proc_ok: Ok(()),
+            existing_ifaces: HashSet::from(["eth0".to_string()]),
+            data_dir_status: DataDirStatus::Writable,
+        };
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+
+        let expected_abs = std::env::current_dir().unwrap().join("rel-data");
+        assert!(report.ok);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.warnings.len(), 1);
+        let warn = &report.warnings[0];
+        assert!(warn.contains("rel-data"));
+        assert!(warn.contains(&expected_abs.display().to_string()));
+        assert!(warn.contains("netledger.service"));
+        assert!(
+            report
+                .render_text()
+                .contains("status: OK (with warnings)\n")
+        );
+    }
+
+    struct AvailableIfaceProbe {
+        existing: HashSet<String>,
+        available: Vec<String>,
+    }
+
+    impl EnvProbe for AvailableIfaceProbe {
+        fn proc_net_dev_readable(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn interface_exists(&self, name: &str) -> bool {
+            self.existing.contains(name)
+        }
+        fn check_data_dir(&self, _path: &Path) -> DataDirStatus {
+            DataDirStatus::Writable
+        }
+        fn available_interfaces(&self) -> Vec<String> {
+            self.available.clone()
+        }
+    }
+
+    #[test]
+    fn missing_interface_warning_lists_sorted_available_interfaces() {
+        let path = write_temp_config(
+            "missing-iface-avail",
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth99"
+            "#,
+        );
+        let probe = AvailableIfaceProbe {
+            existing: HashSet::from(["lo".to_string(), "eth0".to_string()]),
+            available: vec!["wg0".to_string(), "lo".to_string(), "eth0".to_string()],
+        };
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+
+        assert!(report.ok);
+        assert!(report.errors.is_empty());
+        assert_eq!(
+            report.warnings,
+            vec!["interface 'eth99' not found under /sys/class/net (available: eth0, lo, wg0)"]
+        );
+    }
+
+    #[test]
+    fn list_sys_class_net_returns_sorted_dir_and_symlink_names() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("netledger-sys-net-{}-{nanos}", std::process::id()));
+        let target_lo = base.join("target-lo");
+        let sys_net = base.join("net");
+        fs::create_dir_all(&target_lo).unwrap();
+        fs::create_dir_all(sys_net.join("wg0")).unwrap();
+        fs::create_dir_all(sys_net.join("eth0")).unwrap();
+        std::os::unix::fs::symlink(&target_lo, sys_net.join("lo")).unwrap();
+        fs::write(sys_net.join("bonding_masters"), b"").unwrap();
+
+        assert_eq!(list_sys_class_net(&sys_net), vec!["eth0", "lo", "wg0"]);
+        assert!(list_sys_class_net(&base.join("nonexistent")).is_empty());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn summary_renders_disabled_services_with_and_without_units() {
+        let probe = MockProbe {
+            proc_ok: Ok(()),
+            existing_ifaces: HashSet::from(["eth0".to_string()]),
+            data_dir_status: DataDirStatus::Writable,
+        };
+
+        let path_empty = write_temp_config(
+            "svc-disabled-empty",
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        );
+        let report_empty = run_check(&path_empty, &probe);
+        let _ = fs::remove_file(&path_empty);
+        assert!(report_empty.render_text().contains("services: disabled\n"));
+        let json_empty: serde_json::Value =
+            serde_json::from_str(&report_empty.render_json()).unwrap();
+        assert_eq!(json_empty["schema_version"], 1);
+        assert_eq!(json_empty["summary"]["services"]["enabled"], false);
+        assert_eq!(
+            json_empty["summary"]["services"]["units"],
+            serde_json::json!([])
+        );
+
+        let path_with_units = write_temp_config(
+            "svc-disabled-units",
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+
+            [services]
+            enabled = false
+            units = ["app.service", "ssh.socket"]
+            "#,
+        );
+        let report_with_units = run_check(&path_with_units, &probe);
+        let _ = fs::remove_file(&path_with_units);
+        assert!(
+            report_with_units
+                .render_text()
+                .contains("services: disabled (app.service, ssh.socket)\n")
+        );
+        let json_with_units: serde_json::Value =
+            serde_json::from_str(&report_with_units.render_json()).unwrap();
+        assert_eq!(json_with_units["schema_version"], 1);
+        assert_eq!(json_with_units["summary"]["services"]["enabled"], false);
+        assert_eq!(
+            json_with_units["summary"]["services"]["units"],
+            serde_json::json!(["app.service", "ssh.socket"])
+        );
     }
 }

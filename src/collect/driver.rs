@@ -3,7 +3,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::flush::{ServiceRollup, SlotOps};
+use super::flush::{ServiceRollup, SlotOps, compose_health_reason};
 use super::step::{
     AttachDecision, CollectError, admit_ids, classify_cgroup, decide_attach, select_egress,
 };
@@ -121,10 +121,7 @@ pub(super) fn sync_watches(watch: &mut CgroupWatch, rollup: &ServiceRollup) {
 }
 
 pub(super) enum Opened {
-    Ready {
-        link: Link,
-        search_limited: Vec<String>,
-    },
+    Ready { link: Link, reason: String },
     Degraded(String),
 }
 
@@ -141,20 +138,24 @@ fn open_attached(config: &Config, rollup: Result<&CgroupRollup, &CollectError>) 
     let self_cgroup = read_text("/proc/self/cgroup").unwrap_or_default();
     let controllers = Path::new(CGROUP_MOUNT).join("cgroup.controllers").is_file();
     let layout = classify_cgroup(&self_cgroup, controllers);
-    let ifindex = read_ifindex(&config.primary_interface().name);
-    match decide_attach(cfg!(feature = "ebpf"), release.trim(), layout, ifindex) {
+    let primary = config.primary_interface().name.as_str();
+    let ifindex = read_ifindex(primary);
+    match decide_attach(
+        cfg!(feature = "ebpf"),
+        release.trim(),
+        layout,
+        primary,
+        ifindex,
+    ) {
         AttachDecision::Degrade { reason } => Opened::Degraded(reason),
         AttachDecision::Attach { ifindex } => {
             let rollup = match rollup {
                 Ok(rollup) => rollup,
-                Err(err) => return Opened::Degraded(format!("attach failed: {err}")),
+                Err(err) => return Opened::Degraded(format!("cgroup scan failed: {err}")),
             };
             match load_attached(ifindex, release.trim(), rollup) {
-                Ok((link, search_limited)) => Opened::Ready {
-                    link,
-                    search_limited,
-                },
-                Err(err) => Opened::Degraded(format!("attach failed: {err}")),
+                Ok((link, reason)) => Opened::Ready { link, reason },
+                Err(err) => Opened::Degraded(format!("attach failed on '{primary}': {err}")),
             }
         }
     }
@@ -172,7 +173,7 @@ pub(super) fn read_ifindex(name: &str) -> u32 {
         .unwrap_or(0)
 }
 
-pub(super) struct FsCgroupTree;
+pub(crate) struct FsCgroupTree;
 
 impl CgroupTree for FsCgroupTree {
     fn cgroup_id(&self, rel_path: &str) -> Option<u64> {
@@ -375,19 +376,24 @@ fn load_attached(
     ifindex: u32,
     release: &str,
     rollup: &CgroupRollup,
-) -> Result<(Link, Vec<String>), String> {
-    let pairs = admit_ids(rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
-    let search_limited = rollup.search_limited.clone();
+) -> Result<(Link, String), String> {
+    let admitted = admit_ids(rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
+    let reason = compose_health_reason(
+        None,
+        &rollup.search_limited,
+        &rollup.truncated,
+        &admitted.overflow,
+    );
     let hook = select_egress(false, release);
     #[cfg(feature = "ebpf")]
     {
-        let handle = crate::bpf_attach::attach(ifindex, rollup.units.len(), &pairs, hook)?;
-        Ok((Link::Live(handle), search_limited))
+        let handle = crate::bpf_attach::attach(ifindex, rollup.units.len(), &admitted.ids, hook)?;
+        Ok((Link::Live(handle), reason))
     }
     #[cfg(not(feature = "ebpf"))]
     {
-        let _ = (ifindex, pairs, search_limited, hook);
-        Err("ebpf feature not compiled".to_string())
+        let _ = (ifindex, admitted.ids, reason, hook);
+        Err(super::step::EBPF_UNAVAILABLE_REASON.to_string())
     }
 }
 

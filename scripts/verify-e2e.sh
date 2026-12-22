@@ -90,6 +90,15 @@ elif mode == "history":
     assert data["total"]["total_bytes"] == rx_sum + tx_sum
     for row in data["rows"]:
         assert row["total_bytes"] == row["rx_bytes"] + row["tx_bytes"]
+elif mode == "live_sample":
+    assert data["schema_version"] == 1
+    assert data["type"] == "sample"
+    assert data["interface"] == "lo"
+elif mode == "live_summary":
+    assert data["schema_version"] == 1
+    assert data["type"] == "summary"
+    assert data["interface"] == "lo"
+    assert data["samples"] == 1
 else:
     raise AssertionError("unknown mode: " + mode)
 ' "$payload" "$expr"
@@ -201,7 +210,25 @@ else
   assert_json "$hist_monthly_json" "history"
 fi
 
-# 10. unconfigured interface -> exit code 1
+# 10. live (--duration 1 --json)
+live_ndjson="$("$bin_path" live -c "$cfg_path" --duration 1 --json)"
+live_lines=()
+while IFS= read -r line; do
+  live_lines+=("$line")
+done <<<"$live_ndjson"
+if (( ${#live_lines[@]} != 2 )); then
+  echo "error: expected 2 NDJSON lines from live --duration 1 --json, got ${#live_lines[@]}" >&2
+  exit 1
+fi
+if command -v jq >/dev/null 2>&1; then
+  assert_json "${live_lines[0]}" '.schema_version == 1 and .type == "sample" and .interface == "lo"'
+  assert_json "${live_lines[1]}" '.schema_version == 1 and .type == "summary" and .interface == "lo" and .samples == 1'
+else
+  assert_json "${live_lines[0]}" "live_sample"
+  assert_json "${live_lines[1]}" "live_summary"
+fi
+
+# 11. unconfigured interface -> exit code 1
 missing_rc=0
 "$bin_path" status -c "$cfg_path" -i no_such_iface >/dev/null 2>&1 || missing_rc=$?
 if (( missing_rc != 1 )); then

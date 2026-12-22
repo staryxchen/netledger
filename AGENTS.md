@@ -1,6 +1,6 @@
 # AGENTS.md
 
-这份文件写给参与 `netledger` 开发的 AI 编程助手和维护者。它规定不能破坏的架构边界，以及 Issue、分支和 PR 怎么做。架构决策的全文在 [docs/design.md](docs/design.md)。本地开发可先运行 `./scripts/install-hooks.sh` 启用提交前钩子（`.githooks/pre-commit`），每次提交自动运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `./scripts/verify-repo.sh`。改脚本或流水线后，可在本地运行 `shellcheck -x scripts/*.sh scripts/tests/*.sh .githooks/pre-commit`、`actionlint .github/workflows/*.yml`，或用 `NETLEDGER_REQUIRE_LINTERS=1 ./scripts/verify-repo.sh` 强制执行两项检查。完整的 CI 检查（包括 `cargo test --locked`）以 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 为准。其他流水线在 [`.github/workflows/`](.github/workflows/)。
+这份文件写给参与 `netledger` 开发的 AI 编程助手和维护者。它规定不能破坏的架构边界，以及 Issue、分支和 PR 怎么做。架构决策的全文在 [docs/design.md](docs/design.md)。本地开发可先运行 `./scripts/install-hooks.sh` 启用提交前钩子（`.githooks/pre-commit`），每次提交自动运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `./scripts/verify-repo.sh`。改脚本或流水线后，可在本地运行 `shellcheck -x scripts/*.sh scripts/tests/*.sh .githooks/pre-commit`、`actionlint .github/workflows/*.yml`，或用 `NETLEDGER_REQUIRE_LINTERS=1 ./scripts/verify-repo.sh` 强制执行两项检查。完整的 CI 检查（包括 `cargo test --locked` 和按 `Cargo.toml` 中 `rust-version` 执行的 `cargo +<rust-version> check --workspace --all-targets --locked` MSRV 检查）以 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 为准。其他流水线在 [`.github/workflows/`](.github/workflows/)。
 
 ## 项目是做什么的
 
@@ -12,7 +12,7 @@
 
 ## 不能破坏的约束
 
-1. 不依赖外部数据库或消息队列。依赖树保持纯 Rust，避免 C 库挡住 `musl` 静态交叉编译。新增 crate 要有明确理由。Cargo feature `ebpf` 默认关闭。默认的 `cargo test`、`cargo clippy` 和 CI 的 `test` job 不安装 LLVM，不编译 BPF，也不链接 `aya`。打开这个 feature 时，用 `aya` 加载，用 `aya-ebpf` 编译，不链接 `libbpf`、`libelf`、`zlib` 或 `libbpf-rs`。
+1. 不依赖外部数据库或消息队列。依赖树保持纯 Rust，避免 C 库挡住 `musl` 静态交叉编译。新增 crate 要有明确理由。Cargo feature `ebpf` 默认关闭。默认的 `cargo test`、`cargo clippy` 以及 CI 的 `test`、`msrv` job 不安装 LLVM，不编译 BPF，也不链接 `aya`。打开这个 feature 时，用 `aya` 加载，用 `aya-ebpf` 编译，不链接 `libbpf`、`libelf`、`zlib` 或 `libbpf-rs`。
 
 2. 禁止 `libpcap`，也禁止在用户态逐包拷贝。周期采样只由一个 `netledger.service` 执行。`services.enabled = false` 时，进程一启动就丢掉全部 capabilities，之后只读 `/proc/net/dev`，不加载 eBPF。`services.enabled = true` 时，字节在内核里用 eBPF 累加，用户态不逐包读取。
 
@@ -22,7 +22,7 @@
 
    `netledger.service` 只放行 `AF_NETLINK`，因为 clsact 需要 netlink。不放行 `AF_INET` 和 `AF_INET6`，不监听端口。`LimitMEMLOCK` 设成 `8M`，不用 `infinity`。Linux 5.10 把 BPF 内存算在 `RLIMIT_MEMLOCK` 里，非 root 默认 64 KiB 会让加载失败。
 
-   `status`、`history`、`check-config`、`sample` 不持有这些权限，也不调用 `bpf(2)`。
+   `status`、`history`、`check-config`、`sample`、`live` 不持有这些权限，也不调用 `bpf(2)`。
 
 4. 只面向 64 位 Linux 的 `u64` 计数器。必须正确处理 64 位回绕、异常归零、主机重启归零、网卡重建或短暂消失，以及 NTP 引起的墙上时钟跳变。采样间隔用 `CLOCK_BOOTTIME`。按日归档用配置里写明的时区。统计数据落盘必须能在崩溃后保持一致。写入时用 `flock` 加锁。每个文件先写临时文件并 fsync，再 rename 成正式文件，然后 fsync 目录。查询不加锁，只读。
 

@@ -459,7 +459,9 @@ pub fn build_history(
     by_service: bool,
 ) -> Result<HistoryReport, ReportError> {
     if by_service && !config.services.enabled {
-        return Err(ReportError::new("service attribution is disabled"));
+        return Err(ReportError::new(
+            "service attribution is disabled (set [services] enabled = true in config to enable it)",
+        ));
     }
     let iface = resolve_interface(config, requested_iface)?.to_string();
     if by_service && iface != config.primary_interface().name {

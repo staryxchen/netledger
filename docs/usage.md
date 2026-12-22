@@ -45,13 +45,20 @@ netledger check-config
 netledger -c /path/to/config.toml check-config --json
 ```
 
-配置解析失败、时区不合法或 unit 名不合法时，退出码是 1。`/proc/net/dev` 读不到也是 1。`data_dir` 已经存在，但不是目录、不能写，或者是悬空符号链接，同样是 1。相对路径会先解析，再按解析后的路径检查。
+配置解析失败、时区不合法或 unit 名不合法时，退出码是 1。`/proc/net/dev` 读不到也是 1。`data_dir` 已经存在，但不是目录、不能写，或者是悬空符号链接，同样是 1。
 
-网卡还没出现在 `/sys/class/net` 下，只记警告。`data_dir` 尚不存在，但最近的已存在上级目录可写、能够创建该目录，也只记警告。退出码仍是 0，状态行是 `status: OK (with warnings)`。
+摘要部分会同时展示 `data_dir`、`timezone`、`interfaces` 和 `services`（开关状态与已配置 unit 列表）。`--json` 输出中的 `summary.services` 包含 `enabled` 和 `units` 字段，`schema_version` 保持为 1。
 
-`services.enabled = true` 时再做几项只读检查，不会加载 BPF。检查内容包括 cgroup v2 是不是统一挂载，内核是不是不低于 5.10，主网卡的 ifindex 能不能读到，以及当前进程的 capability。这条命令不需要 `CAP_BPF`、`CAP_PERFMON` 或 `CAP_NET_ADMIN`，打出来的能力位只供查看。它还会看当前二进制有没有带 `ebpf` feature。没带的话，`collect` 会记成 `degraded`，已经配置的网卡仍会继续统计。
+网卡还没出现在 `/sys/class/net` 下，只记警告；如果 `/sys/class/net` 下探测到可用网卡，警告中会附带排序后的可用网卡列表。`general.data_dir` 写成相对路径时，会先按当前工作目录解析再检查可写性，同时发出警告，标出解析后的绝对路径并提醒 `netledger.service` 不会继承交互式 shell 的工作目录。`data_dir` 尚不存在，但最近的已存在上级目录可写、能够创建该目录，也只记警告。退出码仍是 0，状态行是 `status: OK (with warnings)`。
 
-内核过旧、cgroup v2 不是统一挂载、ifindex 读不到，或者二进制没带 `ebpf`，都只是警告，退出码仍是 0。`unprivileged_bpf_disabled`、`bpf_jit_enable` 和 BTF 记在 notes 里。它们单独出现不会让命令失败。
+`services.enabled = true` 时再做几项只读检查，不会加载 BPF，也不调用 `open_by_handle_at` 或 `systemctl`。检查内容包括：
+- `services.units` 是否为空（为空时发出警告）；
+- cgroup v2 是不是统一挂载，内核是不是不低于 5.10，主网卡的 ifindex 能不能读到，以及当前进程的 capability；
+- 已挂载 unified cgroup v2 且配置了 `services.units` 时，以只读、有界方式在 `/sys/fs/cgroup` 下探测每个 unit（跳过 `user.slice`），未找到或触发搜索上限的 unit 会发出警告，提示该 unit 可能已停止、尚未启动或以其他 unit 名通过 socket 激活（例如 `ssh.socket`）。
+
+这条命令不需要 `CAP_BPF`、`CAP_PERFMON` 或 `CAP_NET_ADMIN`，打出来的能力位只供查看。它还会看当前二进制有没有带 `ebpf` feature。没带的话，`collect` 会记成 `degraded`，已经配置的网卡仍会继续统计。
+
+内核过旧、cgroup v2 不是统一挂载、ifindex 读不到、`services.units` 为空、unit 未在 `/sys/fs/cgroup` 中找到，或者二进制没带 `ebpf`，都只是警告，退出码仍是 0。`unprivileged_bpf_disabled`、`bpf_jit_enable` 和 BTF 记在 notes 里。它们单独出现不会让命令失败。
 
 ### 2.2 `sample`
 
@@ -156,9 +163,28 @@ netledger history --days 30 --by-service --json
 
 服务统计关闭时，`--by-service` 的退出码是 1，并说明服务统计没打开。`-i` 指向非主网卡时，这个选项也会失败。服务字节只和主网卡核对。
 
+### 2.6 `live`
+
+实时查看网卡吞吐速率，风格接近 `vnstat -l` / `vnstat -tr`。
+
+```sh
+netledger live
+netledger live -i wg0 --interval 2 --duration 6
+netledger live --duration 3 --json
+```
+
+`live` 直接读取 `/proc/net/dev`、`/sys/class/net/<iface>/ifindex` 和 `CLOCK_BOOTTIME`，无需提权，不获取 `netledger.lock`，也不读写任何统计数据文件（即使 `data_dir` 尚无历史采样也能运行）。
+
+- `-i, --interface <NAME>` 指定配置里的网卡，默认使用主网卡。
+- `--interval <SECS>` 采样间隔秒数，默认 `1`，范围 `1..=60`。
+- `--duration <SECS>` 可选固定测量窗口秒数；到达后自动打印会话汇总并退出。
+- `--json` 输出换行分隔 JSON（NDJSON），每个采样周期输出一条 `type = "sample"` 记录，退出时输出一条 `type = "summary"` 汇总记录，`schema_version` 为 `1`。
+
+交互模式下收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 会平稳退出，并输出本次会话 RX、TX 与总流量的最小值、平均值、最大值和累计字节。单位固定为 IEC 1024（`B/s`、`KiB/s`、`MiB/s`、`GiB/s`、`TiB/s`）。如果监控期间网卡短暂消失、`ifindex` 变化或计数器重置，`live` 会显示等待或重置状态并重建基线，避免报告虚假尖峰。
+
 ## 3. 退出码
 
-退出码 0 表示成功。`check-config` 只有警告时也是 0。网卡还没出现在 `/sys/class/net`，以及 `data_dir` 尚不存在但最近的已存在上级目录可写、能够创建该目录，都属于这种情况。
+退出码 0 表示成功。`check-config` 只有警告时也是 0。网卡还没出现在 `/sys/class/net`、相对路径 `data_dir`、`data_dir` 尚不存在但最近的已存在上级目录可写、`services.units` 为空，以及 unit 暂未出现在 `/sys/fs/cgroup` 中，都属于这种情况。
 
 退出码 1 表示失败。常见原因是配置错误、读写或权限失败、`/proc/net/dev` 不可读、`data_dir` 已存在但不能写、指定了未配置的网卡，或者在服务统计关闭、非主网卡上使用 `--by-service`。数据文件损坏、无法解析，或者 `schema_version` 不受支持时，`status`、`history`、`sample` 和 `collect` 也会以 1 退出。程序不会跳过这个文件，也不会自动重建。
 
