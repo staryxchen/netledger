@@ -7,7 +7,7 @@ use super::flush::{ServiceRollup, SlotOps};
 use super::step::{
     AttachDecision, CollectError, admit_ids, classify_cgroup, decide_attach, select_egress,
 };
-use crate::cgroup::{self, CGROUP_MOUNT, CgroupRollup, CgroupTree};
+use crate::cgroup::{self, CGROUP_MOUNT, CgroupRollup, CgroupTree, ChildNames};
 use crate::config::Config;
 
 const IN_NONBLOCK: i32 = 0x800;
@@ -175,30 +175,44 @@ impl CgroupTree for FsCgroupTree {
         read_kernfs_id(&path)
     }
 
-    fn child_names(&self, rel_path: &str) -> Vec<String> {
+    fn child_names(&self, rel_path: &str, limit: usize) -> ChildNames {
         let path = if rel_path.is_empty() {
             PathBuf::from(CGROUP_MOUNT)
         } else {
             Path::new(CGROUP_MOUNT).join(rel_path)
         };
-        let mut names = Vec::new();
-        let Ok(entries) = fs::read_dir(path) else {
-            return names;
-        };
-        for entry in entries.flatten() {
-            let Ok(file_type) = entry.file_type() else {
-                continue;
-            };
-            if !file_type.is_dir() {
-                continue;
-            }
-            if let Some(name) = entry.file_name().to_str() {
-                names.push(name.to_string());
-            }
-        }
-        names.sort();
-        names
+        read_child_names(&path, limit)
     }
+}
+
+fn read_child_names(path: &Path, limit: usize) -> ChildNames {
+    let mut names = Vec::new();
+    let Ok(entries) = fs::read_dir(path) else {
+        return ChildNames::default();
+    };
+    let mut truncated = false;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if name == "." || name == ".." || name.contains('/') {
+            continue;
+        }
+        if names.len() >= limit {
+            truncated = true;
+            break;
+        }
+        names.push(name.to_string());
+    }
+    names.sort();
+    ChildNames { names, truncated }
 }
 
 #[repr(C)]
@@ -846,9 +860,9 @@ mod tests {
             self.inner.cgroup_id(rel_path)
         }
 
-        fn child_names(&self, rel_path: &str) -> Vec<String> {
+        fn child_names(&self, rel_path: &str, limit: usize) -> ChildNames {
             self.calls.set(self.calls.get() + 1);
-            self.inner.child_names(rel_path)
+            self.inner.child_names(rel_path, limit)
         }
     }
 
@@ -1133,6 +1147,43 @@ mod tests {
         assert!(!gone_paths.contains_key(&socket));
         assert_eq!(remove, vec![socket]);
         assert!(add.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_child_names_caps_entries_and_flags_truncation() {
+        let dir = temp_dir("child-names");
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..20 {
+            fs::create_dir(dir.join(format!("d{i:02}"))).unwrap();
+        }
+        for i in 0..5 {
+            fs::write(dir.join(format!("file{i}")), b"x").unwrap();
+        }
+
+        let capped = read_child_names(&dir, 10);
+        assert!(capped.truncated);
+        assert_eq!(capped.names.len(), 10);
+        assert!(capped.names.windows(2).all(|w| w[0] < w[1]));
+        assert!(capped.names.iter().all(|name| name.starts_with('d')));
+
+        let exact = read_child_names(&dir, 20);
+        assert!(!exact.truncated);
+        assert_eq!(exact.names.len(), 20);
+        assert_eq!(
+            exact.names,
+            (0..20).map(|i| format!("d{i:02}")).collect::<Vec<_>>()
+        );
+
+        let zero_nonempty = read_child_names(&dir, 0);
+        assert!(zero_nonempty.truncated);
+        assert!(zero_nonempty.names.is_empty());
+
+        let empty_dir = dir.join("d00");
+        let zero_empty = read_child_names(&empty_dir, 0);
+        assert!(!zero_empty.truncated);
+        assert!(zero_empty.names.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
