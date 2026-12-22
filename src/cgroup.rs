@@ -430,90 +430,14 @@ pub fn resolve_system_unit(
     tree: &dyn CgroupTree,
     unit: &str,
 ) -> Result<Option<ResolvedUnit>, CgroupError> {
-    validate_unit_name(unit)?;
-    let preferred = system_unit_rel_path(unit)?;
-    if let Some(cgroup_id) = tree.cgroup_id(&preferred) {
-        return Ok(Some(ResolvedUnit {
-            unit: unit.to_string(),
-            depth: path_depth(&preferred),
-            rel_path: preferred,
-            cgroup_id,
-        }));
+    let mut resolution = resolve_units(tree, &[unit])?;
+    if !resolution.search_limited.is_empty() {
+        return Err(CgroupError::SearchLimit {
+            visited: resolution.visited,
+            limit: MAX_RESOLVE_NODES,
+        });
     }
-
-    let mut best: Option<ResolvedUnit> = None;
-    let mut queue = VecDeque::from([(String::new(), 0usize)]);
-    let mut visited = 0usize;
-    // Shallowest depth at which child enumeration stopped early because of the node budget.
-    let mut truncated_at: Option<usize> = None;
-    while let Some((dir, depth)) = queue.pop_front() {
-        if best
-            .as_ref()
-            .is_some_and(|found| depth > usize::try_from(found.depth).unwrap_or(usize::MAX))
-        {
-            break;
-        }
-        visited += 1;
-        if depth > 0 && depth <= MAX_RESOLVE_DEPTH && dir.rsplit('/').next() == Some(unit) {
-            if let Some(cgroup_id) = tree.cgroup_id(&dir) {
-                let candidate = ResolvedUnit {
-                    unit: unit.to_string(),
-                    rel_path: dir.clone(),
-                    cgroup_id,
-                    depth: path_depth(&dir),
-                };
-                best = Some(prefer_resolved(candidate, best));
-            }
-        }
-        if depth >= MAX_RESOLVE_DEPTH {
-            continue;
-        }
-        if best
-            .as_ref()
-            .is_some_and(|found| usize::try_from(found.depth).unwrap_or(usize::MAX) == depth)
-        {
-            continue;
-        }
-        let remaining = MAX_RESOLVE_NODES.saturating_sub(visited + queue.len());
-        if remaining == 0 && truncated_at.is_some_and(|trunc_depth| trunc_depth <= depth + 1) {
-            continue;
-        }
-        let children = tree.child_names(&dir, remaining);
-        for name in children.names {
-            if name == "." || name == ".." || name.contains('/') {
-                continue;
-            }
-            if depth == 0 && name == "user.slice" {
-                continue;
-            }
-            if visited + queue.len() >= MAX_RESOLVE_NODES {
-                truncated_at = Some(truncated_at.map_or(depth + 1, |prev| prev.min(depth + 1)));
-                break;
-            }
-            let child = if dir.is_empty() {
-                name
-            } else {
-                format!("{dir}/{name}")
-            };
-            queue.push_back((child, depth + 1));
-        }
-        if children.truncated {
-            truncated_at = Some(truncated_at.map_or(depth + 1, |prev| prev.min(depth + 1)));
-        }
-    }
-
-    if let Some(trunc_depth) = truncated_at {
-        let shallower_than_truncation = best
-            .as_ref()
-            .is_some_and(|found| usize::try_from(found.depth).unwrap_or(usize::MAX) < trunc_depth);
-        if !shallower_than_truncation {
-            return Err(CgroupError::SearchLimit {
-                visited,
-                limit: MAX_RESOLVE_NODES,
-            });
-        }
-    }
-    Ok(best)
+    Ok(resolution.resolved.pop().flatten())
 }
 
 fn prefer_resolved(candidate: ResolvedUnit, best: Option<ResolvedUnit>) -> ResolvedUnit {
@@ -566,20 +490,17 @@ pub fn rollup_units(tree: &dyn CgroupTree, units: &[&str]) -> Result<CgroupRollu
         truncated: Truncation,
     }
 
-    let mut resolved = Vec::with_capacity(units.len());
-    let mut search_limited = Vec::new();
-    for (index, unit) in units.iter().enumerate() {
-        let slot = u16::try_from(index).expect("unit index fits in u16 after the 32-unit cap");
-        let found = match resolve_system_unit(tree, unit) {
-            Ok(found) => found,
-            Err(CgroupError::SearchLimit { .. }) => {
-                search_limited.push((*unit).to_string());
-                None
-            }
-            Err(err) => return Err(err),
-        };
-        resolved.push((slot, (*unit).to_string(), found));
-    }
+    let resolution = resolve_units(tree, units)?;
+    let search_limited = resolution.search_limited;
+    let resolved: Vec<(u16, String, Option<ResolvedUnit>)> = units
+        .iter()
+        .zip(resolution.resolved)
+        .enumerate()
+        .map(|(index, (unit, found))| {
+            let slot = u16::try_from(index).expect("unit index fits in u16 after the 32-unit cap");
+            (slot, (*unit).to_string(), found)
+        })
+        .collect();
 
     let mut candidates = Vec::with_capacity(resolved.len());
     for (slot, unit, found) in &resolved {
@@ -609,7 +530,7 @@ pub fn rollup_units(tree: &dyn CgroupTree, units: &[&str]) -> Result<CgroupRollu
                 }
             })
             .collect();
-        let walk = collect_subtree(tree, &found.rel_path, &skip_roots);
+        let walk = collect_subtree(tree, &found.rel_path, found.cgroup_id, &skip_roots);
         candidates.push(Candidate {
             slot: *slot,
             unit: unit.clone(),
@@ -672,12 +593,143 @@ pub fn rollup_units(tree: &dyn CgroupTree, units: &[&str]) -> Result<CgroupRollu
     })
 }
 
+struct UnitResolution {
+    resolved: Vec<Option<ResolvedUnit>>,
+    search_limited: Vec<String>,
+    visited: usize,
+}
+
+fn resolve_units(tree: &dyn CgroupTree, units: &[&str]) -> Result<UnitResolution, CgroupError> {
+    let mut resolved: Vec<Option<ResolvedUnit>> = vec![None; units.len()];
+    let mut pending_indices = Vec::new();
+    let mut pending_by_name: BTreeMap<&str, usize> = BTreeMap::new();
+
+    for (index, &unit) in units.iter().enumerate() {
+        let preferred = system_unit_rel_path(unit)?;
+        if let Some(cgroup_id) = tree.cgroup_id(&preferred) {
+            resolved[index] = Some(ResolvedUnit {
+                unit: unit.to_string(),
+                depth: path_depth(&preferred),
+                rel_path: preferred,
+                cgroup_id,
+            });
+        } else {
+            pending_indices.push(index);
+            pending_by_name.insert(unit, index);
+        }
+    }
+
+    if pending_indices.is_empty() {
+        return Ok(UnitResolution {
+            resolved,
+            search_limited: Vec::new(),
+            visited: 0,
+        });
+    }
+
+    let pending_count = pending_indices.len();
+    let mut matched_count = 0usize;
+    let mut max_matched_depth = 0usize;
+    let mut queue = VecDeque::from([(String::new(), 0usize)]);
+    let mut visited = 0usize;
+    // Shallowest depth at which child enumeration stopped early because of the node budget.
+    let mut truncated_at: Option<usize> = None;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if matched_count == pending_count && depth > max_matched_depth {
+            break;
+        }
+        visited += 1;
+        if depth > 0 && depth <= MAX_RESOLVE_DEPTH {
+            if let Some(leaf) = dir.rsplit('/').next() {
+                if let Some(&unit_idx) = pending_by_name.get(leaf) {
+                    let already_shallower = resolved[unit_idx].as_ref().is_some_and(|found| {
+                        usize::try_from(found.depth).unwrap_or(usize::MAX) < depth
+                    });
+                    if !already_shallower {
+                        if let Some(cgroup_id) = tree.cgroup_id(&dir) {
+                            let candidate = ResolvedUnit {
+                                unit: units[unit_idx].to_string(),
+                                rel_path: dir.clone(),
+                                cgroup_id,
+                                depth: path_depth(&dir),
+                            };
+                            if resolved[unit_idx].is_none() {
+                                matched_count += 1;
+                                max_matched_depth = max_matched_depth.max(depth);
+                            }
+                            resolved[unit_idx] =
+                                Some(prefer_resolved(candidate, resolved[unit_idx].take()));
+                        }
+                    }
+                }
+            }
+        }
+        if depth >= MAX_RESOLVE_DEPTH {
+            continue;
+        }
+        if matched_count == pending_count && depth >= max_matched_depth {
+            continue;
+        }
+        let remaining = MAX_RESOLVE_NODES.saturating_sub(visited + queue.len());
+        if remaining == 0 && truncated_at.is_some_and(|trunc_depth| trunc_depth <= depth + 1) {
+            continue;
+        }
+        let children = tree.child_names(&dir, remaining);
+        for name in children.names {
+            if name == "." || name == ".." || name.contains('/') {
+                continue;
+            }
+            if depth == 0 && name == "user.slice" {
+                continue;
+            }
+            if visited + queue.len() >= MAX_RESOLVE_NODES {
+                truncated_at = Some(truncated_at.map_or(depth + 1, |prev| prev.min(depth + 1)));
+                break;
+            }
+            let child = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            queue.push_back((child, depth + 1));
+        }
+        if children.truncated {
+            truncated_at = Some(truncated_at.map_or(depth + 1, |prev| prev.min(depth + 1)));
+        }
+    }
+
+    let mut search_limited = Vec::new();
+    if let Some(trunc_depth) = truncated_at {
+        for &unit_idx in &pending_indices {
+            let shallower_than_truncation = resolved[unit_idx].as_ref().is_some_and(|found| {
+                usize::try_from(found.depth).unwrap_or(usize::MAX) < trunc_depth
+            });
+            if !shallower_than_truncation {
+                resolved[unit_idx] = None;
+                search_limited.push(units[unit_idx].to_string());
+            }
+        }
+    }
+
+    Ok(UnitResolution {
+        resolved,
+        search_limited,
+        visited,
+    })
+}
+
 struct SubtreeWalk {
     ids: Vec<u64>,
     truncated: Truncation,
 }
 
-fn collect_subtree(tree: &dyn CgroupTree, unit_path: &str, skip_roots: &[&str]) -> SubtreeWalk {
+fn collect_subtree(
+    tree: &dyn CgroupTree,
+    unit_path: &str,
+    root_cgroup_id: u64,
+    skip_roots: &[&str],
+) -> SubtreeWalk {
     let mut kept = Vec::new();
     let mut kept_ids = BTreeSet::new();
     let mut dropped = 0u64;
@@ -689,7 +741,12 @@ fn collect_subtree(tree: &dyn CgroupTree, unit_path: &str, skip_roots: &[&str]) 
 
     while let Some((path, depth)) = queue.pop_front() {
         visited += 1;
-        if let Some(id) = tree.cgroup_id(&path) {
+        let cgroup_id = if depth == 0 {
+            Some(root_cgroup_id)
+        } else {
+            tree.cgroup_id(&path)
+        };
+        if let Some(id) = cgroup_id {
             if !kept_ids.contains(&id) {
                 if kept.len() < MAX_IDS_PER_UNIT {
                     kept.push(id);
@@ -1408,20 +1465,49 @@ mod tests {
     }
 
     struct CountingTree<'a> {
-        inner: &'a MemoryCgroupTree,
+        inner: &'a dyn CgroupTree,
         cgroup_id_calls: std::sync::atomic::AtomicUsize,
         child_names_calls: std::sync::atomic::AtomicUsize,
         max_child_names_returned: std::sync::atomic::AtomicUsize,
+        cgroup_id_by_path: std::cell::RefCell<BTreeMap<String, usize>>,
     }
 
     impl<'a> CountingTree<'a> {
-        fn new(inner: &'a MemoryCgroupTree) -> Self {
+        fn new(inner: &'a dyn CgroupTree) -> Self {
             Self {
                 inner,
                 cgroup_id_calls: std::sync::atomic::AtomicUsize::new(0),
                 child_names_calls: std::sync::atomic::AtomicUsize::new(0),
                 max_child_names_returned: std::sync::atomic::AtomicUsize::new(0),
+                cgroup_id_by_path: std::cell::RefCell::new(BTreeMap::new()),
             }
+        }
+
+        fn reset(&self) {
+            use std::sync::atomic::Ordering;
+
+            self.cgroup_id_calls.store(0, Ordering::Relaxed);
+            self.child_names_calls.store(0, Ordering::Relaxed);
+            self.max_child_names_returned.store(0, Ordering::Relaxed);
+            self.cgroup_id_by_path.borrow_mut().clear();
+        }
+
+        fn cgroup_id_calls(&self) -> usize {
+            self.cgroup_id_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn child_names_calls(&self) -> usize {
+            self.child_names_calls
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn cgroup_id_calls_for(&self, rel_path: &str) -> usize {
+            self.cgroup_id_by_path
+                .borrow()
+                .get(rel_path)
+                .copied()
+                .unwrap_or(0)
         }
     }
 
@@ -1429,6 +1515,11 @@ mod tests {
         fn cgroup_id(&self, rel_path: &str) -> Option<u64> {
             self.cgroup_id_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *self
+                .cgroup_id_by_path
+                .borrow_mut()
+                .entry(rel_path.to_string())
+                .or_insert(0) += 1;
             self.inner.cgroup_id(rel_path)
         }
 
@@ -2015,5 +2106,236 @@ mod tests {
         assert!(store.read_year(2026).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_bfs_caps_child_names_and_reuses_root_cgroup_id() {
+        let mut large = MemoryCgroupTree::default();
+        // 1,024-node tree: 32 branches x 32 leaves = 1,024 leaf nodes under root.
+        let mut next_id = 1u64;
+        for b in 0..32 {
+            for l in 0..32 {
+                large
+                    .insert(&format!("slice-{b:02}/node-{l:02}"), next_id)
+                    .unwrap();
+                next_id += 1;
+            }
+        }
+
+        let missing_names: Vec<String> = (0..MAX_UNITS)
+            .map(|i| format!("missing-{i:02}.service"))
+            .collect();
+        let missing_refs: Vec<&str> = missing_names.iter().map(String::as_str).collect();
+
+        // Measure baseline per-unit resolve_system_unit calls vs shared rollup_units.
+        let counting = CountingTree::new(&large);
+        for unit in &missing_refs {
+            let _ = resolve_system_unit(&counting, unit);
+        }
+        let baseline_child_names = counting.child_names_calls();
+
+        counting.reset();
+        let rollup = rollup_units(&counting, &missing_refs).unwrap();
+        let shared_child_names = counting.child_names_calls();
+
+        assert_eq!(rollup.units.len(), MAX_UNITS);
+        assert_eq!(rollup.search_limited.len(), MAX_UNITS);
+        assert!(
+            shared_child_names <= MAX_RESOLVE_NODES,
+            "shared BFS child_names ({shared_child_names}) exceeded MAX_RESOLVE_NODES ({MAX_RESOLVE_NODES})"
+        );
+        assert_eq!(
+            baseline_child_names,
+            shared_child_names * MAX_UNITS,
+            "shared BFS should execute one walk instead of {MAX_UNITS}x walks \
+             (baseline={baseline_child_names}, shared={shared_child_names})"
+        );
+
+        // Regression check: child_names does not scale with unit count M.
+        counting.reset();
+        let one_unit = rollup_units(&counting, &[missing_refs[0]]).unwrap();
+        let one_unit_child_names = counting.child_names_calls();
+        assert_eq!(one_unit.search_limited, vec![missing_names[0].clone()]);
+        assert_eq!(shared_child_names, one_unit_child_names);
+
+        // Verify root cgroup_id is queried only once per resolved unit (not repeated in collect_subtree).
+        let mut with_units = MemoryCgroupTree::default();
+        let mut unit_names = Vec::new();
+        for i in 0..16 {
+            let name = format!("sys-{i:02}.service");
+            with_units
+                .insert(
+                    &format!("system.slice/{name}"),
+                    100 + u64::try_from(i).unwrap(),
+                )
+                .unwrap();
+            with_units
+                .insert(
+                    &format!("system.slice/{name}/worker.scope"),
+                    200 + u64::try_from(i).unwrap(),
+                )
+                .unwrap();
+            unit_names.push(name);
+        }
+        for i in 0..16 {
+            let name = format!("custom-{i:02}.service");
+            with_units
+                .insert(
+                    &format!("custom.slice/{name}"),
+                    300 + u64::try_from(i).unwrap(),
+                )
+                .unwrap();
+            with_units
+                .insert(
+                    &format!("custom.slice/{name}/worker.scope"),
+                    400 + u64::try_from(i).unwrap(),
+                )
+                .unwrap();
+            unit_names.push(name);
+        }
+        let unit_refs: Vec<&str> = unit_names.iter().map(String::as_str).collect();
+        let counting_units = CountingTree::new(&with_units);
+        let rolled = rollup_units(&counting_units, &unit_refs).unwrap();
+
+        assert!(rolled.search_limited.is_empty());
+        for unit in &rolled.units {
+            let rel_path = unit.rel_path.as_deref().unwrap();
+            assert_eq!(
+                counting_units.cgroup_id_calls_for(rel_path),
+                1,
+                "unit root '{rel_path}' should have cgroup_id queried exactly once"
+            );
+            assert_eq!(unit.cgroup_ids.len(), 2);
+            assert_eq!(unit.cgroup_ids[0], unit.generation_id.unwrap());
+        }
+    }
+
+    #[test]
+    fn skips_fallback_walk_when_all_units_exist_in_system_slice() {
+        let sample = tree(&[
+            ("system.slice/a.service", 10),
+            ("system.slice/b.socket", 20),
+            ("system.slice/b.socket/child.scope", 21),
+            ("custom.slice/unrelated.service", 99),
+        ]);
+        let guarded = GuardedTree {
+            inner: &sample,
+            deny: "",
+        };
+        let counting = CountingTree::new(&guarded);
+        let rollup = rollup_units(&counting, &["a.service", "b.socket"]).unwrap();
+        assert!(rollup.search_limited.is_empty());
+        assert_eq!(rollup.units[0].cgroup_ids, vec![10]);
+        assert_eq!(rollup.units[1].cgroup_ids, vec![20, 21]);
+        // Only the 2 unit roots + 1 child scope are queried for cgroup_id.
+        assert_eq!(counting.cgroup_id_calls(), 3);
+        assert_eq!(counting.cgroup_id_calls_for("system.slice/a.service"), 1);
+        assert_eq!(counting.cgroup_id_calls_for("system.slice/b.socket"), 1);
+        // Only collect_subtree calls child_names (never root "").
+        assert_eq!(counting.child_names_calls(), 3);
+    }
+
+    #[test]
+    fn shared_bfs_matches_single_unit_tie_breaking_mixed_slices_and_truncation() {
+        // Tie-breaking & mixed system.slice / custom-slice units.
+        let mixed = tree(&[
+            ("system.slice/sys.service", 1),
+            ("a/tie.service", 2),
+            ("b/tie.service", 3),
+            ("a/b/c/tie.service", 4),
+            ("z/deep.service", 5),
+            ("m/n/deep.service", 6),
+            ("a/b/c/d/deep-only.service", 7),
+        ]);
+        let units = [
+            "sys.service",
+            "tie.service",
+            "deep.service",
+            "deep-only.service",
+            "absent.service",
+        ];
+        let rollup = rollup_units(&mixed, &units).unwrap();
+        assert!(rollup.search_limited.is_empty());
+        for (idx, unit) in units.iter().enumerate() {
+            let expected = resolve_system_unit(&mixed, unit).unwrap();
+            assert_eq!(
+                rollup.units[idx].generation_id,
+                expected.as_ref().map(|r| r.cgroup_id)
+            );
+            assert_eq!(
+                rollup.units[idx].rel_path,
+                expected.as_ref().map(|r| r.rel_path.clone())
+            );
+            assert_eq!(
+                rollup.units[idx].depth,
+                expected.as_ref().map_or(0, |r| r.depth)
+            );
+        }
+
+        // Partial matches under MAX_RESOLVE_NODES truncation and search_limited ordering.
+        let mut truncated_tree = MemoryCgroupTree::default();
+        truncated_tree
+            .insert("system.slice/in-sys.service", 10)
+            .unwrap();
+        truncated_tree
+            .insert("custom.slice/shallow.service", 20)
+            .unwrap();
+        truncated_tree
+            .insert("a/b/at-trunc-depth.service", 30)
+            .unwrap();
+        for i in 0..2_000 {
+            truncated_tree
+                .insert(
+                    &format!("wide/branch/n{i:04}"),
+                    10_000 + u64::try_from(i).unwrap(),
+                )
+                .unwrap();
+        }
+        let trunc_units = [
+            "missing-first.service",
+            "in-sys.service",
+            "at-trunc-depth.service",
+            "shallow.service",
+            "missing-last.service",
+        ];
+        let trunc_rollup = rollup_units(&truncated_tree, &trunc_units).unwrap();
+        assert_eq!(trunc_rollup.units[0].generation_id, None);
+        assert_eq!(trunc_rollup.units[1].generation_id, Some(10));
+        assert_eq!(trunc_rollup.units[2].generation_id, None);
+        assert_eq!(trunc_rollup.units[3].generation_id, Some(20));
+        assert_eq!(
+            trunc_rollup.units[3].rel_path.as_deref(),
+            Some("custom.slice/shallow.service")
+        );
+        assert_eq!(trunc_rollup.units[4].generation_id, None);
+        assert_eq!(
+            trunc_rollup.search_limited,
+            vec![
+                "missing-first.service".to_string(),
+                "at-trunc-depth.service".to_string(),
+                "missing-last.service".to_string(),
+            ]
+        );
+
+        // Early stop: when all unresolved units match at depth 2, do not enqueue depth 3.
+        let mut early = MemoryCgroupTree::default();
+        early.insert("custom.slice/one.service", 1).unwrap();
+        early.insert("other.slice/two.service", 2).unwrap();
+        for i in 0..2_000 {
+            early
+                .insert(
+                    &format!("wide/branch/n{i:04}/leaf"),
+                    10_000 + u64::try_from(i).unwrap(),
+                )
+                .unwrap();
+        }
+        let guarded = GuardedTree {
+            inner: &early,
+            deny: "wide/branch",
+        };
+        let early_rollup = rollup_units(&guarded, &["one.service", "two.service"]).unwrap();
+        assert!(early_rollup.search_limited.is_empty());
+        assert_eq!(early_rollup.units[0].generation_id, Some(1));
+        assert_eq!(early_rollup.units[1].generation_id, Some(2));
     }
 }
