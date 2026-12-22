@@ -279,31 +279,63 @@ pub(super) fn apply_slot_totals(
     }
 }
 
-pub(super) fn admit_ids(rollup: &CgroupRollup, cap: usize) -> Vec<(u64, u32)> {
-    let mut out = Vec::new();
+pub(super) const MAX_OVERFLOW_UNITS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct AdmitOverflow {
+    pub(super) dropped: usize,
+    pub(super) units: Vec<String>,
+    pub(super) more_units: usize,
+}
+
+impl AdmitOverflow {
+    pub(super) fn is_empty(&self) -> bool {
+        self.dropped == 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct AdmittedIds {
+    pub(super) ids: Vec<(u64, u32)>,
+    pub(super) overflow: AdmitOverflow,
+}
+
+pub(super) fn admit_ids(rollup: &CgroupRollup, cap: usize) -> AdmittedIds {
+    let mut ids = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
-    for unit in &rollup.units {
-        if out.len() >= cap {
-            break;
+    let mut overflow = AdmitOverflow::default();
+    let mut overflow_seen = std::collections::BTreeSet::new();
+
+    let mut consider = |id: u64, slot: u32, unit: &str| {
+        if !seen.insert(id) {
+            return;
         }
+        if ids.len() < cap {
+            ids.push((id, slot));
+        } else {
+            overflow.dropped += 1;
+            if overflow_seen.insert(unit.to_string()) {
+                if overflow.units.len() < MAX_OVERFLOW_UNITS {
+                    overflow.units.push(unit.to_string());
+                } else {
+                    overflow.more_units += 1;
+                }
+            }
+        }
+    };
+
+    for unit in &rollup.units {
         let Some(id) = unit.cgroup_ids.first().copied() else {
             continue;
         };
-        if seen.insert(id) {
-            out.push((id, u32::from(unit.slot)));
-        }
+        consider(id, u32::from(unit.slot), &unit.unit);
     }
     for unit in &rollup.units {
         for id in unit.cgroup_ids.iter().copied().skip(1) {
-            if out.len() >= cap {
-                return out;
-            }
-            if seen.insert(id) {
-                out.push((id, u32::from(unit.slot)));
-            }
+            consider(id, u32::from(unit.slot), &unit.unit);
         }
     }
-    out
+    AdmittedIds { ids, overflow }
 }
 
 fn service_flush(tracked: &[Tracked], observed: &[Tracked]) -> Result<ServiceFlush, CollectError> {
@@ -571,7 +603,78 @@ mod tests {
             truncated: std::collections::BTreeMap::new(),
             search_limited: Vec::new(),
         };
-        assert_eq!(admit_ids(&rollup, 3), vec![(1, 0), (2, 1), (11, 0)]);
+        let admitted = admit_ids(&rollup, 3);
+        assert_eq!(admitted.ids, vec![(1, 0), (2, 1), (11, 0)]);
+        assert_eq!(admitted.overflow.dropped, 2);
+        assert_eq!(
+            admitted.overflow.units,
+            vec!["edge-proxy.service", "app.service"]
+        );
+        assert_eq!(admitted.overflow.more_units, 0);
+    }
+
+    #[test]
+    fn admit_ids_reports_exact_overflow_past_cgroup_map_cap() {
+        let cap = netledger_bpf_abi::CGROUP_MAP_CAP as usize;
+        // 5 units x 60 ids = 300 unique ids -> 44 dropped past CGROUP_MAP_CAP (256).
+        let units = (0..5u16)
+            .map(|slot| {
+                let base = u64::from(slot + 1) * 1_000;
+                let cgroup_ids: Vec<u64> = (0..60u64).map(|offset| base + offset).collect();
+                crate::cgroup::UnitRollup {
+                    slot,
+                    unit: format!("svc-{slot}.service"),
+                    generation_id: Some(base),
+                    rel_path: None,
+                    depth: 2,
+                    cgroup_ids,
+                }
+            })
+            .collect();
+        let rollup = CgroupRollup {
+            units,
+            id_to_slot: std::collections::BTreeMap::new(),
+            truncated: std::collections::BTreeMap::new(),
+            search_limited: Vec::new(),
+        };
+        let admitted = admit_ids(&rollup, cap);
+        assert_eq!(admitted.ids.len(), cap);
+        assert_eq!(admitted.overflow.dropped, 300 - cap);
+        // Pass 1 admits all 5 roots (5 ids). Pass 2 admits 59 descendants each for svc-0..=svc-3
+        // (5 + 236 = 241), then 15 descendants of svc-4 (256), dropping the remaining 44 of svc-4.
+        assert_eq!(admitted.overflow.units, vec!["svc-4.service"]);
+        assert_eq!(admitted.overflow.more_units, 0);
+    }
+
+    #[test]
+    fn admit_ids_bounds_overflow_units_and_deduplicates_ids() {
+        let units = (0..12u16)
+            .map(|slot| {
+                let base = u64::from(slot + 1) * 100;
+                // Include a duplicate id (999) across units so duplicates are not double-counted.
+                crate::cgroup::UnitRollup {
+                    slot,
+                    unit: format!("u{slot:02}.service"),
+                    generation_id: Some(base),
+                    rel_path: None,
+                    depth: 2,
+                    cgroup_ids: vec![base, base + 1, 999],
+                }
+            })
+            .collect();
+        let rollup = CgroupRollup {
+            units,
+            id_to_slot: std::collections::BTreeMap::new(),
+            truncated: std::collections::BTreeMap::new(),
+            search_limited: Vec::new(),
+        };
+        // 12 roots + 12 unique descendants + 1 shared id (999) = 25 unique ids total.
+        // Cap = 2 admits only u00 and u01 roots, dropping 23 unique ids across all 12 units.
+        let admitted = admit_ids(&rollup, 2);
+        assert_eq!(admitted.ids, vec![(100, 0), (200, 1)]);
+        assert_eq!(admitted.overflow.dropped, 23);
+        assert_eq!(admitted.overflow.units.len(), MAX_OVERFLOW_UNITS);
+        assert_eq!(admitted.overflow.more_units, 12 - MAX_OVERFLOW_UNITS);
     }
 
     #[test]

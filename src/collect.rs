@@ -8,6 +8,7 @@ mod driver;
 mod flush;
 mod step;
 
+pub(crate) use driver::FsCgroupTree;
 #[cfg(feature = "ebpf")]
 pub(crate) use step::format_error_chain;
 pub use step::{
@@ -26,13 +27,43 @@ use crate::clock::Clock;
 use crate::config::Config;
 use crate::ledger::LedgerStore;
 use crate::source::ProcNetDevSource;
-use driver::{
-    CgroupWatch, FsCgroupTree, Link, Opened, SignalFd, open_enabled, read_ifindex, sync_watches,
-};
+use driver::{CgroupWatch, Link, Opened, SignalFd, open_enabled, read_ifindex, sync_watches};
 use flush::{
-    FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort, flush_with, fresh_health,
-    load_service_rollup, log_attached_rollup_error, search_limited_reason,
+    FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort, flush_with,
+    format_degraded_log, fresh_health, load_service_rollup,
 };
+
+fn format_inotify_fallback_log(err: &dyn std::fmt::Display) -> String {
+    format!("warning: cgroup inotify unavailable ({err}); falling back to periodic rescan")
+}
+
+fn format_degraded_startup_log(reason: &str) -> String {
+    if reason.is_empty() {
+        "warning: service attribution degraded at startup".to_string()
+    } else {
+        format!("warning: service attribution degraded at startup: {reason}")
+    }
+}
+
+fn format_interface_detach_log(iface: &str, old_ifindex: u32, new_ifindex: u32) -> String {
+    if new_ifindex == 0 {
+        format!(
+            "warning: primary interface '{iface}' changed (ifindex {old_ifindex} -> missing); service attribution degraded"
+        )
+    } else {
+        format!(
+            "warning: primary interface '{iface}' changed (ifindex {old_ifindex} -> {new_ifindex}); service attribution degraded"
+        )
+    }
+}
+
+fn format_reattach_recovery_log(iface: &str, reason: &str) -> String {
+    if reason.is_empty() {
+        format!("info: service attribution recovered on '{iface}'")
+    } else {
+        format!("info: service attribution recovered on '{iface}' (warning: {reason})")
+    }
+}
 
 pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), CollectError> {
     let mut caps = LinuxCaps;
@@ -41,7 +72,13 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
 
     let signal = SignalFd::install()?;
     let mut watches = if config.services.enabled {
-        CgroupWatch::open().ok()
+        match CgroupWatch::open() {
+            Ok(watch) => Some(watch),
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "{}", format_inotify_fallback_log(&err));
+                None
+            }
+        }
     } else {
         None
     };
@@ -73,24 +110,25 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
         match open_enabled(config, &startup) {
             Opened::Ready {
                 link: opened,
-                search_limited,
+                reason,
             } => {
                 link = opened;
                 baseline = true;
-                let reason = search_limited_reason(&search_limited);
                 if !reason.is_empty() {
                     let _ = writeln!(io::stderr(), "warning: {reason}");
                 }
                 fresh_health(clock, BpfHealth::Ok, &reason)?
             }
-            Opened::Degraded(reason) => fresh_health(clock, BpfHealth::Degraded, &reason)?,
+            Opened::Degraded(reason) => {
+                let _ = writeln!(io::stderr(), "{}", format_degraded_startup_log(&reason));
+                fresh_health(clock, BpfHealth::Degraded, &reason)?
+            }
         }
     } else {
         fresh_health(clock, BpfHealth::Off, "services disabled")?
     });
     health.persist(&config.general.data_dir);
     if baseline {
-        log_attached_rollup_error(&link, &startup);
         flush_with(
             &env,
             &FsCgroupTree,
@@ -142,34 +180,44 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
         if !tick_due && !rescan_due && !overflow_due {
             continue;
         }
-        if !poll_watches && let Some(watch) = watches.as_mut() {
-            let (_, drained_overflow) = watch.drain_events();
-            overflow_due |= drained_overflow;
+        if !poll_watches {
+            if let Some(watch) = watches.as_mut() {
+                let (_, drained_overflow) = watch.drain_events();
+                overflow_due |= drained_overflow;
+            }
         }
         let prepared = load_service_rollup(config, &FsCgroupTree);
         if let Some(watch) = watches.as_mut() {
             sync_watches(watch, &prepared);
         }
-        log_attached_rollup_error(&link, &prepared);
 
-        if tick_due && let Some(bound) = link.bound_ifindex() {
-            let current = read_ifindex(&config.primary_interface().name);
-            if current != bound {
-                flush_with(
-                    &env,
-                    &FsCgroupTree,
-                    &mut link,
-                    &mut tracked,
-                    &mut pending_zero_slots,
-                    &mut health,
-                    CollectWake::Tick,
-                    RollupInput::Prepared(&prepared),
-                )?;
-                link.shutdown();
-                tracked.clear();
-                pending_zero_slots.clear();
-                let next = fresh_health(clock, BpfHealth::Degraded, "primary interface changed")?;
-                health.update_and_persist(&config.general.data_dir, next);
+        if tick_due {
+            if let Some(bound) = link.bound_ifindex() {
+                let primary_name = &config.primary_interface().name;
+                let current = read_ifindex(primary_name);
+                if current != bound {
+                    flush_with(
+                        &env,
+                        &FsCgroupTree,
+                        &mut link,
+                        &mut tracked,
+                        &mut pending_zero_slots,
+                        &mut health,
+                        CollectWake::Tick,
+                        RollupInput::Prepared(&prepared),
+                    )?;
+                    link.shutdown();
+                    tracked.clear();
+                    pending_zero_slots.clear();
+                    let _ = writeln!(
+                        io::stderr(),
+                        "{}",
+                        format_interface_detach_log(primary_name, bound, current)
+                    );
+                    let next =
+                        fresh_health(clock, BpfHealth::Degraded, "primary interface changed")?;
+                    health.update_and_persist(&config.general.data_dir, next);
+                }
             }
         }
 
@@ -177,16 +225,17 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
             match open_enabled(config, &prepared) {
                 Opened::Ready {
                     link: opened,
-                    search_limited,
+                    reason,
                 } => {
                     link = opened;
                     tracked.clear();
                     pending_zero_slots.clear();
                     baseline = true;
-                    let reason = search_limited_reason(&search_limited);
-                    if !reason.is_empty() {
-                        let _ = writeln!(io::stderr(), "warning: {reason}");
-                    }
+                    let _ = writeln!(
+                        io::stderr(),
+                        "{}",
+                        format_reattach_recovery_log(&config.primary_interface().name, &reason)
+                    );
                     let next = fresh_health(clock, BpfHealth::Ok, &reason)?;
                     health.update_and_persist(&config.general.data_dir, next);
                 }
@@ -194,6 +243,7 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
                     baseline = false;
                     if health.current.bpf != BpfHealth::Degraded || health.current.reason != reason
                     {
+                        let _ = writeln!(io::stderr(), "{}", format_degraded_log(&reason));
                         let next = fresh_health(clock, BpfHealth::Degraded, &reason)?;
                         health.update_and_persist(&config.general.data_dir, next);
                     }
@@ -321,11 +371,12 @@ fn wait_timeout(
     if enabled && next_rescan < deadline {
         deadline = next_rescan;
     }
-    if enabled
-        && let Some(debounce_at) = inotify_deadline
-        && debounce_at < deadline
-    {
-        deadline = debounce_at;
+    if enabled {
+        if let Some(debounce_at) = inotify_deadline {
+            if debounce_at < deadline {
+                deadline = debounce_at;
+            }
+        }
     }
     if deadline <= now {
         return 0;
@@ -425,5 +476,59 @@ mod tests {
         throttle.note_event(true, true);
         assert_eq!(throttle.check_due(t, true, true, false), (false, true));
         assert_eq!(throttle.next_deadline(), None);
+    }
+
+    #[test]
+    fn edge_triggered_lifecycle_stderr_formats_are_single_line_and_clear() {
+        let io_err = io::Error::from_raw_os_error(24);
+        let inotify_line = format_inotify_fallback_log(&io_err);
+        assert!(inotify_line.starts_with("warning: cgroup inotify unavailable ("));
+        assert!(inotify_line.ends_with("); falling back to periodic rescan"));
+        assert!(!inotify_line.contains('\n'));
+
+        let startup_line = format_degraded_startup_log("ebpf feature not compiled");
+        assert_eq!(
+            startup_line,
+            "warning: service attribution degraded at startup: ebpf feature not compiled"
+        );
+        assert_eq!(
+            format_degraded_startup_log(""),
+            "warning: service attribution degraded at startup"
+        );
+
+        let detach_replaced = format_interface_detach_log("eth0", 2, 7);
+        assert_eq!(
+            detach_replaced,
+            "warning: primary interface 'eth0' changed (ifindex 2 -> 7); service attribution degraded"
+        );
+        let detach_missing = format_interface_detach_log("eth0", 2, 0);
+        assert_eq!(
+            detach_missing,
+            "warning: primary interface 'eth0' changed (ifindex 2 -> missing); service attribution degraded"
+        );
+
+        let recovered_clean = format_reattach_recovery_log("eth0", "");
+        assert_eq!(
+            recovered_clean,
+            "info: service attribution recovered on 'eth0'"
+        );
+        let recovered_warn = format_reattach_recovery_log(
+            "eth0",
+            "cgroup map cap (256) exceeded (4 dropped): app.service",
+        );
+        assert_eq!(
+            recovered_warn,
+            "info: service attribution recovered on 'eth0' (warning: cgroup map cap (256) exceeded (4 dropped): app.service)"
+        );
+
+        let degraded_change = format_degraded_log("attach failed: clsact");
+        assert_eq!(
+            degraded_change,
+            "warning: service attribution degraded: attach failed: clsact"
+        );
+        assert_eq!(
+            format_degraded_log(""),
+            "warning: service attribution degraded"
+        );
     }
 }
