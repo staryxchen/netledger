@@ -7,10 +7,11 @@ mod aggregate;
 mod format;
 
 pub use aggregate::{
-    AllStatusEntry, AllStatusReport, ByteCount, DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface,
-    HistoryGranularity, HistoryQuery, HistoryReport, HistoryRow, HistoryServiceRow,
-    MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, MonthStatus, REPORT_SCHEMA_VERSION, ReportError,
-    STALE_THRESHOLD_SECS, ServiceStatusRow, SignedByteCount, StatusReport, UnattributedStatus,
+    AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport, ByteCount,
+    DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface, HistoryGranularity, HistoryQuery,
+    HistoryReport, HistoryRow, HistoryServiceRow, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS,
+    MonthStatus, REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS, ServiceStatusRow,
+    SignedByteCount, StatusReport, UnattributedStatus, build_all_history_with_query,
     build_all_status, build_history, build_history_with_query, build_status, resolve_interface,
 };
 pub use format::{format_local_minute, format_stale_age};
@@ -1998,5 +1999,366 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn merged_status_sums_counters_propagates_missing_uses_latest_cursor_and_skips_services() {
+        let dir = temp_dir("merged-status");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let dec1 = Date::constant(2026, 12, 1);
+        let dec4 = Date::constant(2026, 12, 4);
+
+        let mut b1 = DayBucket::new(dec1);
+        b1.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 2_000),
+        );
+        b1.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(300, 400),
+        );
+
+        let mut b4 = DayBucket::new(dec4);
+        b4.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(2_000, 4_000),
+        );
+        b4.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(1_000, 1_000),
+        );
+        b4.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(500, 500),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 3;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(b4);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 2,
+                boot_time_ns: 100,
+                wall_time: "2026-12-04T06:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        state.cursors.interfaces.insert(
+            "wg0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 3,
+                boot_time_ns: 200,
+                wall_time: "2026-12-04T12:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: true,
+            },
+        );
+        store
+            .commit(&lock, &BTreeMap::from([(dec1, b1)]), &state)
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let merged = build_status(&cfg, Some("eth0+wg0"), now, &store).unwrap();
+        assert_eq!(merged.interface, "eth0+wg0");
+        assert!(merged.missing);
+        assert_eq!(merged.today.rx_bytes, 3_000);
+        assert_eq!(merged.today.tx_bytes, 5_000);
+        assert_eq!(merged.today.total_bytes, 8_000);
+        // Latest cursor is 12:00Z (half of UTC day) -> estimated today = 16_000 (not 32_000 from 06:00Z).
+        assert_eq!(merged.today.estimated_bytes, Some(16_000));
+        assert_eq!(merged.month.rx_bytes, 4_300);
+        assert_eq!(merged.month.tx_bytes, 7_400);
+        assert_eq!(merged.month.total_bytes, 11_700);
+        // Service attribution is restricted to single primary interface only.
+        assert!(merged.services.is_none());
+        assert!(merged.unattributed.is_none());
+        assert!(merged.collect_health.is_none());
+
+        // Exact match takes precedence over '+' splitting when an interface name contains '+'.
+        let literal_dir = temp_dir("literal-plus");
+        let literal_cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0+wg0"
+            primary = true
+
+            [[interfaces]]
+            name = "eth0"
+            primary = false
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [services]
+            enabled = true
+            units = ["app.service"]
+            "#,
+            literal_dir.display()
+        ))
+        .unwrap();
+        let literal_store = LedgerStore::new(&literal_dir);
+        let lock = literal_store.lock_exclusive().unwrap();
+        let mut lb = DayBucket::new(dec4);
+        lb.add_traffic(
+            &EntityKey::Interface("eth0+wg0".to_string()),
+            TrafficBytes::new(900, 100),
+        );
+        lb.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(5_000, 5_000),
+        );
+        lb.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(400, 50),
+        );
+        let mut lstate = CurrentState::empty();
+        lstate.seq = 1;
+        lstate.active_day = Some(lb);
+        literal_store
+            .commit(&lock, &BTreeMap::new(), &lstate)
+            .unwrap();
+        drop(lock);
+
+        let literal_report =
+            build_status(&literal_cfg, Some("eth0+wg0"), now, &literal_store).unwrap();
+        assert_eq!(literal_report.interface, "eth0+wg0");
+        assert_eq!(literal_report.today.rx_bytes, 900);
+        assert_eq!(literal_report.today.tx_bytes, 100);
+        // Matched as single primary interface, so service reconciliation stays enabled.
+        assert!(literal_report.services.is_some());
+
+        // Invalid merged interface expressions are rejected clearly.
+        for bad in ["+", "+eth0", "eth0+", "eth0++wg0"] {
+            let err = build_status(&cfg, Some(bad), now, &store).unwrap_err();
+            assert!(err.to_string().contains("empty interface name"), "{err}");
+        }
+        let dup_err = build_status(&cfg, Some("eth0+eth0"), now, &store).unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate interface"));
+        let unknown_err = build_status(&cfg, Some("eth0+eth9"), now, &store).unwrap_err();
+        assert!(unknown_err.to_string().contains("not configured"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&literal_dir);
+    }
+
+    #[test]
+    fn merged_history_and_all_history_aggregate_daily_monthly_and_range_queries() {
+        let dir = temp_dir("merged-all-history");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [services]
+            enabled = true
+            units = ["app.service"]
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let d_nov = Date::constant(2025, 11, 20);
+        let d_dec1 = Date::constant(2025, 12, 30);
+        let d_dec2 = Date::constant(2025, 12, 31);
+        let d_jan = Date::constant(2026, 1, 2);
+
+        let mut b_nov = DayBucket::new(d_nov);
+        b_nov.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(100, 200),
+        );
+
+        let mut b_dec1 = DayBucket::new(d_dec1);
+        b_dec1.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(300, 400),
+        );
+        b_dec1.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(50, 60),
+        );
+
+        // Day with only wg0 data (no eth0).
+        let mut b_dec2 = DayBucket::new(d_dec2);
+        b_dec2.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(500, 600),
+        );
+
+        let mut b_jan = DayBucket::new(d_jan);
+        b_jan.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(700, 800),
+        );
+        b_jan.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(100, 200),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-01-02T12:00:00Z".to_string());
+        state.active_day = Some(b_jan);
+        store
+            .commit(
+                &lock,
+                &BTreeMap::from([(d_nov, b_nov), (d_dec1, b_dec1), (d_dec2, b_dec2)]),
+                &state,
+            )
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-01-02T12:00:00Z".parse().unwrap();
+
+        // 1. Merged daily history sums overlapping days and includes single-NIC days.
+        let merged_daily = build_history(
+            &cfg,
+            Some("eth0+wg0"),
+            HistoryGranularity::Daily,
+            7,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert_eq!(merged_daily.interface, "eth0+wg0");
+        assert_eq!(merged_daily.rows.len(), 3);
+        assert_eq!(merged_daily.rows[0].period, "2025-12-30");
+        assert_eq!(merged_daily.rows[0].rx_bytes, 350);
+        assert_eq!(merged_daily.rows[0].tx_bytes, 460);
+        assert_eq!(merged_daily.rows[1].period, "2025-12-31");
+        assert_eq!(merged_daily.rows[1].rx_bytes, 500);
+        assert_eq!(merged_daily.rows[1].tx_bytes, 600);
+        assert_eq!(merged_daily.rows[2].period, "2026-01-02");
+        assert_eq!(merged_daily.rows[2].rx_bytes, 800);
+        assert_eq!(merged_daily.rows[2].tx_bytes, 1_000);
+        assert_eq!(merged_daily.total.rx_bytes, 1_650);
+        assert_eq!(merged_daily.total.tx_bytes, 2_060);
+
+        // 2. Merged monthly history sums both interfaces across months.
+        let merged_monthly = build_history(
+            &cfg,
+            Some("eth0+wg0"),
+            HistoryGranularity::Monthly,
+            3,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert_eq!(merged_monthly.rows.len(), 3);
+        assert_eq!(merged_monthly.rows[0].period, "2025-11");
+        assert_eq!(merged_monthly.rows[0].total_bytes, 300);
+        assert_eq!(merged_monthly.rows[1].period, "2025-12");
+        assert_eq!(merged_monthly.rows[1].rx_bytes, 850);
+        assert_eq!(merged_monthly.rows[1].tx_bytes, 1_060);
+        assert_eq!(merged_monthly.rows[2].period, "2026-01");
+        assert_eq!(merged_monthly.rows[2].total_bytes, 1_800);
+
+        // 3. Merged history rejects --by-service.
+        let err = build_history(
+            &cfg,
+            Some("eth0+wg0"),
+            HistoryGranularity::Daily,
+            7,
+            now,
+            &store,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("primary interface 'eth0'"));
+
+        // 4. All-interface history preserves config order (wg0 then eth0), renders blank-line-separated
+        //    blocks with [primary] marker, and serializes clean JSON with schema_version = 1.
+        let all_daily = build_all_history_with_query(
+            &cfg,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: 7,
+                begin: None,
+                end: None,
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(all_daily.interfaces.len(), 2);
+        assert_eq!(all_daily.interfaces[0].interface, "wg0");
+        assert!(!all_daily.interfaces[0].primary);
+        assert_eq!(all_daily.interfaces[0].rows.len(), 3);
+        assert_eq!(all_daily.interfaces[0].total.total_bytes, 1_510);
+        assert_eq!(all_daily.interfaces[1].interface, "eth0");
+        assert!(all_daily.interfaces[1].primary);
+        assert_eq!(all_daily.interfaces[1].rows.len(), 2);
+        assert_eq!(all_daily.interfaces[1].total.total_bytes, 2_200);
+
+        let table = all_daily.render_table();
+        let wg0_pos = table
+            .find("wg0 daily 2025-12-27..2026-01-02 (UTC)\n")
+            .unwrap();
+        let eth0_pos = table
+            .find("\n\neth0 [primary] daily 2025-12-27..2026-01-02 (UTC)\n")
+            .unwrap();
+        assert!(wg0_pos < eth0_pos, "{table}");
+
+        let json: serde_json::Value = serde_json::from_str(&all_daily.render_json()).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["timezone"], "UTC");
+        assert_eq!(json["granularity"], "daily");
+        assert_eq!(json["window_start"], "2025-12-27");
+        assert_eq!(json["window_end"], "2026-01-02");
+        assert_eq!(json["stale"], false);
+        assert_eq!(json["interfaces"][0]["interface"], "wg0");
+        assert_eq!(json["interfaces"][0]["primary"], false);
+        assert_eq!(json["interfaces"][1]["interface"], "eth0");
+        assert_eq!(json["interfaces"][1]["primary"], true);
+
+        // 5. All-interface history rejects by_service = true in library API.
+        let err_all_svc = build_all_history_with_query(
+            &cfg,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: 7,
+                begin: None,
+                end: None,
+                top: None,
+                by_service: true,
+            },
+            now,
+            &store,
+        )
+        .unwrap_err();
+        assert!(err_all_svc.to_string().contains("--by-service"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
