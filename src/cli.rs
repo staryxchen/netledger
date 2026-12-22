@@ -15,8 +15,8 @@ use crate::live::{
 };
 use crate::report::{
     DEFAULT_HISTORY_DAYS, HistoryGranularity, HistoryQuery, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS,
-    build_all_status, build_history_with_query, build_status, format_local_minute,
-    resolve_interface,
+    build_all_history_with_query, build_all_status, build_history_with_query, build_status,
+    format_local_minute, resolve_interface,
 };
 use crate::sampler::sample_once;
 use crate::source::{CounterSource, EntityKey, ProcNetDevSource};
@@ -91,6 +91,7 @@ pub enum Command {
     History {
         config_path: PathBuf,
         interface: Option<String>,
+        all: bool,
         granularity: HistoryGranularity,
         limit: u32,
         begin: Option<Date>,
@@ -131,8 +132,8 @@ pub fn usage_text() -> &'static str {
      \n\
      OPTIONS:\n\
      \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
-     \x20   -i, --interface <NAME>   Target interface (for init/status/history/live)\n\
-     \x20   --all                    Show all configured interfaces (for status)\n\
+     \x20   -i, --interface <NAME>   Target interface (for init/status/history/live; status/history accept iface1+iface2)\n\
+     \x20   --all                    Show all configured interfaces (for status/history)\n\
      \x20   --write                  Write generated config to target path (for init)\n\
      \x20   --force                  Overwrite existing config file (for init, requires --write)\n\
      \x20   --timezone <IANA>        Override detected IANA timezone (for init)\n\
@@ -199,7 +200,7 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \n\
              OPTIONS:\n\
              \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
-             \x20   -i, --interface <NAME>   Target configured interface\n\
+             \x20   -i, --interface <NAME>   Target configured interface (supports iface1+iface2 merge)\n\
              \x20   --all                    Show all configured interfaces (cannot be combined with -i/--interface)\n\
              \x20   --compact                Single-line summary output\n\
              \x20   --json                   Emit JSON output (cannot be combined with --compact)\n\
@@ -213,7 +214,8 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \n\
              OPTIONS:\n\
              \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
-             \x20   -i, --interface <NAME>   Target configured interface\n\
+             \x20   -i, --interface <NAME>   Target configured interface (supports iface1+iface2 merge)\n\
+             \x20   --all                    Show all configured interfaces (cannot be combined with -i/--interface or --by-service)\n\
              \x20   --days <N>               Show last N days (1..=3650, default: 7)\n\
              \x20   --months <N>             Show last N months (1..=120, cannot be combined with --days)\n\
              \x20   --begin <YYYY-MM-DD>     Start date for history (inclusive)\n\
@@ -663,17 +665,17 @@ where
             }
         }
         Some("history") => {
-            if all
-                || has_init_only_opt
-                || interval.is_some()
-                || duration.is_some()
-                || compact
-                || quiet
-            {
+            if has_init_only_opt || interval.is_some() || duration.is_some() || compact || quiet {
                 return Err(
-                    "'history' only accepts '-c/--config', '-i/--interface', '--days', '--months', '--begin', '--end', '--top', '--by-service', and '--json'"
+                    "'history' only accepts '-c/--config', '-i/--interface', '--all', '--days', '--months', '--begin', '--end', '--top', '--by-service', and '--json'"
                         .to_string(),
                 );
+            }
+            if all && interface.is_some() {
+                return Err("'--all' and '-i/--interface' cannot be used together".to_string());
+            }
+            if all && by_service {
+                return Err("'--all' and '--by-service' cannot be used together".to_string());
             }
             if (days.is_some() || months.is_some()) && has_range_or_top {
                 return Err(
@@ -699,6 +701,7 @@ where
             Command::History {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 interface,
+                all,
                 granularity,
                 limit,
                 begin,
@@ -1017,6 +1020,7 @@ where
         Command::History {
             config_path,
             interface,
+            all,
             granularity,
             limit,
             begin,
@@ -1040,31 +1044,49 @@ where
                 }
             };
             let store = LedgerStore::new(&cfg.general.data_dir);
-            match build_history_with_query(
-                &cfg,
-                interface.as_deref(),
-                HistoryQuery {
-                    granularity,
-                    limit,
-                    begin,
-                    end,
-                    top,
-                    by_service,
-                },
-                snap.wall_time,
-                &store,
-            ) {
-                Ok(report) => {
-                    if json {
-                        let _ = writeln!(out, "{}", report.render_json());
-                    } else {
-                        let _ = out.write_all(report.render_table().as_bytes());
+            let query = HistoryQuery {
+                granularity,
+                limit,
+                begin,
+                end,
+                top,
+                by_service,
+            };
+            if all {
+                match build_all_history_with_query(&cfg, query, snap.wall_time, &store) {
+                    Ok(report) => {
+                        if json {
+                            let _ = writeln!(out, "{}", report.render_json());
+                        } else {
+                            let _ = out.write_all(report.render_table().as_bytes());
+                        }
+                        0
                     }
-                    0
+                    Err(e) => {
+                        let _ = writeln!(err, "error: {e}");
+                        1
+                    }
                 }
-                Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
-                    1
+            } else {
+                match build_history_with_query(
+                    &cfg,
+                    interface.as_deref(),
+                    query,
+                    snap.wall_time,
+                    &store,
+                ) {
+                    Ok(report) => {
+                        if json {
+                            let _ = writeln!(out, "{}", report.render_json());
+                        } else {
+                            let _ = out.write_all(report.render_table().as_bytes());
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "error: {e}");
+                        1
+                    }
                 }
             }
         }
@@ -1561,6 +1583,7 @@ mod tests {
             Command::History {
                 config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
                 interface: Some("wg0".to_string()),
+                all: false,
                 granularity: HistoryGranularity::Monthly,
                 limit: 6,
                 begin: None,
@@ -1571,10 +1594,51 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(["history", "--all", "--days", "14", "--json"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                all: true,
+                granularity: HistoryGranularity::Daily,
+                limit: 14,
+                begin: None,
+                end: None,
+                top: None,
+                json: true,
+                by_service: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["status", "-i", "eth0+wg0"]).unwrap(),
+            Command::Status {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: Some("eth0+wg0".to_string()),
+                all: false,
+                compact: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["history", "-i", "eth0+wg0", "--months", "3"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: Some("eth0+wg0".to_string()),
+                all: false,
+                granularity: HistoryGranularity::Monthly,
+                limit: 3,
+                begin: None,
+                end: None,
+                top: None,
+                json: false,
+                by_service: false,
+            }
+        );
+        assert_eq!(
             parse_args(["history", "--by-service", "--days", "30"]).unwrap(),
             Command::History {
                 config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
                 interface: None,
+                all: false,
                 granularity: HistoryGranularity::Daily,
                 limit: 30,
                 begin: None,
@@ -1589,6 +1653,7 @@ mod tests {
             Command::History {
                 config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
                 interface: None,
+                all: false,
                 granularity: HistoryGranularity::Daily,
                 limit: DEFAULT_HISTORY_DAYS,
                 begin: None,
@@ -1613,6 +1678,7 @@ mod tests {
             Command::History {
                 config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
                 interface: None,
+                all: false,
                 granularity: HistoryGranularity::Daily,
                 limit: DEFAULT_HISTORY_DAYS,
                 begin: Some(Date::constant(2026, 1, 1)),
@@ -1627,6 +1693,7 @@ mod tests {
             Command::History {
                 config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
                 interface: None,
+                all: false,
                 granularity: HistoryGranularity::Daily,
                 limit: DEFAULT_HISTORY_DAYS,
                 begin: Some(Date::constant(2026, 2, 1)),
@@ -1641,6 +1708,7 @@ mod tests {
             Command::History {
                 config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
                 interface: None,
+                all: false,
                 granularity: HistoryGranularity::Daily,
                 limit: DEFAULT_HISTORY_DAYS,
                 begin: None,
@@ -1709,7 +1777,9 @@ mod tests {
             vec!["status", "--all", "--compact", "--json"],
             vec!["status", "--days", "5"],
             vec!["status", "--by-service"],
-            vec!["history", "--all"],
+            vec!["history", "--all", "-i", "eth0"],
+            vec!["history", "--all", "--interface=wg0"],
+            vec!["history", "--all", "--by-service"],
             vec!["check-config", "--all"],
             vec!["sample", "--all"],
             vec!["collect", "--all"],
@@ -2981,6 +3051,218 @@ mod tests {
         );
         assert!(out.is_empty());
         assert!(String::from_utf8(err).unwrap().contains("not configured"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_and_history_cli_support_merged_queries_and_history_all() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "netledger-cli-merged-all-{}-{nanos}",
+            std::process::id()
+        ));
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\nprimary = true\n\n[[interfaces]]\nname = \"wg0\"\nprimary = false\n\n[services]\nenabled = true\nunits = [\"app.service\"]\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let store = LedgerStore::new(&data_dir);
+        let lock = store.lock_exclusive().unwrap();
+        let d1 = Date::constant(2026, 12, 1);
+        let d4 = Date::constant(2026, 12, 4);
+
+        let mut b1 = crate::ledger::DayBucket::new(d1);
+        b1.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            crate::source::TrafficBytes::new(1_000, 2_000),
+        );
+        b1.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            crate::source::TrafficBytes::new(300, 400),
+        );
+
+        let mut b4 = crate::ledger::DayBucket::new(d4);
+        b4.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            crate::source::TrafficBytes::new(2_000, 3_000),
+        );
+        b4.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            crate::source::TrafficBytes::new(500, 600),
+        );
+        b4.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            crate::source::TrafficBytes::new(400, 500),
+        );
+
+        let mut state = crate::ledger::CurrentState::empty();
+        state.seq = 2;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(b4);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            crate::ledger::EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 2,
+                boot_time_ns: 100,
+                wall_time: "2026-12-04T06:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        state.cursors.interfaces.insert(
+            "wg0".to_string(),
+            crate::ledger::EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 3,
+                boot_time_ns: 200,
+                wall_time: "2026-12-04T12:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: true,
+            },
+        );
+        store
+            .commit(&lock, &std::collections::BTreeMap::from([(d1, b1)]), &state)
+            .unwrap();
+        drop(lock);
+
+        let rt = MockRuntime::new("2026-12-04T12:00:00Z", 1_000, vec![]);
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+
+        // 1. status -i eth0+wg0 --json
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "-i", "eth0+wg0", "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let status_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(status_json["interface"], "eth0+wg0");
+        assert_eq!(status_json["missing"], true);
+        assert_eq!(status_json["today"]["rx_bytes"], 2_500);
+        assert_eq!(status_json["today"]["tx_bytes"], 3_600);
+        assert_eq!(status_json["month"]["rx_bytes"], 3_800);
+        assert_eq!(status_json["month"]["tx_bytes"], 6_000);
+        assert!(status_json.get("services").is_none());
+
+        // 2. history -i eth0+wg0 --json
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["history", "-c", &cfg_str, "-i", "eth0+wg0", "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let hist_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(hist_json["interface"], "eth0+wg0");
+        assert_eq!(hist_json["total"]["rx_bytes"], 3_800);
+        assert_eq!(hist_json["total"]["tx_bytes"], 6_000);
+        assert_eq!(hist_json["rows"].as_array().unwrap().len(), 2);
+
+        // 3. history -i eth0+wg0 --by-service fails with exit code 1
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["history", "-c", &cfg_str, "-i", "eth0+wg0", "--by-service"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            1
+        );
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("primary interface 'eth0'")
+        );
+
+        // 4. history --all (table)
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["history", "-c", &cfg_str, "--all"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let table = String::from_utf8(out).unwrap();
+        let eth0_pos = table.find("eth0 [primary] daily ").unwrap();
+        let wg0_pos = table.find("\n\nwg0 daily ").unwrap();
+        assert!(eth0_pos < wg0_pos, "{table}");
+
+        // 5. history --all --json
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                [
+                    "history", "-c", &cfg_str, "--all", "--months", "2", "--json"
+                ],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let all_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(all_json["schema_version"], 1);
+        assert_eq!(all_json["granularity"], "monthly");
+        let ifaces = all_json["interfaces"].as_array().unwrap();
+        assert_eq!(ifaces.len(), 2);
+        assert_eq!(ifaces[0]["interface"], "eth0");
+        assert_eq!(ifaces[0]["primary"], true);
+        assert_eq!(ifaces[0]["total"]["total_bytes"], 8_000);
+        assert_eq!(ifaces[1]["interface"], "wg0");
+        assert_eq!(ifaces[1]["primary"], false);
+        assert_eq!(ifaces[1]["total"]["total_bytes"], 1_800);
+
+        // 6. Invalid merged queries fail with exit code 1
+        for bad in ["eth0+eth0", "eth0+", "+wg0", "eth0+eth9"] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(
+                run(
+                    ["status", "-c", &cfg_str, "-i", bad],
+                    &rt,
+                    &mut out,
+                    &mut err
+                ),
+                1
+            );
+            assert!(out.is_empty());
+            assert!(String::from_utf8(err).unwrap().contains("error:"));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

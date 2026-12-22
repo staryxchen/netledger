@@ -115,6 +115,7 @@ netledger collect --quiet
 ```sh
 netledger status
 netledger status -i wg0
+netledger status -i eth0+wg0
 netledger status --all
 netledger status --all --compact
 netledger status --all --json
@@ -123,6 +124,8 @@ netledger status --json
 ```
 
 默认是按列对齐的文本，风格接近 `vnstat`。`estimated` 取这块网卡最后一次观测的时刻，按当天或当月已经过的秒数，把当前累计流量线性推算到期末。下面例子的观测时刻是 2026-12-04 15:45:00（`Asia/Shanghai`）。屏幕上的时间只写到分钟。`--compact` 里的 `avg` 是把本月到目前为止的字节摊到一天。
+
+`-i`/`--interface` 支持用 `+` 合并查询多块已配置网卡（例如 `-i eth0+wg0`），会将所选网卡的今日与本月流量累加输出。解析时会先按精确名称匹配已配置网卡（以兼容名称本身包含 `+` 的网卡），再按 `+` 拆分并拒绝空分段、重复网卡或未配置网卡（退出码 1）。合并查询中，只要任一所选网卡当前缺失就会标记 `missing = true`，线性估算以所选网卡中最新的游标时刻为锚点，且不展示服务核对段（服务归属仍仅限单个主网卡）。
 
 加上 `--all` 时，按配置文件里的顺序一次列出所有已配置网卡，并在主网卡标题后标出 `[primary]`，各网卡共用列宽且保留缺失网卡提示。`--all --compact` 为每块网卡输出一行紧凑摘要；`--all --json` 输出带 `schema_version`（1）、`timezone`、`updated_at`、`anomalies`、`stale`（以及过期时的 `stale_age_seconds`）和 `interfaces` 数组的 JSON 对象，全局 `anomalies` 只出现在顶层而不在各网卡条目里重复。开启服务统计时，`--all` 只在主网卡条目里展示服务核对和 `collect_health`，次要网卡省略服务段。`--all` 不能和 `-i`/`--interface` 同时使用（退出码 2）。
 
@@ -168,6 +171,9 @@ services (primary eth0):
 
 ```sh
 netledger history                  # 默认最近 7 个自然日
+netledger history -i eth0+wg0
+netledger history --all
+netledger history --all --months 6 --json
 netledger history --days 30
 netledger history --months 6
 netledger history --months 6 --json
@@ -177,6 +183,10 @@ netledger history --top 10 --by-service --json
 netledger history --by-service
 netledger history --days 30 --by-service --json
 ```
+
+`-i`/`--interface` 同样支持用 `+` 合并查询多块已配置网卡（例如 `-i eth0+wg0`），按日或按月累加所选网卡流量，可与 `--days`、`--months`、`--begin`、`--end`、`--top`、`--json` 组合，但不能搭配 `--by-service`（退出码 1）。
+
+加上 `--all` 时，按配置文件里的顺序一次读取数据文件并输出所有已配置网卡的历史表格（主网卡标题标出 `[primary]`，各网卡区块之间以空行分隔）；`--all --json` 输出包含 `schema_version`（1）、`timezone`、`granularity`、窗口字段、`stale`（以及过期时的 `stale_age_seconds`）和 `interfaces` 数组的 JSON 对象。`--all` 可与 `--days`、`--months`、`--begin`、`--end`、`--top`、`--json` 组合，但不能与 `-i`/`--interface` 或 `--by-service` 同时使用（退出码 2）。
 
 `--begin <YYYY-MM-DD>`、`--end <YYYY-MM-DD>` 和 `--top <N>` 用于按日历史的时间区间筛选和峰值排行，仅适用于按日统计，不能与 `--days` 或 `--months` 组合使用（混用时退出码为 2）：
 

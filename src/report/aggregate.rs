@@ -235,6 +235,47 @@ pub struct HistoryReport {
     pub collect_health: Option<HealthSurface>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AllHistoryEntry {
+    pub interface: String,
+    pub primary: bool,
+    pub limit: u32,
+    pub total: ByteCount,
+    pub rows: Vec<HistoryRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AllHistoryReport {
+    pub schema_version: u32,
+    pub timezone: String,
+    pub granularity: HistoryGranularity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_end: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub begin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top: Option<u32>,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_age_seconds: Option<u64>,
+    pub interfaces: Vec<AllHistoryEntry>,
+}
+
+struct InterfaceSelection<'a> {
+    label: String,
+    interfaces: Vec<&'a str>,
+}
+
+impl InterfaceSelection<'_> {
+    fn is_single_primary(&self, config: &Config) -> bool {
+        self.interfaces.len() == 1 && self.interfaces[0] == config.primary_interface().name
+    }
+}
+
 pub fn resolve_interface<'a>(
     config: &'a Config,
     requested: Option<&str>,
@@ -256,13 +297,69 @@ pub fn resolve_interface<'a>(
     }
 }
 
+fn resolve_interfaces<'a>(
+    config: &'a Config,
+    requested: Option<&str>,
+) -> Result<InterfaceSelection<'a>, ReportError> {
+    let Some(raw) = requested else {
+        let primary = config.primary_interface().name.as_str();
+        return Ok(InterfaceSelection {
+            label: primary.to_string(),
+            interfaces: vec![primary],
+        });
+    };
+
+    if let Some(iface) = config.interfaces.iter().find(|iface| iface.name == raw) {
+        return Ok(InterfaceSelection {
+            label: iface.name.clone(),
+            interfaces: vec![iface.name.as_str()],
+        });
+    }
+
+    if !raw.contains('+') {
+        let configured: Vec<&str> = config.interfaces.iter().map(|i| i.name.as_str()).collect();
+        return Err(ReportError::new(format!(
+            "interface '{raw}' is not configured (configured: {})",
+            configured.join(", ")
+        )));
+    }
+
+    let mut resolved = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in raw.split('+') {
+        if part.is_empty() {
+            return Err(ReportError::new(format!(
+                "invalid merged interface query '{raw}': empty interface name"
+            )));
+        }
+        let Some(iface) = config.interfaces.iter().find(|iface| iface.name == part) else {
+            let configured: Vec<&str> = config.interfaces.iter().map(|i| i.name.as_str()).collect();
+            return Err(ReportError::new(format!(
+                "interface '{part}' is not configured (configured: {})",
+                configured.join(", ")
+            )));
+        };
+        if !seen.insert(iface.name.as_str()) {
+            return Err(ReportError::new(format!(
+                "duplicate interface '{part}' in '{raw}'"
+            )));
+        }
+        resolved.push(iface.name.as_str());
+    }
+
+    Ok(InterfaceSelection {
+        label: raw.to_string(),
+        interfaces: resolved,
+    })
+}
+
 pub fn build_status(
     config: &Config,
     requested_iface: Option<&str>,
     now_ts: Timestamp,
     store: &LedgerStore,
 ) -> Result<StatusReport, ReportError> {
-    let iface = resolve_interface(config, requested_iface)?;
+    let selection = resolve_interfaces(config, requested_iface)?;
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz.clone()).date();
 
@@ -277,7 +374,8 @@ pub fn build_status(
 
     build_status_from_snapshot(
         config,
-        iface,
+        &selection.label,
+        &selection.interfaces,
         today,
         &tz,
         &snapshot,
@@ -307,9 +405,11 @@ pub fn build_all_status(
 
     let mut interfaces = Vec::with_capacity(config.interfaces.len());
     for iface in &config.interfaces {
+        let single = [iface.name.as_str()];
         let status = build_status_from_snapshot(
             config,
             &iface.name,
+            &single,
             today,
             &tz,
             &snapshot,
@@ -339,26 +439,30 @@ pub fn build_all_status(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_status_from_snapshot(
     config: &Config,
-    iface: &str,
+    label: &str,
+    ifaces: &[&str],
     today: Date,
     tz: &TimeZone,
     snapshot: &crate::ledger::RangeSnapshot,
     stale: bool,
     stale_age_seconds: Option<u64>,
 ) -> Result<StatusReport, ReportError> {
-    let show_services = service_view(config, iface);
+    let show_services = service_view(config, ifaces);
 
     let mut today_bytes = TrafficBytes::ZERO;
     let mut month_bytes = TrafficBytes::ZERO;
     let mut today_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
     let mut month_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
     for (date, bucket) in &snapshot.days {
-        if let Some(bytes) = bucket.interfaces.get(iface) {
-            month_bytes.add_assign(*bytes);
-            if *date == today {
-                today_bytes.add_assign(*bytes);
+        for iface in ifaces {
+            if let Some(bytes) = bucket.interfaces.get(*iface) {
+                month_bytes.add_assign(*bytes);
+                if *date == today {
+                    today_bytes.add_assign(*bytes);
+                }
             }
         }
         if show_services {
@@ -371,15 +475,26 @@ fn build_status_from_snapshot(
 
     let (updated_at, missing, anomalies, obs_ts) = match &snapshot.state {
         Some(state) => {
-            let cursor = state.cursors.interfaces.get(iface);
-            let obs_ts = match cursor {
-                Some(c) => Some(c.wall_time.parse::<Timestamp>().map_err(|err| {
-                    ReportError::new(format!("invalid cursor wall_time '{}': {err}", c.wall_time))
-                })?),
-                None => None,
-            };
-            let is_missing =
-                state.missing_interfaces.contains(iface) || cursor.is_some_and(|c| c.missing);
+            let mut is_missing = false;
+            let mut obs_ts: Option<Timestamp> = None;
+            for iface in ifaces {
+                let cursor = state.cursors.interfaces.get(*iface);
+                if let Some(c) = cursor {
+                    let ts = c.wall_time.parse::<Timestamp>().map_err(|err| {
+                        ReportError::new(format!(
+                            "invalid cursor wall_time '{}': {err}",
+                            c.wall_time
+                        ))
+                    })?;
+                    obs_ts = Some(match obs_ts {
+                        Some(prev) => prev.max(ts),
+                        None => ts,
+                    });
+                }
+                if state.missing_interfaces.contains(*iface) || cursor.is_some_and(|c| c.missing) {
+                    is_missing = true;
+                }
+            }
             (
                 state.updated_at.clone(),
                 is_missing,
@@ -423,7 +538,7 @@ fn build_status_from_snapshot(
 
     Ok(StatusReport {
         schema_version: REPORT_SCHEMA_VERSION,
-        interface: iface.to_string(),
+        interface: label.to_string(),
         timezone: config.general.timezone.clone(),
         updated_at,
         missing,
@@ -478,32 +593,24 @@ pub fn build_history(
     )
 }
 
-pub fn build_history_with_query(
+struct HistoryWindowSnapshot {
+    window_start: Option<String>,
+    window_end: Option<String>,
+    snapshot: crate::ledger::RangeSnapshot,
+    has_range_or_top: bool,
+}
+
+fn load_history_snapshot(
     config: &Config,
-    requested_iface: Option<&str>,
     query: HistoryQuery,
     now_ts: Timestamp,
     store: &LedgerStore,
-) -> Result<HistoryReport, ReportError> {
-    let by_service = query.by_service;
-    if by_service && !config.services.enabled {
-        return Err(ReportError::new(
-            "service attribution is disabled (set [services] enabled = true in config to enable it)",
-        ));
-    }
-    let iface = resolve_interface(config, requested_iface)?.to_string();
-    if by_service && iface != config.primary_interface().name {
-        return Err(ReportError::new(format!(
-            "service reconciliation is only available for the primary interface '{}'",
-            config.primary_interface().name
-        )));
-    }
+) -> Result<HistoryWindowSnapshot, ReportError> {
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz).date();
-    let configured = config.services.units.as_slice();
     let has_range_or_top = query.begin.is_some() || query.end.is_some() || query.top.is_some();
 
-    let (window_start, window_end, rows, state, report_limit) = if has_range_or_top {
+    if has_range_or_top {
         if query.granularity != HistoryGranularity::Daily {
             return Err(ReportError::new(
                 "--begin, --end, and --top are only supported for daily history",
@@ -546,26 +653,18 @@ pub fn build_history_with_query(
                 _ => store.read_range_with_state(effective_end, effective_end)?,
             },
         };
-
-        let mut out = collect_daily_rows(snapshot.days, &iface, configured, by_service)?;
-        if let Some(top) = query.top {
-            out.sort_by(|a, b| {
-                b.total_bytes
-                    .cmp(&a.total_bytes)
-                    .then_with(|| b.period.cmp(&a.period))
-            });
-            out.truncate(top as usize);
-        }
-        let report_limit = query
-            .top
-            .unwrap_or_else(|| u32::try_from(out.len()).unwrap_or(u32::MAX));
         let (window_start, window_end) = match (query.begin, query.end) {
             (Some(begin), Some(end)) => (Some(begin.to_string()), Some(end.to_string())),
             (Some(begin), None) => (Some(begin.to_string()), Some(effective_end.to_string())),
             (None, Some(end)) => (None, Some(end.to_string())),
             (None, None) => (None, None),
         };
-        (window_start, window_end, out, snapshot.state, report_limit)
+        Ok(HistoryWindowSnapshot {
+            window_start,
+            window_end,
+            snapshot,
+            has_range_or_top: true,
+        })
     } else {
         match query.granularity {
             HistoryGranularity::Daily => {
@@ -579,14 +678,12 @@ pub fn build_history_with_query(
                     .checked_sub(span)
                     .map_err(|err| ReportError::new(format!("invalid day window: {err}")))?;
                 let snapshot = store.read_range_with_state(start, today)?;
-                let out = collect_daily_rows(snapshot.days, &iface, configured, by_service)?;
-                (
-                    Some(start.to_string()),
-                    Some(today.to_string()),
-                    out,
-                    snapshot.state,
-                    query.limit,
-                )
+                Ok(HistoryWindowSnapshot {
+                    window_start: Some(start.to_string()),
+                    window_end: Some(today.to_string()),
+                    snapshot,
+                    has_range_or_top: false,
+                })
             }
             HistoryGranularity::Monthly => {
                 if query.limit == 0 || query.limit > MAX_HISTORY_MONTHS {
@@ -596,61 +693,48 @@ pub fn build_history_with_query(
                 }
                 let start = subtract_months_to_first(today, query.limit - 1)?;
                 let snapshot = store.read_range_with_state(start, today)?;
-                let mut by_month: BTreeMap<(i16, i8), TrafficBytes> = BTreeMap::new();
-                let mut by_month_services: BTreeMap<(i16, i8), BTreeMap<String, TrafficBytes>> =
-                    BTreeMap::new();
-                for (date, bucket) in snapshot.days {
-                    let key = (date.year(), date.month());
-                    if let Some(bytes) = bucket.interfaces.get(&iface) {
-                        by_month.entry(key).or_default().add_assign(*bytes);
-                    }
-                    if by_service && !bucket.services.is_empty() {
-                        add_service_map(
-                            by_month_services.entry(key).or_default(),
-                            &bucket.services,
-                        );
-                    }
-                }
-                let mut keys: BTreeSet<(i16, i8)> = by_month.keys().copied().collect();
-                if by_service {
-                    keys.extend(by_month_services.keys().copied());
-                }
-                let out = keys
-                    .into_iter()
-                    .map(|(year, month)| {
-                        let bytes = by_month.get(&(year, month)).copied().unwrap_or_default();
-                        let services = by_month_services.get(&(year, month));
-                        let breakdown = if by_service {
-                            history_breakdown(
-                                configured,
-                                bytes,
-                                services.unwrap_or(&BTreeMap::new()),
-                            )?
-                        } else {
-                            None
-                        };
-                        if !by_month.contains_key(&(year, month)) && breakdown.is_none() {
-                            return Ok(None);
-                        }
-                        Ok(Some(history_row(
-                            format!("{year:04}-{month:02}"),
-                            bytes,
-                            breakdown,
-                        )))
-                    })
-                    .collect::<Result<Vec<_>, ReportError>>()?
-                    .into_iter()
-                    .flatten()
-                    .collect();
-                (
-                    Some(format!("{:04}-{:02}", start.year(), start.month())),
-                    Some(format!("{:04}-{:02}", today.year(), today.month())),
-                    out,
-                    snapshot.state,
-                    query.limit,
-                )
+                Ok(HistoryWindowSnapshot {
+                    window_start: Some(format!("{:04}-{:02}", start.year(), start.month())),
+                    window_end: Some(format!("{:04}-{:02}", today.year(), today.month())),
+                    snapshot,
+                    has_range_or_top: false,
+                })
             }
         }
+    }
+}
+
+fn build_history_rows(
+    days: &BTreeMap<Date, crate::ledger::DayBucket>,
+    ifaces: &[&str],
+    configured: &[String],
+    query: HistoryQuery,
+    has_range_or_top: bool,
+) -> Result<(Vec<HistoryRow>, ByteCount, u32), ReportError> {
+    let (rows, report_limit) = if has_range_or_top {
+        let mut out = collect_daily_rows(days, ifaces, configured, query.by_service)?;
+        if let Some(top) = query.top {
+            out.sort_by(|a, b| {
+                b.total_bytes
+                    .cmp(&a.total_bytes)
+                    .then_with(|| b.period.cmp(&a.period))
+            });
+            out.truncate(top as usize);
+        }
+        let report_limit = query
+            .top
+            .unwrap_or_else(|| u32::try_from(out.len()).unwrap_or(u32::MAX));
+        (out, report_limit)
+    } else {
+        let out = match query.granularity {
+            HistoryGranularity::Daily => {
+                collect_daily_rows(days, ifaces, configured, query.by_service)?
+            }
+            HistoryGranularity::Monthly => {
+                collect_monthly_rows(days, ifaces, configured, query.by_service)?
+            }
+        };
+        (out, query.limit)
     };
 
     let mut total_traffic = TrafficBytes::ZERO;
@@ -659,7 +743,41 @@ pub fn build_history_with_query(
     }
     let total = ByteCount::from_traffic(total_traffic);
 
-    let updated_at = state.and_then(|s| s.updated_at);
+    Ok((rows, total, report_limit))
+}
+
+pub fn build_history_with_query(
+    config: &Config,
+    requested_iface: Option<&str>,
+    query: HistoryQuery,
+    now_ts: Timestamp,
+    store: &LedgerStore,
+) -> Result<HistoryReport, ReportError> {
+    let by_service = query.by_service;
+    if by_service && !config.services.enabled {
+        return Err(ReportError::new(
+            "service attribution is disabled (set [services] enabled = true in config to enable it)",
+        ));
+    }
+    let selection = resolve_interfaces(config, requested_iface)?;
+    if by_service && !selection.is_single_primary(config) {
+        return Err(ReportError::new(format!(
+            "service reconciliation is only available for the primary interface '{}'",
+            config.primary_interface().name
+        )));
+    }
+
+    let loaded = load_history_snapshot(config, query, now_ts, store)?;
+    let configured = config.services.units.as_slice();
+    let (rows, total, report_limit) = build_history_rows(
+        &loaded.snapshot.days,
+        &selection.interfaces,
+        configured,
+        query,
+        loaded.has_range_or_top,
+    )?;
+
+    let updated_at = loaded.snapshot.state.and_then(|s| s.updated_at);
     let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
 
     let collect_health = if by_service {
@@ -670,12 +788,12 @@ pub fn build_history_with_query(
 
     Ok(HistoryReport {
         schema_version: REPORT_SCHEMA_VERSION,
-        interface: iface,
+        interface: selection.label,
         timezone: config.general.timezone.clone(),
         granularity: query.granularity,
         limit: report_limit,
-        window_start,
-        window_end,
+        window_start: loaded.window_start,
+        window_end: loaded.window_end,
         total,
         begin: query.begin.map(|d| d.to_string()),
         end: query.end.map(|d| d.to_string()),
@@ -687,15 +805,73 @@ pub fn build_history_with_query(
     })
 }
 
+pub fn build_all_history_with_query(
+    config: &Config,
+    query: HistoryQuery,
+    now_ts: Timestamp,
+    store: &LedgerStore,
+) -> Result<AllHistoryReport, ReportError> {
+    if query.by_service {
+        return Err(ReportError::new(
+            "'--all' and '--by-service' cannot be used together",
+        ));
+    }
+
+    let loaded = load_history_snapshot(config, query, now_ts, store)?;
+    let updated_at = loaded.snapshot.state.and_then(|s| s.updated_at);
+    let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
+
+    let mut interfaces = Vec::with_capacity(config.interfaces.len());
+    for iface in &config.interfaces {
+        let single = [iface.name.as_str()];
+        let (rows, total, report_limit) = build_history_rows(
+            &loaded.snapshot.days,
+            &single,
+            &[],
+            query,
+            loaded.has_range_or_top,
+        )?;
+        interfaces.push(AllHistoryEntry {
+            interface: iface.name.clone(),
+            primary: iface.primary,
+            limit: report_limit,
+            total,
+            rows,
+        });
+    }
+
+    Ok(AllHistoryReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        timezone: config.general.timezone.clone(),
+        granularity: query.granularity,
+        window_start: loaded.window_start,
+        window_end: loaded.window_end,
+        begin: query.begin.map(|d| d.to_string()),
+        end: query.end.map(|d| d.to_string()),
+        top: query.top,
+        stale,
+        stale_age_seconds,
+        interfaces,
+    })
+}
+
 fn collect_daily_rows(
-    days: BTreeMap<Date, crate::ledger::DayBucket>,
-    iface: &str,
+    days: &BTreeMap<Date, crate::ledger::DayBucket>,
+    ifaces: &[&str],
     configured: &[String],
     by_service: bool,
 ) -> Result<Vec<HistoryRow>, ReportError> {
     let mut out = Vec::new();
     for (date, bucket) in days {
-        let iface_bytes = bucket.interfaces.get(iface).copied();
+        let mut sum = TrafficBytes::ZERO;
+        let mut found = false;
+        for iface in ifaces {
+            if let Some(bytes) = bucket.interfaces.get(*iface) {
+                sum.add_assign(*bytes);
+                found = true;
+            }
+        }
+        let iface_bytes = if found { Some(sum) } else { None };
         let breakdown = if by_service {
             history_breakdown(
                 configured,
@@ -714,8 +890,54 @@ fn collect_daily_rows(
     Ok(out)
 }
 
-fn service_view(config: &Config, iface: &str) -> bool {
-    config.services.enabled && iface == config.primary_interface().name
+fn collect_monthly_rows(
+    days: &BTreeMap<Date, crate::ledger::DayBucket>,
+    ifaces: &[&str],
+    configured: &[String],
+    by_service: bool,
+) -> Result<Vec<HistoryRow>, ReportError> {
+    let mut by_month: BTreeMap<(i16, i8), TrafficBytes> = BTreeMap::new();
+    let mut by_month_services: BTreeMap<(i16, i8), BTreeMap<String, TrafficBytes>> =
+        BTreeMap::new();
+    for (date, bucket) in days {
+        let key = (date.year(), date.month());
+        for iface in ifaces {
+            if let Some(bytes) = bucket.interfaces.get(*iface) {
+                by_month.entry(key).or_default().add_assign(*bytes);
+            }
+        }
+        if by_service && !bucket.services.is_empty() {
+            add_service_map(by_month_services.entry(key).or_default(), &bucket.services);
+        }
+    }
+    let mut keys: BTreeSet<(i16, i8)> = by_month.keys().copied().collect();
+    if by_service {
+        keys.extend(by_month_services.keys().copied());
+    }
+    keys.into_iter()
+        .map(|(year, month)| {
+            let bytes = by_month.get(&(year, month)).copied().unwrap_or_default();
+            let services = by_month_services.get(&(year, month));
+            let breakdown = if by_service {
+                history_breakdown(configured, bytes, services.unwrap_or(&BTreeMap::new()))?
+            } else {
+                None
+            };
+            if !by_month.contains_key(&(year, month)) && breakdown.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(history_row(
+                format!("{year:04}-{month:02}"),
+                bytes,
+                breakdown,
+            )))
+        })
+        .collect::<Result<Vec<_>, ReportError>>()
+        .map(|rows| rows.into_iter().flatten().collect())
+}
+
+fn service_view(config: &Config, ifaces: &[&str]) -> bool {
+    config.services.enabled && ifaces.len() == 1 && ifaces[0] == config.primary_interface().name
 }
 
 fn add_service_map(dst: &mut BTreeMap<String, TrafficBytes>, src: &BTreeMap<String, TrafficBytes>) {

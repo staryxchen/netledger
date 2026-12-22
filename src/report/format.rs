@@ -4,9 +4,9 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use super::aggregate::{
-    AllStatusEntry, AllStatusReport, ByteCount, DayStatus, HealthSurface, HistoryGranularity,
-    HistoryReport, MonthStatus, ServiceStatusRow, SignedByteCount, StatusReport,
-    UnattributedStatus,
+    AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport, ByteCount, DayStatus,
+    HealthSurface, HistoryGranularity, HistoryReport, HistoryRow, MonthStatus, ServiceStatusRow,
+    SignedByteCount, StatusReport, UnattributedStatus,
 };
 use crate::ledger::AnomalyCounts;
 use crate::units::{format_bytes, format_rate_per_day, format_signed_bytes};
@@ -331,25 +331,42 @@ fn format_updated_label(
     }
 }
 
-impl HistoryReport {
-    pub fn render_table(&self) -> String {
+struct HistorySection<'a> {
+    interface: &'a str,
+    timezone: &'a str,
+    granularity: HistoryGranularity,
+    window_start: Option<&'a str>,
+    window_end: Option<&'a str>,
+    top: Option<u32>,
+    total: &'a ByteCount,
+    rows: &'a [HistoryRow],
+    stale: bool,
+    stale_age_seconds: Option<u64>,
+    collect_health: Option<&'a HealthSurface>,
+}
+
+impl HistorySection<'_> {
+    fn append_table(&self, out: &mut String, mark_primary: bool) {
         let header_col = match self.granularity {
             HistoryGranularity::Daily => "date",
             HistoryGranularity::Monthly => "month",
         };
         let width = self.label_width(header_col);
         let child_width = width.saturating_sub(2);
-        let mut meta = vec![self.timezone.clone()];
+        let mut meta = vec![self.timezone.to_string()];
         if let Some(top) = self.top {
             meta.push(format!("top {top}"));
         }
-        let mut out = String::new();
-        match (self.window_start.as_deref(), self.window_end.as_deref()) {
+        let iface_label = if mark_primary {
+            format!("{} [primary]", self.interface)
+        } else {
+            self.interface.to_string()
+        };
+        match (self.window_start, self.window_end) {
             (Some(start), Some(end)) => {
                 let _ = writeln!(
                     out,
-                    "{} {} {start}..{end} ({})",
-                    self.interface,
+                    "{iface_label} {} {start}..{end} ({})",
                     self.granularity,
                     meta.join(", ")
                 );
@@ -357,8 +374,7 @@ impl HistoryReport {
             (Some(start), None) => {
                 let _ = writeln!(
                     out,
-                    "{} {} from {start} ({})",
-                    self.interface,
+                    "{iface_label} {} from {start} ({})",
                     self.granularity,
                     meta.join(", ")
                 );
@@ -366,8 +382,7 @@ impl HistoryReport {
             (None, Some(end)) => {
                 let _ = writeln!(
                     out,
-                    "{} {} through {end} ({})",
-                    self.interface,
+                    "{iface_label} {} through {end} ({})",
                     self.granularity,
                     meta.join(", ")
                 );
@@ -375,8 +390,7 @@ impl HistoryReport {
             (None, None) => {
                 let _ = writeln!(
                     out,
-                    "{} {} ({})",
-                    self.interface,
+                    "{iface_label} {} ({})",
                     self.granularity,
                     meta.join(", ")
                 );
@@ -396,16 +410,16 @@ impl HistoryReport {
                 }
             }
         }
-        if let Some(health) = &self.collect_health {
+        if let Some(health) = self.collect_health {
             let _ = writeln!(out, "{}", format_health_line(health));
         }
         if self.rows.is_empty() {
             let _ = writeln!(out, "(no data)");
-            return out;
+            return;
         }
         let mut rendered_rows = Vec::with_capacity(self.rows.len());
         let mut col_width = MIN_NUMERIC_COL_WIDTH;
-        for row in &self.rows {
+        for row in self.rows {
             let rx = format_bytes(row.rx_bytes);
             let tx = format_bytes(row.tx_bytes);
             let total = format_bytes(row.total_bytes);
@@ -469,12 +483,11 @@ impl HistoryReport {
             "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
             "total", total_rx, total_tx, total_all
         );
-        out
     }
 
     fn label_width(&self, header_col: &str) -> usize {
         let mut width = header_col.len().max(10);
-        for row in &self.rows {
+        for row in self.rows {
             width = width.max(row.period.len());
             if let Some(services) = &row.services {
                 for svc in services {
@@ -487,9 +500,67 @@ impl HistoryReport {
         }
         width
     }
+}
+
+impl HistoryReport {
+    fn as_section(&self) -> HistorySection<'_> {
+        HistorySection {
+            interface: &self.interface,
+            timezone: &self.timezone,
+            granularity: self.granularity,
+            window_start: self.window_start.as_deref(),
+            window_end: self.window_end.as_deref(),
+            top: self.top,
+            total: &self.total,
+            rows: &self.rows,
+            stale: self.stale,
+            stale_age_seconds: self.stale_age_seconds,
+            collect_health: self.collect_health.as_ref(),
+        }
+    }
+
+    pub fn render_table(&self) -> String {
+        let mut out = String::new();
+        self.as_section().append_table(&mut out, false);
+        out
+    }
 
     pub fn render_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("HistoryReport serialization never fails")
+    }
+}
+
+impl AllHistoryReport {
+    fn entry_section<'a>(&'a self, entry: &'a AllHistoryEntry) -> HistorySection<'a> {
+        HistorySection {
+            interface: &entry.interface,
+            timezone: &self.timezone,
+            granularity: self.granularity,
+            window_start: self.window_start.as_deref(),
+            window_end: self.window_end.as_deref(),
+            top: self.top,
+            total: &entry.total,
+            rows: &entry.rows,
+            stale: self.stale,
+            stale_age_seconds: self.stale_age_seconds,
+            collect_health: None,
+        }
+    }
+
+    pub fn render_table(&self) -> String {
+        let mut out = String::new();
+        for (idx, entry) in self.interfaces.iter().enumerate() {
+            if idx > 0 {
+                let _ = writeln!(out);
+            }
+            self.entry_section(entry)
+                .append_table(&mut out, entry.primary);
+        }
+        out
+    }
+
+    pub fn render_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("AllHistoryReport serialization never fails")
     }
 }
 
