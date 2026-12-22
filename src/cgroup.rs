@@ -418,7 +418,9 @@ pub fn system_unit_rel_path(unit: &str) -> Result<String, CgroupError> {
 }
 
 /// Resolve `unit` at `system.slice/<unit>` when that directory has an id. Otherwise search the
-/// tree by directory name, bounded by [`MAX_RESOLVE_DEPTH`] and [`MAX_RESOLVE_NODES`].
+/// tree by directory name, bounded by [`MAX_RESOLVE_DEPTH`] and [`MAX_RESOLVE_NODES`], skipping
+/// `user.slice` at depth 1 so unprivileged user cgroups cannot match system units or consume the
+/// node budget.
 ///
 /// The shallowest match wins; equal depth breaks ties by path string. After a match at depth
 /// `d`, the search finishes that depth and does not enqueue depth `d + 1`. Child enumeration
@@ -479,6 +481,9 @@ pub fn resolve_system_unit(
         let children = tree.child_names(&dir, remaining);
         for name in children.names {
             if name == "." || name == ".." || name.contains('/') {
+                continue;
+            }
+            if depth == 0 && name == "user.slice" {
                 continue;
             }
             if visited + queue.len() >= MAX_RESOLVE_NODES {
@@ -1051,16 +1056,13 @@ mod tests {
         assert_eq!(resolved.rel_path, "system.slice/app.service");
         assert_eq!(resolved.unit, "app.service");
 
-        let fallback = tree(&[(
-            "user.slice/user-1000.slice/user@1000.service/app.slice/edge-proxy.service",
-            42,
-        )]);
+        let fallback = tree(&[("custom.slice/edge-proxy.service", 42)]);
         let found = resolve_system_unit(&fallback, "edge-proxy.service")
             .unwrap()
             .unwrap();
         assert_eq!(found.cgroup_id, 42);
         assert_eq!(found.unit, "edge-proxy.service");
-        assert!(found.rel_path.starts_with("user.slice/"));
+        assert_eq!(found.rel_path, "custom.slice/edge-proxy.service");
 
         let ties = tree(&[
             ("b/app.service", 2),
@@ -1094,6 +1096,81 @@ mod tests {
                 .is_none()
         );
         assert!(resolve_system_unit(&both, "not-a-unit").is_err());
+    }
+
+    #[test]
+    fn fallback_resolution_excludes_user_slice_from_matching_and_node_budget() {
+        let mut spoof_tree = MemoryCgroupTree::default();
+        spoof_tree
+            .insert(
+                "user.slice/user-1000.slice/user@1000.service/app.slice/edge-proxy.service",
+                4242,
+            )
+            .unwrap();
+        spoof_tree
+            .insert(
+                "user.slice/user-1000.slice/user@1000.service/app.slice/edge-proxy.service/child",
+                4243,
+            )
+            .unwrap();
+        assert!(
+            resolve_system_unit(&spoof_tree, "edge-proxy.service")
+                .unwrap()
+                .is_none()
+        );
+        let rollup = rollup_units(&spoof_tree, &["edge-proxy.service"]).unwrap();
+        assert_eq!(rollup.units.len(), 1);
+        assert_eq!(rollup.units[0].unit, "edge-proxy.service");
+        assert_eq!(rollup.units[0].rel_path, None);
+        assert_eq!(rollup.units[0].generation_id, None);
+        assert!(rollup.units[0].cgroup_ids.is_empty());
+        assert!(rollup.id_to_slot.is_empty());
+
+        struct AssertNoUserSliceVisit<'a> {
+            inner: &'a MemoryCgroupTree,
+        }
+        impl CgroupTree for AssertNoUserSliceVisit<'_> {
+            fn cgroup_id(&self, rel_path: &str) -> Option<u64> {
+                assert!(
+                    rel_path != "user.slice" && !rel_path.starts_with("user.slice/"),
+                    "unexpected cgroup_id lookup under user.slice: {rel_path}"
+                );
+                self.inner.cgroup_id(rel_path)
+            }
+
+            fn child_names(&self, rel_path: &str, limit: usize) -> ChildNames {
+                assert!(
+                    rel_path != "user.slice" && !rel_path.starts_with("user.slice/"),
+                    "unexpected child_names traversal under user.slice: {rel_path}"
+                );
+                self.inner.child_names(rel_path, limit)
+            }
+        }
+
+        let mut flood_tree = MemoryCgroupTree::default();
+        for i in 0..1024u64 {
+            flood_tree
+                .insert(
+                    &format!("user.slice/user-1000.slice/user@1000.service/app.slice/d{i:04}"),
+                    10_000 + i,
+                )
+                .unwrap();
+        }
+        flood_tree
+            .insert(
+                "zz-custom.slice/tier1/tier2/tier3/tier4/edge-proxy.service",
+                9001,
+            )
+            .unwrap();
+        let guarded = AssertNoUserSliceVisit { inner: &flood_tree };
+        let resolved = resolve_system_unit(&guarded, "edge-proxy.service")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.cgroup_id, 9001);
+        assert_eq!(
+            resolved.rel_path,
+            "zz-custom.slice/tier1/tier2/tier3/tier4/edge-proxy.service"
+        );
     }
 
     #[test]

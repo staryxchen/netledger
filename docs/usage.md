@@ -32,7 +32,7 @@ primary = true
 
 只配置一块网卡时可以不写 `primary`。配置多块网卡时，必须有且只有一块 `primary = true`。未知字段会被拒绝，键名写错会在检查配置时失败。
 
-`services.units` 只接受 `*.service` 和 `*.socket`。后缀前面的名称不能为空，不能把 `.service` 这种空前缀写进来。名字里也不能有 `/` 或 `..`。别的后缀会被拒绝。`ssh.socket` 和 `ssh.service` 是两项。只写 `ssh.service` 时，不会把 `ssh.socket` 的流量算进去。Ubuntu 24.04 上的 ssh 应写 `ssh.socket`。
+`services.units` 只接受 `*.service` 和 `*.socket`。后缀前面的名称不能为空，不能把 `.service` 这种空前缀写进来。名字里也不能有 `/` 或 `..`。别的后缀会被拒绝。`ssh.socket` 和 `ssh.service` 是两项。只写 `ssh.service` 时，不会把 `ssh.socket` 的流量算进去。Ubuntu 24.04 上的 ssh 应写 `ssh.socket`。出于多用户安全考虑，目录解析和监听都会跳过 `user.slice/`，因此不支持统计 `user.slice/` 下的 systemd `--user` unit（自定义系统 slice 仍可正常解析）。
 
 ## 2. 常用命令
 

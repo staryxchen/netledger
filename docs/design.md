@@ -150,7 +150,7 @@ VPS 长期运行时，重启、网卡重置和 NTP 校时是统计失真的主�
 
 服务字节继续写入 Phase 1 已有的 `EntityKey::Service`、`cursors.services` 和日桶里的 `services`。`schema_version` 保持 1。网卡的 `generation_id` 是 `ifindex`。unit 重启或目录重建时，沿用 Phase 1 的计数归零规则。`generation_id` 只取这个 unit 自己的 cgroup id，不取子目录的 id。
 
-落盘键就是配置里的 unit 字符串。`*.service` 和 `*.socket` 都可以，各占一行。目录先找 `system.slice/<unit>`。这条路径没有 id 时，再在 cgroup 树里按目录名做有限次查找，取最浅的同名目录，所以目录可以不在 `system.slice/` 下。不把 `<name>.socket` 并进 `<name>.service`。
+落盘键就是配置里的 unit 字符串。`*.service` 和 `*.socket` 都可以，各占一行。目录先找 `system.slice/<unit>`。这条路径没有 id 时，再在 cgroup 树里按目录名做有限次查找，取最浅的同名目录，所以目录可以不在 `system.slice/` 下；但查找会直接跳过 `user.slice/`，inotify 也不监听 `user.slice/`，并且对 inotify 触发的重扫做最小间隔防抖。这样出于多用户安全考虑，明确排除 `user.slice/` 下的 systemd `--user` unit，防止普通本地用户伪造系统 unit 归属、耗尽搜索节点上限或制造重扫风暴。不把 `<name>.socket` 并进 `<name>.service`。
 
 主机总量以主网卡的 `/proc/net/dev` 为准。服务只统计经过这块主网卡的流量。`lo` 上的回环不记入服务，也不记入主网卡。
 
@@ -168,7 +168,7 @@ Phase 1 的键和日桶已经能放下服务字节，所以不升高 `schema_ver
 
 各服务字节加起来不会和主网卡逐字节相等。一个进程只在一个 cgroup 里，不能按 SNI 把同一个前端进程拆开。用户态扫描和内核 map 都有上限。没能进入 map、祖先回溯也没命中的 cgroup，对应流量留在 `unattributed`。
 
-要统计 socket activation 的流量，必须把对应的 `*.socket` 写进配置。只配置 `ssh.service` 时，这部分字节留在 `unattributed`。同名的 `.service` 和 `.socket` 同时配置时各占一行，查询不会自动相加。有限次查找找不到目录，或者超出搜索上限时，这个 unit 本轮没有 id，流量留在 `unattributed`。优先路径已经有 id 时，更深处的同名目录不参与。
+要统计 socket activation 的流量，必须把对应的 `*.socket` 写进配置。只配置 `ssh.service` 时，这部分字节留在 `unattributed`。同名的 `.service` 和 `.socket` 同时配置时各占一行，查询不会自动相加。`user.slice/` 下的 systemd `--user` unit 不会进入服务统计，对应流量留在 `unattributed`。有限次查找找不到目录，或者超出搜索上限时，这个 unit 本轮没有 id，流量留在 `unattributed`。优先路径已经有 id 时，更深处的同名目录不参与。
 
 ### 什么时候重估
 

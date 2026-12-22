@@ -12,9 +12,9 @@ mod step;
 pub(crate) use step::format_error_chain;
 pub use step::{
     AttachDecision, BpfHealth, CgroupLayout, CollectError, CollectHealth, CollectWake, EgressHook,
-    FLUSH_INTERVAL, HEALTH_FILE_NAME, HEALTH_SCHEMA_VERSION, RESCAN_INTERVAL, Step, Tracked,
-    classify_cgroup, decide_attach, health_path, kernel_at_least, plan, read_health, select_egress,
-    write_health,
+    FLUSH_INTERVAL, HEALTH_FILE_NAME, HEALTH_SCHEMA_VERSION, INOTIFY_RESCAN_DEBOUNCE,
+    RESCAN_INTERVAL, Step, Tracked, classify_cgroup, decide_attach, health_path, kernel_at_least,
+    plan, read_health, select_egress, write_health,
 };
 
 use std::collections::BTreeSet;
@@ -104,12 +104,22 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
         baseline = false;
     }
 
-    let mut next_tick = Instant::now() + FLUSH_INTERVAL;
-    let mut next_rescan = Instant::now() + RESCAN_INTERVAL;
+    let started = Instant::now();
+    let mut next_tick = started + FLUSH_INTERVAL;
+    let mut next_rescan = started + RESCAN_INTERVAL;
+    let mut throttle = RescanThrottle::new(INOTIFY_RESCAN_DEBOUNCE, started);
 
     loop {
-        let timeout = wait_timeout(config.services.enabled, next_tick, next_rescan);
-        let event = signal.wait(watches.as_mut(), timeout)?;
+        let wait_now = Instant::now();
+        let poll_watches = config.services.enabled && throttle.should_poll_watches(wait_now);
+        let timeout = wait_timeout(
+            config.services.enabled,
+            wait_now,
+            next_tick,
+            next_rescan,
+            throttle.next_deadline(),
+        );
+        let event = signal.wait(if poll_watches { watches.as_mut() } else { None }, timeout)?;
         if event.signal {
             flush_best_effort(
                 &env,
@@ -125,9 +135,16 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
 
         let now = Instant::now();
         let tick_due = now >= next_tick;
-        let rescan_due = config.services.enabled && (now >= next_rescan || event.inotify);
-        if !tick_due && !rescan_due && !event.overflow {
+        let periodic_rescan_due = config.services.enabled && now >= next_rescan;
+        throttle.note_event(event.inotify, event.overflow);
+        let (rescan_due, mut overflow_due) =
+            throttle.check_due(now, config.services.enabled, tick_due, periodic_rescan_due);
+        if !tick_due && !rescan_due && !overflow_due {
             continue;
+        }
+        if !poll_watches && let Some(watch) = watches.as_mut() {
+            let (_, drained_overflow) = watch.drain_events();
+            overflow_due |= drained_overflow;
         }
         let prepared = load_service_rollup(config, &FsCgroupTree);
         if let Some(watch) = watches.as_mut() {
@@ -156,7 +173,7 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
             }
         }
 
-        if config.services.enabled && !link.is_live() && (tick_due || event.overflow) {
+        if config.services.enabled && !link.is_live() && (tick_due || overflow_due) {
             match open_enabled(config, &prepared) {
                 Opened::Ready {
                     link: opened,
@@ -199,12 +216,83 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
             wake,
             RollupInput::Prepared(&prepared),
         )?;
+        let done = Instant::now();
         if tick_due {
-            next_tick = Instant::now() + FLUSH_INTERVAL;
-            next_rescan = Instant::now() + RESCAN_INTERVAL;
-        } else if rescan_due {
-            next_rescan = Instant::now() + RESCAN_INTERVAL;
+            next_tick = done + FLUSH_INTERVAL;
+            next_rescan = done + RESCAN_INTERVAL;
+            throttle.record_rescan(done);
+        } else if rescan_due || overflow_due {
+            next_rescan = done + RESCAN_INTERVAL;
+            throttle.record_rescan(done);
         }
+    }
+}
+
+/// Coalesces inotify-triggered rescans so rapid event bursts run at most once per debounce window.
+struct RescanThrottle {
+    debounce: Duration,
+    cooldown_until: Instant,
+    pending_inotify: bool,
+    pending_overflow: bool,
+}
+
+impl RescanThrottle {
+    fn new(debounce: Duration, last_rescan: Instant) -> Self {
+        Self {
+            debounce,
+            cooldown_until: last_rescan + debounce,
+            pending_inotify: false,
+            pending_overflow: false,
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending_inotify || self.pending_overflow
+    }
+
+    fn in_cooldown(&self, now: Instant) -> bool {
+        now < self.cooldown_until
+    }
+
+    fn should_poll_watches(&self, now: Instant) -> bool {
+        !(self.has_pending() && self.in_cooldown(now))
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.has_pending().then_some(self.cooldown_until)
+    }
+
+    fn note_event(&mut self, inotify: bool, overflow: bool) {
+        self.pending_inotify |= inotify;
+        self.pending_overflow |= overflow;
+    }
+
+    fn check_due(
+        &mut self,
+        now: Instant,
+        enabled: bool,
+        tick_due: bool,
+        periodic_rescan_due: bool,
+    ) -> (bool, bool) {
+        if !enabled {
+            self.pending_inotify = false;
+            self.pending_overflow = false;
+            return (false, false);
+        }
+        let inotify_ready = self.has_pending() && !self.in_cooldown(now);
+        if tick_due || periodic_rescan_due || inotify_ready {
+            let overflow_due = self.pending_overflow;
+            let rescan_due = periodic_rescan_due || inotify_ready;
+            self.pending_inotify = false;
+            self.pending_overflow = false;
+            (rescan_due, overflow_due)
+        } else {
+            (false, false)
+        }
+    }
+
+    fn record_rescan(&mut self, now: Instant) {
+        self.cooldown_until = now + self.debounce;
     }
 }
 
@@ -221,12 +309,23 @@ fn poll_timeout_millis(remaining: Duration) -> i32 {
     i32::try_from(millis).unwrap_or(i32::MAX)
 }
 
-fn wait_timeout(enabled: bool, next_tick: Instant, next_rescan: Instant) -> i32 {
+fn wait_timeout(
+    enabled: bool,
+    now: Instant,
+    next_tick: Instant,
+    next_rescan: Instant,
+    inotify_deadline: Option<Instant>,
+) -> i32 {
     let mut deadline = next_tick;
     if enabled && next_rescan < deadline {
         deadline = next_rescan;
     }
-    let now = Instant::now();
+    if enabled
+        && let Some(debounce_at) = inotify_deadline
+        && debounce_at < deadline
+    {
+        deadline = debounce_at;
+    }
     if deadline <= now {
         return 0;
     }
@@ -253,5 +352,77 @@ mod tests {
             poll_timeout_millis(Duration::from_millis(u64::try_from(i32::MAX).unwrap() + 10)),
             i32::MAX
         );
+    }
+
+    #[test]
+    fn inotify_burst_coalesces_to_at_most_one_rescan_per_debounce_interval() {
+        let start = Instant::now();
+        let debounce = INOTIFY_RESCAN_DEBOUNCE;
+        let mut throttle = RescanThrottle::new(debounce, start);
+
+        // Once the initial cooldown has elapsed, an inotify event triggers immediately.
+        let idle = start + debounce;
+        throttle.note_event(true, false);
+        assert_eq!(throttle.check_due(idle, true, false, false), (true, false));
+        throttle.record_rescan(idle);
+
+        // Continuous events arriving every 10ms over 3 debounce windows should trigger at most
+        // once per debounce interval.
+        let mut rescans = 0usize;
+        let step = Duration::from_millis(10);
+        let mut t = idle;
+        for _ in 0..150 {
+            t += step;
+            throttle.note_event(true, false);
+            let (rescan_due, overflow_due) = throttle.check_due(t, true, false, false);
+            assert!(!overflow_due);
+            if rescan_due {
+                rescans += 1;
+                throttle.record_rescan(t);
+            }
+        }
+        // 150 * 10ms = 1500ms = 3 * 500ms -> exactly 3 coalesced rescans.
+        assert_eq!(rescans, 3);
+    }
+
+    #[test]
+    fn inotify_during_cooldown_mutes_watches_until_deadline_then_runs_trailing_rescan() {
+        let start = Instant::now();
+        let debounce = INOTIFY_RESCAN_DEBOUNCE;
+        let mut throttle = RescanThrottle::new(debounce, start);
+        let next_tick = start + FLUSH_INTERVAL;
+        let next_rescan = start + RESCAN_INTERVAL;
+
+        assert!(throttle.should_poll_watches(start + Duration::from_millis(50)));
+        assert_eq!(throttle.next_deadline(), None);
+
+        // Event arrives 100ms into cooldown: deferred, watches muted until cooldown expires.
+        let t1 = start + Duration::from_millis(100);
+        throttle.note_event(true, true);
+        assert_eq!(throttle.check_due(t1, true, false, false), (false, false));
+        assert!(!throttle.should_poll_watches(t1));
+        assert_eq!(throttle.next_deadline(), Some(start + debounce));
+        assert_eq!(
+            wait_timeout(true, t1, next_tick, next_rescan, throttle.next_deadline()),
+            400
+        );
+
+        // At cooldown expiry, trailing rescan fires with preserved overflow flag.
+        let t2 = start + debounce;
+        assert!(throttle.should_poll_watches(t2));
+        assert_eq!(throttle.check_due(t2, true, false, false), (true, true));
+        throttle.record_rescan(t2);
+        assert_eq!(throttle.next_deadline(), None);
+        assert!(throttle.should_poll_watches(t2 + Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn tick_due_runs_during_inotify_cooldown_and_clears_pending_flags() {
+        let start = Instant::now();
+        let mut throttle = RescanThrottle::new(INOTIFY_RESCAN_DEBOUNCE, start);
+        let t = start + Duration::from_millis(100);
+        throttle.note_event(true, true);
+        assert_eq!(throttle.check_due(t, true, true, false), (false, true));
+        assert_eq!(throttle.next_deadline(), None);
     }
 }
