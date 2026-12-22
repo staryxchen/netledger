@@ -5,7 +5,7 @@ use std::path::Path;
 use super::driver::{FsCgroupTree, Link};
 use super::step::{
     BpfHealth, CollectError, CollectHealth, CollectWake, Tracked, admit_ids, apply_slot_totals,
-    health_path, plan, write_health,
+    health_path, plan, should_flush, write_health,
 };
 use crate::cgroup::{CgroupRollup, CgroupTree, UnitSlot, rollup_units};
 use crate::clock::Clock;
@@ -16,7 +16,6 @@ use crate::source::{CounterSource, RawCounterSample};
 
 pub(super) struct ObservedSnapshot {
     pub(super) observed: Vec<Tracked>,
-    sums: Option<[netledger_bpf_abi::SlotCounters; 32]>,
     admitted_ids: Vec<(u64, u32)>,
     search_limited: Vec<String>,
     preserved_slots: Vec<u32>,
@@ -27,7 +26,6 @@ impl ObservedSnapshot {
     fn empty() -> Self {
         Self {
             observed: Vec::new(),
-            sums: None,
             admitted_ids: Vec::new(),
             search_limited: Vec::new(),
             preserved_slots: Vec::new(),
@@ -150,7 +148,7 @@ pub(super) fn flush_with(
     wake: CollectWake,
     rollup: RollupInput<'_>,
 ) -> Result<(), CollectError> {
-    let (snapshot, nic_only) = match rollup {
+    let (mut snapshot, nic_only) = match rollup {
         RollupInput::Resolve => {
             match observe_with(env.config, tree, link, tracked, pending_zero_slots) {
                 Ok(snapshot) => (snapshot, false),
@@ -165,13 +163,10 @@ pub(super) fn flush_with(
             if !link.is_live() {
                 (ObservedSnapshot::empty(), false)
             } else {
-                match snapshot_from_rollup(rollup, link, tracked, pending_zero_slots) {
-                    Ok(snapshot) => (snapshot, false),
-                    Err(err) => {
-                        let _ = writeln!(io::stderr(), "error: {err}");
-                        (ObservedSnapshot::empty(), true)
-                    }
-                }
+                (
+                    snapshot_from_rollup(rollup, tracked, pending_zero_slots),
+                    false,
+                )
             }
         }
         RollupInput::Prepared(ServiceRollup::Failed(_)) => {
@@ -186,7 +181,7 @@ pub(super) fn flush_with(
         pending_zero_slots,
         health,
         wake,
-        &snapshot,
+        &mut snapshot,
         nic_only,
     )
 }
@@ -267,10 +262,10 @@ fn finish_flush(
     pending_zero_slots: &mut BTreeSet<u32>,
     health: &mut HealthState,
     wake: CollectWake,
-    snapshot: &ObservedSnapshot,
+    snapshot: &mut ObservedSnapshot,
     nic_only: bool,
 ) -> Result<(), CollectError> {
-    let attached = link.is_live() && !nic_only;
+    let mut attached = link.is_live() && !nic_only;
     if attached && health.current.bpf == BpfHealth::Ok {
         let next_reason = search_limited_reason(&snapshot.search_limited);
         if health.current.reason != next_reason {
@@ -281,17 +276,7 @@ fn finish_flush(
             health.pending_persist = true;
         }
     }
-    if attached && let Some(totals) = snapshot.sums.as_ref() {
-        apply_slot_totals(tracked, totals);
-    }
-    let step = match plan(attached, tracked, wake, &snapshot.observed) {
-        Ok(step) => step,
-        Err(err) => {
-            let _ = writeln!(io::stderr(), "error: {err}");
-            return Ok(());
-        }
-    };
-    if !step.flush {
+    if !should_flush(attached, tracked, wake, &snapshot.observed) {
         if attached && !pending_zero_slots.is_empty() {
             let before_pending = pending_zero_slots.clone();
             let reset_slots: Vec<u32> = pending_zero_slots.iter().copied().collect();
@@ -315,6 +300,36 @@ fn finish_flush(
                 );
             }
         }
+        if health.pending_persist {
+            health.persist(&env.config.general.data_dir);
+        }
+        return Ok(());
+    }
+
+    if attached {
+        match link.sums() {
+            Ok(Some(totals)) => {
+                apply_slot_totals(tracked, &totals);
+                apply_slot_totals(&mut snapshot.observed, &totals);
+            }
+            Ok(None) => {
+                attached = false;
+            }
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "error: {err}");
+                attached = false;
+            }
+        }
+    }
+
+    let step = match plan(attached, tracked, wake, &snapshot.observed) {
+        Ok(step) => step,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "error: {err}");
+            return Ok(());
+        }
+    };
+    if !step.flush {
         if health.pending_persist {
             health.persist(&env.config.general.data_dir);
         }
@@ -545,19 +560,14 @@ fn observe_with(
         return Ok(ObservedSnapshot::empty());
     }
     let rollup = service_rollup(config, tree)?;
-    snapshot_from_rollup(&rollup, link, tracked, pending_zero_slots)
+    Ok(snapshot_from_rollup(&rollup, tracked, pending_zero_slots))
 }
 
 pub(super) fn snapshot_from_rollup(
     rollup: &CgroupRollup,
-    link: &dyn SlotOps,
     tracked: &[Tracked],
     pending_zero_slots: &BTreeSet<u32>,
-) -> Result<ObservedSnapshot, CollectError> {
-    let sums = link.sums().map_err(CollectError::new)?;
-    let Some(sums) = sums else {
-        return Ok(ObservedSnapshot::empty());
-    };
+) -> ObservedSnapshot {
     let admitted_ids = admit_ids(rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
     let search_limited = rollup.search_limited.clone();
     let mut observed = Vec::new();
@@ -565,8 +575,6 @@ pub(super) fn snapshot_from_rollup(
     let mut pending_candidates = Vec::new();
     for unit in &rollup.units {
         let slot = u32::from(unit.slot);
-        let index = usize::from(unit.slot);
-        let counters = sums.get(index).copied().unwrap_or_default();
         if pending_zero_slots.contains(&slot) {
             if let Some(generation_id) = unit.generation_id {
                 pending_candidates.push((slot, unit.unit.clone(), generation_id));
@@ -579,8 +587,8 @@ pub(super) fn snapshot_from_rollup(
                 state: UnitSlot {
                     unit: unit.unit.clone(),
                     generation_id,
-                    rx_bytes: counters.rx,
-                    tx_bytes: counters.tx,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
                 },
             });
             continue;
@@ -596,20 +604,19 @@ pub(super) fn snapshot_from_rollup(
                 state: UnitSlot {
                     unit: unit.unit.clone(),
                     generation_id: prev.state.generation_id,
-                    rx_bytes: counters.rx,
-                    tx_bytes: counters.tx,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
                 },
             });
         }
     }
-    Ok(ObservedSnapshot {
+    ObservedSnapshot {
         observed,
-        sums: Some(sums),
         admitted_ids,
         search_limited,
         preserved_slots,
         pending_candidates,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -929,6 +936,7 @@ mod tests {
     struct MockSlotOps {
         totals: [SlotCounters; 32],
         ops: RefCell<Vec<SlotOpRecord>>,
+        fail_sums: bool,
         fail_remove: bool,
         fail_zero: bool,
         inflight_on_rcu: Option<(usize, u64, u64)>,
@@ -939,6 +947,7 @@ mod tests {
             Self {
                 totals: [SlotCounters::default(); 32],
                 ops: RefCell::new(Vec::new()),
+                fail_sums: false,
                 fail_remove: false,
                 fail_zero: false,
                 inflight_on_rcu: None,
@@ -957,6 +966,9 @@ mod tests {
 
         fn sums(&self) -> Result<Option<[SlotCounters; 32]>, String> {
             self.ops.borrow_mut().push(SlotOpRecord::Sums);
+            if self.fail_sums {
+                return Err("injected sums failure".to_string());
+            }
             Ok(Some(self.totals))
         }
 
@@ -1215,7 +1227,6 @@ mod tests {
         assert_eq!(
             ops.take_ops(),
             vec![
-                SlotOpRecord::Sums,
                 SlotOpRecord::RemoveStale(vec![(11, 0)], vec![0], vec![]),
                 SlotOpRecord::WaitRcu,
                 SlotOpRecord::ZeroSlot(0),
@@ -1242,7 +1253,6 @@ mod tests {
         assert_eq!(
             ops.take_ops(),
             vec![
-                SlotOpRecord::Sums,
                 SlotOpRecord::RemoveStale(vec![(11, 0)], vec![0], vec![]),
                 SlotOpRecord::WaitRcu,
                 SlotOpRecord::ZeroSlot(0),
@@ -1797,6 +1807,200 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&blocker_root);
+    }
+
+    #[test]
+    fn steady_state_rescans_skip_sums_until_flush_tick() {
+        let dir = temp_dir("steady-state-rescans");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-12-04T00:00:00Z",
+        ));
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut ops = MockSlotOps::new();
+        ops.totals[0] = SlotCounters { rx: 100, tx: 10 };
+        ops.totals[1] = SlotCounters { rx: 200, tx: 20 };
+
+        let mut tree = crate::cgroup::MemoryCgroupTree::default();
+        tree.insert("system.slice/edge-proxy.service", 10).unwrap();
+        tree.insert("system.slice/app.service", 20).unwrap();
+
+        // Establish baseline on initial tick.
+        flush_best_effort_with(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        ops.take_ops();
+
+        // Simulate 11 steady-state 5-second rescans followed by 1 60-second tick.
+        ops.totals[0] = SlotCounters { rx: 150, tx: 25 };
+        ops.totals[1] = SlotCounters { rx: 260, tx: 40 };
+        for i in 1..=11u64 {
+            clock.set(&format!("2026-12-04T00:00:{:02}Z", i * 5), 1_000 + i * 5);
+            flush_best_effort_with(
+                &env,
+                &tree,
+                &mut ops,
+                &mut tracked,
+                &mut pending,
+                &mut health,
+                CollectWake::Rescan,
+            )
+            .unwrap();
+        }
+        assert!(
+            ops.take_ops().is_empty(),
+            "steady-state rescans must perform zero BPF counter reads"
+        );
+
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        flush_best_effort_with(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        let tick_ops = ops.take_ops();
+        let sums_calls = tick_ops
+            .iter()
+            .filter(|op| matches!(op, SlotOpRecord::Sums))
+            .count();
+        assert_eq!(sums_calls, 1);
+
+        let d = jiff::civil::Date::constant(2026, 12, 4);
+        let range = store.read_range(d, d).unwrap();
+        assert_eq!(
+            range[&d].services["edge-proxy.service"],
+            crate::source::TrafficBytes::new(50, 15)
+        );
+        assert_eq!(
+            range[&d].services["app.service"],
+            crate::source::TrafficBytes::new(60, 20)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sums_error_skips_rescan_flush_and_falls_back_to_nic_only_on_tick() {
+        let dir = temp_dir("sums-error-fallback");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-12-04T00:00:00Z",
+        ));
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut ops = MockSlotOps::new();
+        ops.totals[0] = SlotCounters { rx: 100, tx: 10 };
+
+        let mut tree = crate::cgroup::MemoryCgroupTree::default();
+        tree.insert("system.slice/edge-proxy.service", 10).unwrap();
+
+        flush_best_effort_with(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        ops.take_ops();
+        assert_eq!(store.read_current().unwrap().unwrap().seq, 1);
+
+        // On Rescan with a generation change, a `sums` failure must not flush or mutate slots.
+        ops.fail_sums = true;
+        let mut restarted = crate::cgroup::MemoryCgroupTree::default();
+        restarted
+            .insert("system.slice/edge-proxy.service", 11)
+            .unwrap();
+        clock.set("2026-12-04T00:00:30Z", 1_030);
+        flush_best_effort_with(
+            &env,
+            &restarted,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+        )
+        .unwrap();
+        assert_eq!(ops.take_ops(), vec![SlotOpRecord::Sums]);
+        assert_eq!(store.read_current().unwrap().unwrap().seq, 1);
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].state.generation_id, 10);
+        assert!(pending.is_empty());
+
+        // On Tick, a `sums` failure must fall back to flushing NIC counters only.
+        let nic_next = SliceSource(vec![nic("eth0", 1_500, 2_250)]);
+        let env_next = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_next,
+            store: &store,
+            quiet: true,
+        };
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        flush_best_effort_with(
+            &env_next,
+            &restarted,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        assert_eq!(ops.take_ops(), vec![SlotOpRecord::Sums]);
+        let state = store.read_current().unwrap().unwrap();
+        assert_eq!(state.seq, 2);
+        assert!(state.cursors.services["edge-proxy.service"].missing);
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].state.generation_id, 10);
+        let d = jiff::civil::Date::constant(2026, 12, 4);
+        let range = store.read_range(d, d).unwrap();
+        assert_eq!(
+            range[&d].interfaces["eth0"],
+            crate::source::TrafficBytes::new(500, 250)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     struct TestClock {

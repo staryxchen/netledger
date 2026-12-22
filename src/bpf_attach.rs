@@ -58,17 +58,21 @@ pub struct AttachHandle {
     ingress: Option<CgroupSkbLink>,
     egress: Option<SchedClassifierLink>,
     ifindex: u32,
+    slot_count: usize,
     nr_cpus: usize,
     known_ids: BTreeMap<u64, u32>,
 }
 
 impl AttachHandle {
     pub fn sums(&self) -> Result<[SlotCounters; SLOT_LEN], String> {
+        let mut total = [SlotCounters::default(); SLOT_LEN];
+        if self.slot_count == 0 {
+            return Ok(total);
+        }
         let map = self.ebpf.map("COUNTERS").ok_or("missing COUNTERS map")?;
         let counters: PerCpuArray<_, MapCounters> =
             PerCpuArray::try_from(map).map_err(|err| error_chain(&err))?;
-        let mut total = [SlotCounters::default(); SLOT_LEN];
-        for (index, slot) in total.iter_mut().enumerate() {
+        for (index, slot) in total.iter_mut().take(self.slot_count).enumerate() {
             let key = u32::try_from(index).unwrap_or(u32::MAX);
             let values = counters.get(&key, 0).map_err(|err| error_chain(&err))?;
             for value in values.iter() {
@@ -203,7 +207,12 @@ impl Drop for AttachHandle {
     }
 }
 
-pub fn attach(ifindex: u32, ids: &[(u64, u32)], hook: EgressHook) -> Result<AttachHandle, String> {
+pub fn attach(
+    ifindex: u32,
+    slot_count: usize,
+    ids: &[(u64, u32)],
+    hook: EgressHook,
+) -> Result<AttachHandle, String> {
     let mut ebpf = Ebpf::load(ebpf_embed::embedded_elf()).map_err(|err| error_chain(&err))?;
     let nr_cpus = aya::util::nr_cpus()
         .map_err(|(_, err)| error_chain(&err))?
@@ -215,6 +224,7 @@ pub fn attach(ifindex: u32, ids: &[(u64, u32)], hook: EgressHook) -> Result<Atta
         ingress: None,
         egress: None,
         ifindex,
+        slot_count: slot_count.min(SLOT_LEN),
         nr_cpus,
         known_ids: ids.iter().copied().collect(),
     };
