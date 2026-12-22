@@ -22,6 +22,7 @@ pub(crate) use step::{
 
 use std::collections::BTreeSet;
 use std::io::{self, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::caps::{self, LinuxCaps};
@@ -29,7 +30,9 @@ use crate::clock::Clock;
 use crate::config::Config;
 use crate::ledger::LedgerStore;
 use crate::source::ProcNetDevSource;
-use driver::{CgroupWatch, Link, Opened, SignalFd, open_enabled, read_ifindex, sync_watches};
+use driver::{
+    CgroupWatch, Link, Opened, SignalFd, SignalKind, open_enabled, read_ifindex, sync_watches,
+};
 use flush::{
     FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort, flush_with,
     format_degraded_log, fresh_health, load_service_rollup,
@@ -67,7 +70,112 @@ fn format_reattach_recovery_log(iface: &str, reason: &str) -> String {
     }
 }
 
-pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), CollectError> {
+fn format_reload_error_log(path: &Path, err: &dyn std::fmt::Display) -> String {
+    format!(
+        "error: failed to reload config '{}': {err}; keeping active configuration",
+        path.display()
+    )
+}
+
+fn format_reload_applied_log(path: &Path) -> String {
+    format!("info: reloaded config from '{}'", path.display())
+}
+
+fn interface_names(config: &Config) -> Vec<String> {
+    config
+        .interfaces
+        .iter()
+        .map(|iface| iface.name.clone())
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ReloadPlan {
+    next_config: Config,
+    warnings: Vec<String>,
+    primary_changed: bool,
+    interfaces_changed: bool,
+    units_changed: bool,
+    timezone_changed: bool,
+}
+
+impl ReloadPlan {
+    fn has_hot_changes(&self) -> bool {
+        self.interfaces_changed || self.units_changed || self.timezone_changed
+    }
+}
+
+fn plan_config_reload(active: &Config, candidate: Config) -> ReloadPlan {
+    let mut warnings = Vec::new();
+    let mut next_config = candidate;
+
+    if next_config.general.data_dir != active.general.data_dir {
+        warnings.push(format!(
+            "warning: general.data_dir changed ('{}' -> '{}'); requires 'systemctl restart netledger.service' (keeping '{}')",
+            active.general.data_dir.display(),
+            next_config.general.data_dir.display(),
+            active.general.data_dir.display(),
+        ));
+        next_config.general.data_dir = active.general.data_dir.clone();
+    }
+
+    if next_config.services.enabled != active.services.enabled {
+        warnings.push(format!(
+            "warning: services.enabled changed ({} -> {}); requires 'systemctl restart netledger.service' (keeping {})",
+            active.services.enabled,
+            next_config.services.enabled,
+            active.services.enabled,
+        ));
+        next_config.services.enabled = active.services.enabled;
+    }
+
+    let primary_changed = next_config.primary_interface().name != active.primary_interface().name;
+    let interfaces_changed = next_config.interfaces != active.interfaces;
+    let units_changed = next_config.services.units != active.services.units;
+    let timezone_changed = next_config.general.timezone != active.general.timezone;
+
+    ReloadPlan {
+        next_config,
+        warnings,
+        primary_changed,
+        interfaces_changed,
+        units_changed,
+        timezone_changed,
+    }
+}
+
+fn reload_config_from_path(active: &Config, config_path: &Path) -> Result<ReloadPlan, String> {
+    let candidate = Config::load(config_path).map_err(|err| err.to_string())?;
+    Ok(plan_config_reload(active, candidate))
+}
+
+/// Retains tracked entries whose `(slot, unit)` mapping is unchanged in `new_units`.
+/// Removed or slot-shifted entries are dropped from `tracked` and queued in `pending_zero_slots`
+/// so the next flush quiesces, waits an RCU grace period, zeroes the slot, and re-admits cleanly.
+fn reconcile_tracked_slots_for_reload(
+    tracked: &mut Vec<Tracked>,
+    pending_zero_slots: &mut BTreeSet<u32>,
+    new_units: &[String],
+) {
+    tracked.retain(|item| {
+        let keep = usize::try_from(item.slot)
+            .ok()
+            .and_then(|idx| new_units.get(idx))
+            .is_some_and(|unit| unit == &item.state.unit);
+        if !keep {
+            pending_zero_slots.insert(item.slot);
+        }
+        keep
+    });
+}
+
+pub fn run(
+    config: &Config,
+    config_path: &Path,
+    clock: &dyn Clock,
+    quiet: bool,
+) -> Result<(), CollectError> {
+    let mut config = config.clone();
     let mut caps = LinuxCaps;
     caps::apply_capability_policy(config.services.enabled, &mut caps)
         .map_err(|err| CollectError::new(err.to_string()))?;
@@ -86,30 +194,18 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
     };
 
     let store = LedgerStore::new(&config.general.data_dir);
-    let ifaces: Vec<String> = config
-        .interfaces
-        .iter()
-        .map(|iface| iface.name.clone())
-        .collect();
-    let nic = ProcNetDevSource::new(ifaces);
-    let env = FlushEnv {
-        config,
-        clock,
-        nic: &nic,
-        store: &store,
-        quiet,
-    };
+    let mut nic = ProcNetDevSource::new(interface_names(&config));
 
     let mut link = Link::empty();
     let mut tracked = Vec::new();
     let mut pending_zero_slots = BTreeSet::new();
     let mut baseline = false;
-    let startup = load_service_rollup(config, &FsCgroupTree);
+    let startup = load_service_rollup(&config, &FsCgroupTree);
     if let Some(watch) = watches.as_mut() {
         sync_watches(watch, &startup);
     }
     let mut health = HealthState::new(if config.services.enabled {
-        match open_enabled(config, &startup) {
+        match open_enabled(&config, &startup) {
             Opened::Ready {
                 link: opened,
                 reason,
@@ -131,6 +227,13 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
     });
     health.persist(&config.general.data_dir);
     if baseline {
+        let env = FlushEnv {
+            config: &config,
+            clock,
+            nic: &nic,
+            store: &store,
+            quiet,
+        };
         flush_with(
             &env,
             &FsCgroupTree,
@@ -160,17 +263,139 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
             throttle.next_deadline(),
         );
         let event = signal.wait(if poll_watches { watches.as_mut() } else { None }, timeout)?;
-        if event.signal {
-            flush_best_effort(
-                &env,
-                &mut link,
-                &mut tracked,
-                &mut pending_zero_slots,
-                &mut health,
-                CollectWake::Sigterm,
-            )?;
-            link.shutdown();
-            return Ok(());
+        match event.signal {
+            Some(SignalKind::Shutdown) => {
+                let env = FlushEnv {
+                    config: &config,
+                    clock,
+                    nic: &nic,
+                    store: &store,
+                    quiet,
+                };
+                flush_best_effort(
+                    &env,
+                    &mut link,
+                    &mut tracked,
+                    &mut pending_zero_slots,
+                    &mut health,
+                    CollectWake::Sigterm,
+                )?;
+                link.shutdown();
+                return Ok(());
+            }
+            Some(SignalKind::Reload) => {
+                let plan = match reload_config_from_path(&config, config_path) {
+                    Ok(plan) => plan,
+                    Err(err) => {
+                        let _ = writeln!(
+                            io::stderr(),
+                            "{}",
+                            format_reload_error_log(config_path, &err)
+                        );
+                        continue;
+                    }
+                };
+                for warning in &plan.warnings {
+                    let _ = writeln!(io::stderr(), "{warning}");
+                }
+                {
+                    let env = FlushEnv {
+                        config: &config,
+                        clock,
+                        nic: &nic,
+                        store: &store,
+                        quiet,
+                    };
+                    flush_best_effort(
+                        &env,
+                        &mut link,
+                        &mut tracked,
+                        &mut pending_zero_slots,
+                        &mut health,
+                        CollectWake::Tick,
+                    )?;
+                }
+
+                config = plan.next_config.clone();
+                nic = ProcNetDevSource::new(interface_names(&config));
+                let prepared = load_service_rollup(&config, &FsCgroupTree);
+                if let Some(watch) = watches.as_mut() {
+                    sync_watches(watch, &prepared);
+                }
+
+                if config.services.enabled {
+                    if plan.primary_changed {
+                        if link.is_live() {
+                            link.shutdown();
+                            tracked.clear();
+                            pending_zero_slots.clear();
+                        }
+                        match open_enabled(&config, &prepared) {
+                            Opened::Ready {
+                                link: opened,
+                                reason,
+                            } => {
+                                link = opened;
+                                tracked.clear();
+                                pending_zero_slots.clear();
+                                baseline = true;
+                                let _ = writeln!(
+                                    io::stderr(),
+                                    "{}",
+                                    format_reattach_recovery_log(
+                                        &config.primary_interface().name,
+                                        &reason
+                                    )
+                                );
+                                let next = fresh_health(clock, BpfHealth::Ok, &reason)?;
+                                health.update_and_persist(&config.general.data_dir, next);
+                            }
+                            Opened::Degraded(reason) => {
+                                baseline = false;
+                                let _ = writeln!(io::stderr(), "{}", format_degraded_log(&reason));
+                                let next = fresh_health(clock, BpfHealth::Degraded, &reason)?;
+                                health.update_and_persist(&config.general.data_dir, next);
+                            }
+                        }
+                    } else if link.is_live() {
+                        reconcile_tracked_slots_for_reload(
+                            &mut tracked,
+                            &mut pending_zero_slots,
+                            &config.services.units,
+                        );
+                        link.set_slot_count(config.services.units.len());
+                    }
+                }
+
+                if baseline || plan.has_hot_changes() {
+                    baseline = false;
+                    let env = FlushEnv {
+                        config: &config,
+                        clock,
+                        nic: &nic,
+                        store: &store,
+                        quiet,
+                    };
+                    flush_with(
+                        &env,
+                        &FsCgroupTree,
+                        &mut link,
+                        &mut tracked,
+                        &mut pending_zero_slots,
+                        &mut health,
+                        CollectWake::Tick,
+                        RollupInput::Prepared(&prepared),
+                    )?;
+                }
+
+                let done = Instant::now();
+                next_tick = done + FLUSH_INTERVAL;
+                next_rescan = done + RESCAN_INTERVAL;
+                throttle.record_rescan(done);
+                let _ = writeln!(io::stderr(), "{}", format_reload_applied_log(config_path));
+                continue;
+            }
+            None => {}
         }
 
         let now = Instant::now();
@@ -188,7 +413,7 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
                 overflow_due |= drained_overflow;
             }
         }
-        let prepared = load_service_rollup(config, &FsCgroupTree);
+        let prepared = load_service_rollup(&config, &FsCgroupTree);
         if let Some(watch) = watches.as_mut() {
             sync_watches(watch, &prepared);
         }
@@ -198,6 +423,13 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
                 let primary_name = &config.primary_interface().name;
                 let current = read_ifindex(primary_name);
                 if current != bound {
+                    let env = FlushEnv {
+                        config: &config,
+                        clock,
+                        nic: &nic,
+                        store: &store,
+                        quiet,
+                    };
                     flush_with(
                         &env,
                         &FsCgroupTree,
@@ -224,7 +456,7 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
         }
 
         if config.services.enabled && !link.is_live() && (tick_due || overflow_due) {
-            match open_enabled(config, &prepared) {
+            match open_enabled(&config, &prepared) {
                 Opened::Ready {
                     link: opened,
                     reason,
@@ -259,6 +491,13 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
             CollectWake::Rescan
         };
         baseline = false;
+        let env = FlushEnv {
+            config: &config,
+            clock,
+            nic: &nic,
+            store: &store,
+            quiet,
+        };
         flush_with(
             &env,
             &FsCgroupTree,
@@ -532,5 +771,238 @@ mod tests {
             format_degraded_log(""),
             "warning: service attribution degraded"
         );
+
+        let reload_err = format_reload_error_log(Path::new("/etc/netledger/config.toml"), &"boom");
+        assert_eq!(
+            reload_err,
+            "error: failed to reload config '/etc/netledger/config.toml': boom; keeping active configuration"
+        );
+        assert_eq!(
+            format_reload_applied_log(Path::new("/etc/netledger/config.toml")),
+            "info: reloaded config from '/etc/netledger/config.toml'"
+        );
+    }
+
+    fn parse_cfg(toml_str: &str) -> Config {
+        Config::from_toml_str(toml_str).unwrap()
+    }
+
+    #[test]
+    fn plan_config_reload_applies_hot_reloadable_fields_without_warnings() {
+        let active = parse_cfg(
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [services]
+            enabled = true
+            units = ["ssh.socket"]
+            "#,
+        );
+        let candidate = parse_cfg(
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "Asia/Shanghai"
+
+            [[interfaces]]
+            name = "ens3"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [services]
+            enabled = true
+            units = ["ssh.socket", "edge-proxy.service"]
+            "#,
+        );
+
+        let plan = plan_config_reload(&active, candidate.clone());
+        assert!(plan.warnings.is_empty());
+        assert!(plan.primary_changed);
+        assert!(plan.interfaces_changed);
+        assert!(plan.units_changed);
+        assert!(plan.timezone_changed);
+        assert!(plan.has_hot_changes());
+        assert_eq!(plan.next_config, candidate);
+    }
+
+    #[test]
+    fn plan_config_reload_warns_and_preserves_restart_only_fields_while_applying_hot_changes() {
+        let active = parse_cfg(
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [services]
+            enabled = false
+            units = []
+            "#,
+        );
+        let candidate = parse_cfg(
+            r#"
+            [general]
+            data_dir = "/srv/netledger"
+            timezone = "Asia/Shanghai"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [services]
+            enabled = true
+            units = ["edge-proxy.service"]
+            "#,
+        );
+
+        let plan = plan_config_reload(&active, candidate);
+        assert_eq!(plan.warnings.len(), 2);
+        assert!(plan.warnings[0].contains("general.data_dir"));
+        assert!(plan.warnings[0].contains("systemctl restart netledger.service"));
+        assert!(plan.warnings[1].contains("services.enabled"));
+        assert!(plan.warnings[1].contains("systemctl restart netledger.service"));
+
+        // Restart-only fields keep active values; capabilities must never be re-acquired.
+        assert_eq!(
+            plan.next_config.general.data_dir,
+            std::path::PathBuf::from("/var/lib/netledger")
+        );
+        assert!(!plan.next_config.services.enabled);
+
+        // Hot-reloadable fields are still applied.
+        assert_eq!(plan.next_config.general.timezone, "Asia/Shanghai");
+        assert_eq!(interface_names(&plan.next_config), vec!["eth0", "wg0"]);
+        assert_eq!(plan.next_config.services.units, vec!["edge-proxy.service"]);
+        assert!(!plan.primary_changed);
+        assert!(plan.interfaces_changed);
+        assert!(plan.units_changed);
+        assert!(plan.timezone_changed);
+    }
+
+    #[test]
+    fn reload_config_from_path_is_fail_closed_on_invalid_configs() {
+        let active = parse_cfg(
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+            "#,
+        );
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "netledger-reload-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.toml");
+        assert!(reload_config_from_path(&active, &missing).is_err());
+
+        let bad_toml = dir.join("bad.toml");
+        std::fs::write(&bad_toml, "[general\ndata_dir = ").unwrap();
+        assert!(reload_config_from_path(&active, &bad_toml).is_err());
+
+        let unknown_field = dir.join("unknown.toml");
+        std::fs::write(
+            &unknown_field,
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+            bogus = true
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        )
+        .unwrap();
+        assert!(reload_config_from_path(&active, &unknown_field).is_err());
+
+        let bad_unit = dir.join("bad-unit.toml");
+        std::fs::write(
+            &bad_unit,
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+
+            [services]
+            enabled = true
+            units = ["../escape.service"]
+            "#,
+        )
+        .unwrap();
+        assert!(reload_config_from_path(&active, &bad_unit).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_tracked_slots_preserves_stable_slots_and_queues_removed_or_shifted_slots() {
+        let mut tracked = vec![
+            Tracked {
+                slot: 0,
+                state: crate::cgroup::UnitSlot {
+                    unit: "a.service".to_string(),
+                    generation_id: 10,
+                    rx_bytes: 100,
+                    tx_bytes: 50,
+                },
+            },
+            Tracked {
+                slot: 1,
+                state: crate::cgroup::UnitSlot {
+                    unit: "b.service".to_string(),
+                    generation_id: 20,
+                    rx_bytes: 200,
+                    tx_bytes: 80,
+                },
+            },
+        ];
+        let mut pending = BTreeSet::new();
+
+        // Appending a new unit keeps existing slots untouched.
+        reconcile_tracked_slots_for_reload(
+            &mut tracked,
+            &mut pending,
+            &[
+                "a.service".to_string(),
+                "b.service".to_string(),
+                "c.service".to_string(),
+            ],
+        );
+        assert_eq!(tracked.len(), 2);
+        assert!(pending.is_empty());
+
+        // Removing the first unit shifts b.service from slot 1 to slot 0: both old slots are queued.
+        reconcile_tracked_slots_for_reload(&mut tracked, &mut pending, &["b.service".to_string()]);
+        assert!(tracked.is_empty());
+        assert_eq!(pending, BTreeSet::from([0, 1]));
     }
 }

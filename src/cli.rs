@@ -923,7 +923,7 @@ where
                     return 1;
                 }
             };
-            match collect::run(&cfg, runtime.clock(), quiet) {
+            match collect::run(&cfg, &config_path, runtime.clock(), quiet) {
                 Ok(()) => 0,
                 Err(e) => {
                     let _ = writeln!(err, "error: {e}");

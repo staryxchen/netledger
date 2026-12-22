@@ -101,6 +101,10 @@ impl AttachHandle {
         self.ifindex
     }
 
+    pub fn set_slot_count(&mut self, slot_count: usize) {
+        self.slot_count = slot_count.min(SLOT_LEN);
+    }
+
     pub fn remove_stale_ids(
         &mut self,
         active_ids: &[(u64, u32)],

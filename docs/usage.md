@@ -100,9 +100,11 @@ netledger collect --quiet
 
 `services.enabled = false` 时，进程先丢掉全部 capabilities，只统计已配置网卡，不加载 eBPF。主进程的 `CapEff`、`CapPrm`、`CapAmb`、`CapInh` 都是空的。
 
-改了 `enabled` 或 `units` 之后，执行 `systemctl restart netledger.service`。没有 reload。
+改了 `interfaces`、`general.timezone` 或 `services.units` 之后，可以执行 `systemctl reload netledger.service`（或直接向进程发送 `SIGHUP`）原地重载，无需重启采集进程。收到 `SIGHUP` 时，`collect` 先解析并校验配置文件；若配置无效则向 stderr 输出错误并保持当前生效配置不变。校验通过后，先按旧配置将待落盘的网卡和服务增量写盘，再原地应用新配置、同步 cgroup 监听并对账 eBPF 槽位；如果 eBPF 正在运行且主网卡名称变化，会卸载旧挂载并重新挂到新主网卡（挂载失败时将 `collect-health.json` 记为 `degraded`）。
 
-收到 `SIGTERM` 时，先把当前增量写完再退出。`netledger.service` 用这个信号代替关机前再采一次。
+`services.enabled` 和 `general.data_dir` 不支持热重载。修改这两项后触发重载时，`collect` 会输出告警提示执行 `systemctl restart netledger.service`，保留这两项的当前生效值（权限已丢弃时绝不尝试重新获取权限或挂载 eBPF），但同一文件中的其他可热重载变更仍会生效。
+
+收到 `SIGTERM` 或 `SIGINT` 时，先把当前增量写完再退出（与 `SIGHUP` 同时到达时退出信号优先）。`netledger.service` 用 `SIGTERM` 代替关机前再采一次。
 
 服务统计打开后，`collect-health.json` 里的 `bpf` 应为 `ok`。部署、权限和真机检查见 [部署指南](deploy.md)。
 
