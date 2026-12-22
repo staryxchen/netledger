@@ -1,9 +1,8 @@
 use std::fmt::Write as _;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use jiff::tz::TimeZone;
 
@@ -12,8 +11,6 @@ use crate::config::{Config, DEFAULT_DATA_DIR, DEFAULT_TIMEZONE};
 
 const CONFIG_FILE_MODE: u32 = 0o644;
 const CONFIG_DIR_MODE: u32 = 0o755;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitOptions {
@@ -151,10 +148,9 @@ pub fn run_init(opts: &InitOptions, probe: &dyn EnvProbe) -> Result<InitOutcome,
 }
 
 fn atomic_write_config(target: &Path, payload: &[u8]) -> Result<(), String> {
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("invalid config path '{}'", target.display()))?;
+    if target.file_name().and_then(|n| n.to_str()).is_none() {
+        return Err(format!("invalid config path '{}'", target.display()));
+    }
 
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -170,32 +166,8 @@ fn atomic_write_config(target: &Path, payload: &[u8]) -> Result<(), String> {
         })?;
     }
 
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(CONFIG_FILE_MODE)
-            .open(&tmp_path)?;
-        file.write_all(payload)?;
-        file.set_permissions(fs::Permissions::from_mode(CONFIG_FILE_MODE))?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp_path, target)?;
-        sync_dir(parent)?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to write config '{}': {err}",
-            target.display()
-        ));
-    }
-    Ok(())
+    crate::ledger::atomic_write_bytes(target, payload, Some(CONFIG_FILE_MODE))
+        .map_err(|err| format!("failed to write config '{}': {err}", target.display()))
 }
 
 fn create_dir_all_with_mode(dir: &Path, mode: u32) -> io::Result<()> {
@@ -220,11 +192,6 @@ fn create_dir_all_with_mode(dir: &Path, mode: u32) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    let handle = File::open(dir)?;
-    handle.sync_all()
 }
 
 #[cfg(test)]

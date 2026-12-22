@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -798,31 +799,37 @@ fn read_optional_string(path: &Path) -> Result<Option<String>, LedgerError> {
     }
 }
 
-pub(crate) fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> Result<(), LedgerError> {
-    let parent = target.parent().ok_or_else(|| {
-        LedgerError::new(format!(
-            "target '{}' has no parent directory",
-            target.display()
-        ))
+pub(crate) fn atomic_write_bytes(
+    target: &Path,
+    payload: &[u8],
+    mode: Option<u32>,
+) -> io::Result<()> {
+    let file_name = target.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid target path '{}'", target.display()),
+        )
     })?;
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| LedgerError::new(format!("invalid target path '{}'", target.display())))?;
 
-    let mut payload = serde_json::to_vec_pretty(value)
-        .map_err(|err| LedgerError::new(format!("failed to serialize JSON: {err}")))?;
-    payload.push(b'\n');
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
 
     let write_res = (|| -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(&payload)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        if let Some(m) = mode {
+            options.mode(m);
+        }
+        let mut file = options.open(&tmp_path)?;
+        file.write_all(payload)?;
+        if let Some(m) = mode {
+            file.set_permissions(fs::Permissions::from_mode(m))?;
+        }
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, target)?;
@@ -832,12 +839,35 @@ pub(crate) fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> Resul
 
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn atomic_write_json<T: Serialize>(target: &Path, value: &T) -> Result<(), LedgerError> {
+    if target.parent().is_none() {
         return Err(LedgerError::new(format!(
-            "atomic write to '{}' failed: {err}",
+            "target '{}' has no parent directory",
             target.display()
         )));
     }
-    Ok(())
+    if target.file_name().and_then(|n| n.to_str()).is_none() {
+        return Err(LedgerError::new(format!(
+            "invalid target path '{}'",
+            target.display()
+        )));
+    }
+
+    let mut payload = serde_json::to_vec_pretty(value)
+        .map_err(|err| LedgerError::new(format!("failed to serialize JSON: {err}")))?;
+    payload.push(b'\n');
+
+    atomic_write_bytes(target, &payload, None).map_err(|err| {
+        LedgerError::new(format!(
+            "atomic write to '{}' failed: {err}",
+            target.display()
+        ))
+    })
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -1674,6 +1704,101 @@ mod tests {
             full[&d_active].interfaces["eth0"],
             TrafficBytes::new(50, 60)
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn has_tmp_files(dir: &Path) -> bool {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().to_string_lossy().contains(".tmp."))
+    }
+
+    #[test]
+    fn atomic_write_bytes_writes_default_and_overwrites_target() {
+        let dir = temp_dir("atomic-bytes-default");
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.bin");
+
+        atomic_write_bytes(&target, b"first payload\n", None).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first payload\n");
+        assert!(!has_tmp_files(&dir));
+
+        atomic_write_bytes(&target, b"second payload\n", None).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"second payload\n");
+        assert!(!has_tmp_files(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_bytes_applies_explicit_mode_overriding_umask() {
+        let dir = temp_dir("atomic-bytes-mode");
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = dir.join("config.toml");
+        atomic_write_bytes(&cfg, b"key = 1\n", Some(0o644)).unwrap();
+        let cfg_mode = fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(cfg_mode, 0o644);
+        assert_eq!(fs::read(&cfg).unwrap(), b"key = 1\n");
+
+        // 0o664 has group-write set, which default umask (0o022) would clear unless set_permissions runs.
+        let group_rw = dir.join("group.bin");
+        atomic_write_bytes(&group_rw, b"shared\n", Some(0o664)).unwrap();
+        let group_mode = fs::metadata(&group_rw).unwrap().permissions().mode() & 0o777;
+        assert_eq!(group_mode, 0o664);
+        assert!(!has_tmp_files(&dir));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_bytes_handles_relative_filename_without_parent() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let rel_path = PathBuf::from(format!(
+            ".netledger-atomic-rel-{}-{nanos}.test",
+            std::process::id()
+        ));
+        let _guard = RemoveOnDrop(rel_path.clone());
+
+        assert_eq!(rel_path.parent(), Some(Path::new("")));
+        atomic_write_bytes(&rel_path, b"relative\n", Some(0o644)).unwrap();
+        assert_eq!(fs::read(&rel_path).unwrap(), b"relative\n");
+        let mode = fs::metadata(&rel_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+    }
+
+    #[test]
+    fn atomic_write_bytes_cleans_up_temp_file_on_failure() {
+        let dir = temp_dir("atomic-bytes-fail");
+        fs::create_dir_all(&dir).unwrap();
+
+        // Target is an existing directory, so fs::rename must fail and clean up the temp file.
+        let target_dir = dir.join("occupied");
+        fs::create_dir(&target_dir).unwrap();
+        let err = atomic_write_bytes(&target_dir, b"will fail", None).unwrap_err();
+        assert!(err.kind() != io::ErrorKind::NotFound);
+        assert!(!has_tmp_files(&dir));
+
+        // Missing parent directory fails cleanly without creating anything.
+        let missing_parent = dir.join("does-not-exist").join("file.bin");
+        let err = atomic_write_bytes(&missing_parent, b"will fail", None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // Path without a valid filename fails with InvalidInput.
+        let err = atomic_write_bytes(Path::new("/"), b"will fail", None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
         let _ = fs::remove_dir_all(&dir);
     }
