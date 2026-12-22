@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use crate::check::{EnvProbe, LinuxEnvProbe, run_check};
@@ -468,11 +468,15 @@ where
             match build_status(&cfg, interface.as_deref(), snap.wall_time, &store) {
                 Ok(report) => {
                     if json {
-                        let _ = writeln!(out, "{}", report.render_json());
+                        let mut buf = BufWriter::new(&mut out);
+                        let _ = report.write_json(&mut buf);
+                        let _ = buf.flush();
                     } else if compact {
                         let _ = out.write_all(report.render_compact().as_bytes());
                     } else {
-                        let _ = out.write_all(report.render_table(&cfg.timezone()).as_bytes());
+                        let mut buf = BufWriter::new(&mut out);
+                        let _ = report.write_table(&cfg.timezone(), &mut buf);
+                        let _ = buf.flush();
                     }
                     0
                 }
@@ -515,11 +519,13 @@ where
                 by_service,
             ) {
                 Ok(report) => {
+                    let mut buf = BufWriter::new(&mut out);
                     if json {
-                        let _ = writeln!(out, "{}", report.render_json());
+                        let _ = report.write_json(&mut buf);
                     } else {
-                        let _ = out.write_all(report.render_table().as_bytes());
+                        let _ = report.write_table(&mut buf);
                     }
+                    let _ = buf.flush();
                     0
                 }
                 Err(e) => {

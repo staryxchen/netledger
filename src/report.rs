@@ -882,4 +882,143 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn write_table_and_write_json_match_render_methods_byte_for_byte() {
+        let dir = temp_dir("stream-parity");
+        let cfg = enabled_config(&dir);
+        let tz = cfg.timezone();
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let d1 = Date::constant(2026, 12, 1);
+        let d2 = Date::constant(2026, 12, 4);
+
+        let mut b1 = DayBucket::new(d1);
+        b1.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(500 * 1024, 1_500 * 1024),
+        );
+        b1.add_traffic(
+            &EntityKey::Service("edge-proxy.service".to_string()),
+            TrafficBytes::new(700 * 1024, 1_000 * 1024),
+        );
+
+        let mut b2 = DayBucket::new(d2);
+        b2.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(4 * 1024_u64.pow(3), 8 * 1024_u64.pow(3)),
+        );
+        b2.add_traffic(
+            &EntityKey::Service("edge-proxy.service".to_string()),
+            TrafficBytes::new(3 * 1024_u64.pow(3), 9 * 1024_u64.pow(3)),
+        );
+        b2.add_traffic(
+            &EntityKey::Service("ssh.socket".to_string()),
+            TrafficBytes::new(512, 2048),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 3;
+        state.updated_at = Some("2026-12-04T04:00:00Z".to_string());
+        state.active_day = Some(b2);
+        state.anomalies.reboots = 2;
+        state.anomalies.counter_wraps = 1;
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 1,
+                boot_time_ns: 100,
+                wall_time: "2026-12-04T04:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: true,
+            },
+        );
+        store
+            .commit(&lock, &BTreeMap::from([(d1, b1)]), &state)
+            .unwrap();
+        drop(lock);
+
+        crate::collect::write_health(
+            &dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Degraded,
+                "attach failed: clsact",
+                "2026-12-04T04:00:00Z",
+            ),
+        )
+        .unwrap();
+
+        let now: Timestamp = "2026-12-04T04:00:00Z".parse().unwrap();
+        let status = build_status(&cfg, None, now, &store).unwrap();
+
+        let mut status_table_buf = Vec::new();
+        status.write_table(&tz, &mut status_table_buf).unwrap();
+        assert_eq!(status_table_buf, status.render_table(&tz).as_bytes());
+
+        let mut status_json_buf = Vec::new();
+        status.write_json(&mut status_json_buf).unwrap();
+        let status_json_expected = format!("{}\n", status.render_json());
+        assert_eq!(status_json_buf, status_json_expected.as_bytes());
+        assert!(!status.render_json().ends_with('\n'));
+        assert_eq!(
+            status.render_json(),
+            serde_json::to_string_pretty(&status).unwrap()
+        );
+
+        for (granularity, by_service) in [
+            (HistoryGranularity::Daily, false),
+            (HistoryGranularity::Daily, true),
+            (HistoryGranularity::Monthly, true),
+        ] {
+            let hist = build_history(&cfg, None, granularity, 30, now, &store, by_service).unwrap();
+
+            let mut hist_table_buf = Vec::new();
+            hist.write_table(&mut hist_table_buf).unwrap();
+            assert_eq!(hist_table_buf, hist.render_table().as_bytes());
+
+            let mut hist_json_buf = Vec::new();
+            hist.write_json(&mut hist_json_buf).unwrap();
+            let hist_json_expected = format!("{}\n", hist.render_json());
+            assert_eq!(hist_json_buf, hist_json_expected.as_bytes());
+            assert!(!hist.render_json().ends_with('\n'));
+            assert_eq!(
+                hist.render_json(),
+                serde_json::to_string_pretty(&hist).unwrap()
+            );
+        }
+
+        // Empty history "(no data)" parity check.
+        let empty_dir = temp_dir("stream-parity-empty");
+        let empty_cfg = test_config(&empty_dir, "UTC");
+        let empty_store = LedgerStore::new(&empty_dir);
+        let empty_status = build_status(&empty_cfg, None, now, &empty_store).unwrap();
+        let mut empty_status_buf = Vec::new();
+        empty_status
+            .write_table(&empty_cfg.timezone(), &mut empty_status_buf)
+            .unwrap();
+        assert_eq!(
+            empty_status_buf,
+            empty_status.render_table(&empty_cfg.timezone()).as_bytes()
+        );
+
+        let empty_hist = build_history(
+            &empty_cfg,
+            None,
+            HistoryGranularity::Daily,
+            30,
+            now,
+            &empty_store,
+            false,
+        )
+        .unwrap();
+        let mut empty_hist_buf = Vec::new();
+        empty_hist.write_table(&mut empty_hist_buf).unwrap();
+        assert_eq!(empty_hist_buf, empty_hist.render_table().as_bytes());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&empty_dir);
+    }
 }
