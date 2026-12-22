@@ -888,11 +888,11 @@ impl World {
 
         let mut anomalies = AnomalyCounts::default();
         let mut clock_jump_recorded = false;
-        if let Some(prev_date) = self.active_date
-            && prev_date > curr_date
-        {
-            anomalies.clock_jumps = 1;
-            clock_jump_recorded = true;
+        if let Some(prev_date) = self.active_date {
+            if prev_date > curr_date {
+                anomalies.clock_jumps = 1;
+                clock_jump_recorded = true;
+            }
         }
 
         let mut expected_order = Vec::new();
@@ -2034,11 +2034,10 @@ impl BpfOracle {
     }
 
     fn account_ingress(&mut self, cpu: usize, packet: &Packet) -> i32 {
-        if self.primary != 0
-            && packet.ingress_ifindex == self.primary
-            && let Some(slot) = self.resolve(packet)
-        {
-            self.add(cpu, slot, packet.len, true);
+        if self.primary != 0 && packet.ingress_ifindex == self.primary {
+            if let Some(slot) = self.resolve(packet) {
+                self.add(cpu, slot, packet.len, true);
+            }
         }
         netledger_bpf_abi::CGROUP_SKB_ALLOW
     }

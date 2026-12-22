@@ -593,13 +593,16 @@ pub fn rollup_units(tree: &dyn CgroupTree, units: &[&str]) -> Result<CgroupRollu
     })
 }
 
-struct UnitResolution {
-    resolved: Vec<Option<ResolvedUnit>>,
-    search_limited: Vec<String>,
+pub(crate) struct UnitResolution {
+    pub(crate) resolved: Vec<Option<ResolvedUnit>>,
+    pub(crate) search_limited: Vec<String>,
     visited: usize,
 }
 
-fn resolve_units(tree: &dyn CgroupTree, units: &[&str]) -> Result<UnitResolution, CgroupError> {
+pub(crate) fn resolve_units(
+    tree: &dyn CgroupTree,
+    units: &[&str],
+) -> Result<UnitResolution, CgroupError> {
     let mut resolved: Vec<Option<ResolvedUnit>> = vec![None; units.len()];
     let mut pending_indices = Vec::new();
     let mut pending_by_name: BTreeMap<&str, usize> = BTreeMap::new();
@@ -794,11 +797,10 @@ fn collect_subtree(
         if sample.len() >= MAX_TRUNCATION_SAMPLES {
             break;
         }
-        if let Some(id) = tree.cgroup_id(&child)
-            && !kept_ids.contains(&id)
-            && !sample.contains(&id)
-        {
-            sample.push(id);
+        if let Some(id) = tree.cgroup_id(&child) {
+            if !kept_ids.contains(&id) && !sample.contains(&id) {
+                sample.push(id);
+            }
         }
     }
     SubtreeWalk {

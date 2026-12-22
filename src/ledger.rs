@@ -610,9 +610,7 @@ impl LedgerStore {
                             self.data_dir.display()
                         ))
                     })?;
-                    if let Some(name) = entry.file_name().to_str()
-                        && let Some(year) = parse_archive_year(name)
-                    {
+                    if let Some(year) = entry.file_name().to_str().and_then(parse_archive_year) {
                         earliest = Some(earliest.map_or(year, |prev| prev.min(year)));
                     }
                 }
@@ -626,9 +624,7 @@ impl LedgerStore {
             }
         }
 
-        if let Some(current) = self.read_current()?
-            && let Some(active) = &current.active_day
-        {
+        if let Some(active) = self.read_current()?.and_then(|current| current.active_day) {
             let year = active.parsed_date()?.year();
             earliest = Some(earliest.map_or(year, |prev| prev.min(year)));
         }
@@ -691,9 +687,7 @@ fn merge_live_state(
                     .merge_from(active);
             }
         }
-    } else if let Some(current) = current
-        && let Some(active) = &current.active_day
-    {
+    } else if let Some(active) = current.and_then(|current| current.active_day.as_ref()) {
         let date = active.parsed_date()?;
         if date >= start && date <= end {
             merged

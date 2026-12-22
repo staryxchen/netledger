@@ -373,7 +373,9 @@ pub fn build_history_with_query(
 ) -> Result<HistoryReport, ReportError> {
     let by_service = query.by_service;
     if by_service && !config.services.enabled {
-        return Err(ReportError::new("service attribution is disabled"));
+        return Err(ReportError::new(
+            "service attribution is disabled (set [services] enabled = true in config to enable it)",
+        ));
     }
     let iface = resolve_interface(config, requested_iface)?.to_string();
     if by_service && iface != config.primary_interface().name {
@@ -393,27 +395,28 @@ pub fn build_history_with_query(
                 "--begin, --end, and --top are only supported for daily history",
             ));
         }
-        if let Some(top) = query.top
-            && (top == 0 || top > MAX_HISTORY_DAYS)
-        {
-            return Err(ReportError::new(format!(
-                "--top must be between 1 and {MAX_HISTORY_DAYS}"
-            )));
+        if let Some(top) = query.top {
+            if top == 0 || top > MAX_HISTORY_DAYS {
+                return Err(ReportError::new(format!(
+                    "--top must be between 1 and {MAX_HISTORY_DAYS}"
+                )));
+            }
         }
-        if let (Some(begin), Some(end)) = (query.begin, query.end)
-            && begin > end
-        {
-            return Err(ReportError::new(format!(
-                "--begin ({begin}) cannot be later than --end ({end})"
-            )));
+        if let (Some(begin), Some(end)) = (query.begin, query.end) {
+            if begin > end {
+                return Err(ReportError::new(format!(
+                    "--begin ({begin}) cannot be later than --end ({end})"
+                )));
+            }
         }
-        if query.end.is_none()
-            && let Some(begin) = query.begin
-            && begin > today
-        {
-            return Err(ReportError::new(format!(
-                "--begin ({begin}) cannot be later than today ({today})"
-            )));
+        if query.end.is_none() {
+            if let Some(begin) = query.begin {
+                if begin > today {
+                    return Err(ReportError::new(format!(
+                        "--begin ({begin}) cannot be later than today ({today})"
+                    )));
+                }
+            }
         }
 
         let effective_end = query.end.unwrap_or(today);
