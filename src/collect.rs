@@ -142,9 +142,11 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
         if !tick_due && !rescan_due && !overflow_due {
             continue;
         }
-        if !poll_watches && let Some(watch) = watches.as_mut() {
-            let (_, drained_overflow) = watch.drain_events();
-            overflow_due |= drained_overflow;
+        if !poll_watches {
+            if let Some(watch) = watches.as_mut() {
+                let (_, drained_overflow) = watch.drain_events();
+                overflow_due |= drained_overflow;
+            }
         }
         let prepared = load_service_rollup(config, &FsCgroupTree);
         if let Some(watch) = watches.as_mut() {
@@ -152,24 +154,27 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
         }
         log_attached_rollup_error(&link, &prepared);
 
-        if tick_due && let Some(bound) = link.bound_ifindex() {
-            let current = read_ifindex(&config.primary_interface().name);
-            if current != bound {
-                flush_with(
-                    &env,
-                    &FsCgroupTree,
-                    &mut link,
-                    &mut tracked,
-                    &mut pending_zero_slots,
-                    &mut health,
-                    CollectWake::Tick,
-                    RollupInput::Prepared(&prepared),
-                )?;
-                link.shutdown();
-                tracked.clear();
-                pending_zero_slots.clear();
-                let next = fresh_health(clock, BpfHealth::Degraded, "primary interface changed")?;
-                health.update_and_persist(&config.general.data_dir, next);
+        if tick_due {
+            if let Some(bound) = link.bound_ifindex() {
+                let current = read_ifindex(&config.primary_interface().name);
+                if current != bound {
+                    flush_with(
+                        &env,
+                        &FsCgroupTree,
+                        &mut link,
+                        &mut tracked,
+                        &mut pending_zero_slots,
+                        &mut health,
+                        CollectWake::Tick,
+                        RollupInput::Prepared(&prepared),
+                    )?;
+                    link.shutdown();
+                    tracked.clear();
+                    pending_zero_slots.clear();
+                    let next =
+                        fresh_health(clock, BpfHealth::Degraded, "primary interface changed")?;
+                    health.update_and_persist(&config.general.data_dir, next);
+                }
             }
         }
 
@@ -321,11 +326,12 @@ fn wait_timeout(
     if enabled && next_rescan < deadline {
         deadline = next_rescan;
     }
-    if enabled
-        && let Some(debounce_at) = inotify_deadline
-        && debounce_at < deadline
-    {
-        deadline = debounce_at;
+    if enabled {
+        if let Some(debounce_at) = inotify_deadline {
+            if debounce_at < deadline {
+                deadline = debounce_at;
+            }
+        }
     }
     if deadline <= now {
         return 0;
