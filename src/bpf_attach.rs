@@ -3,6 +3,7 @@
 //! This module is compiled only with `--features ebpf`. The default egress hook is
 //! clsact. tcx is selected only when the caller asks for it.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::mem::size_of;
 use std::os::fd::AsFd;
@@ -57,7 +58,8 @@ pub struct AttachHandle {
     ingress: Option<CgroupSkbLink>,
     egress: Option<SchedClassifierLink>,
     ifindex: u32,
-    known_ids: Vec<(u64, u32)>,
+    nr_cpus: usize,
+    known_ids: BTreeMap<u64, u32>,
 }
 
 impl AttachHandle {
@@ -78,8 +80,7 @@ impl AttachHandle {
     }
 
     pub fn zero_slot(&mut self, slot: u32) -> Result<(), String> {
-        let cpus = aya::util::nr_cpus().map_err(|(_, err)| error_chain(&err))?;
-        let zeros = vec![MapCounters::default(); cpus.get() as usize];
+        let zeros = vec![MapCounters::default(); self.nr_cpus];
         let values = PerCpuValues::try_from(zeros).map_err(|err| error_chain(&err))?;
         let map = self
             .ebpf
@@ -102,78 +103,97 @@ impl AttachHandle {
         reset_slots: &[u32],
         preserve_slots: &[u32],
     ) -> Result<(), String> {
-        let (kept, failed) = {
-            let map = self
-                .ebpf
-                .map_mut("CGROUP_SLOTS")
-                .ok_or("missing CGROUP_SLOTS map")?;
-            let mut slots: HashMap<_, u64, u32> =
-                HashMap::try_from(map).map_err(|err| error_chain(&err))?;
-            let mut kept = Vec::with_capacity(self.known_ids.len());
-            let mut failed: Option<String> = None;
-            for &(id, slot) in &self.known_ids {
-                if preserve_slots.contains(&slot) && !reset_slots.contains(&slot) {
-                    kept.push((id, slot));
-                    continue;
-                }
-                let stale = !active_ids.contains(&(id, slot)) || reset_slots.contains(&slot);
-                if !stale {
-                    kept.push((id, slot));
-                    continue;
-                }
-                match slots.remove(&id) {
-                    Ok(()) => {}
-                    Err(err) if is_missing_key_error(&err) => {}
-                    Err(err) => {
-                        kept.push((id, slot));
-                        if failed.is_none() {
-                            failed = Some(error_chain(&err));
-                        }
-                    }
-                }
-            }
-            (kept, failed)
-        };
-        self.known_ids = kept;
-        match failed {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        let map = self
+            .ebpf
+            .map_mut("CGROUP_SLOTS")
+            .ok_or("missing CGROUP_SLOTS map")?;
+        let mut slots: HashMap<_, u64, u32> =
+            HashMap::try_from(map).map_err(|err| error_chain(&err))?;
+        remove_stale_ids_with(
+            &mut self.known_ids,
+            active_ids,
+            reset_slots,
+            preserve_slots,
+            |id| match slots.remove(&id) {
+                Ok(()) => Ok(()),
+                Err(err) if is_missing_key_error(&err) => Ok(()),
+                Err(err) => Err(error_chain(&err)),
+            },
+        )
     }
 
     pub fn insert_ids(&mut self, active_ids: &[(u64, u32)]) -> Result<(), String> {
-        let (known, failed) = {
-            let map = self
-                .ebpf
-                .map_mut("CGROUP_SLOTS")
-                .ok_or("missing CGROUP_SLOTS map")?;
-            let mut slots: HashMap<_, u64, u32> =
-                HashMap::try_from(map).map_err(|err| error_chain(&err))?;
-            let mut known = self.known_ids.clone();
-            let mut failed = None;
-            for &(id, slot) in active_ids {
-                if known
-                    .iter()
-                    .any(|&(known_id, known_slot)| known_id == id && known_slot != slot)
-                {
-                    continue;
+        let map = self
+            .ebpf
+            .map_mut("CGROUP_SLOTS")
+            .ok_or("missing CGROUP_SLOTS map")?;
+        let mut slots: HashMap<_, u64, u32> =
+            HashMap::try_from(map).map_err(|err| error_chain(&err))?;
+        insert_ids_with(&mut self.known_ids, active_ids, |id, slot| {
+            slots.insert(&id, &slot, 0).map_err(|err| error_chain(&err))
+        })
+    }
+}
+
+fn remove_stale_ids_with<F>(
+    known_ids: &mut BTreeMap<u64, u32>,
+    active_ids: &[(u64, u32)],
+    reset_slots: &[u32],
+    preserve_slots: &[u32],
+    mut remove: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64) -> Result<(), String>,
+{
+    let active_set: BTreeSet<(u64, u32)> = active_ids.iter().copied().collect();
+    let reset_set: BTreeSet<u32> = reset_slots.iter().copied().collect();
+    let preserve_set: BTreeSet<u32> = preserve_slots.iter().copied().collect();
+
+    let mut failed: Option<String> = None;
+    known_ids.retain(|&id, &mut slot| {
+        if preserve_set.contains(&slot) && !reset_set.contains(&slot) {
+            return true;
+        }
+        let stale = !active_set.contains(&(id, slot)) || reset_set.contains(&slot);
+        if !stale {
+            return true;
+        }
+        match remove(id) {
+            Ok(()) => false,
+            Err(err) => {
+                if failed.is_none() {
+                    failed = Some(err);
                 }
-                if let Err(err) = slots.insert(&id, &slot, 0) {
-                    failed = Some(error_chain(&err));
-                    break;
-                }
-                if !known.contains(&(id, slot)) {
-                    known.push((id, slot));
-                }
+                true
             }
-            (known, failed)
-        };
-        self.known_ids = known;
-        match failed {
-            Some(err) => Err(err),
-            None => Ok(()),
+        }
+    });
+
+    match failed {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn insert_ids_with<F>(
+    known_ids: &mut BTreeMap<u64, u32>,
+    active_ids: &[(u64, u32)],
+    mut insert: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, u32) -> Result<(), String>,
+{
+    for &(id, slot) in active_ids {
+        match known_ids.get(&id) {
+            // Skip unchanged entries and avoid overwriting preserved or un-evicted slot conflicts.
+            Some(_) => continue,
+            None => {
+                insert(id, slot)?;
+                known_ids.insert(id, slot);
+            }
         }
     }
+    Ok(())
 }
 
 impl Drop for AttachHandle {
@@ -185,6 +205,9 @@ impl Drop for AttachHandle {
 
 pub fn attach(ifindex: u32, ids: &[(u64, u32)], hook: EgressHook) -> Result<AttachHandle, String> {
     let mut ebpf = Ebpf::load(ebpf_embed::embedded_elf()).map_err(|err| error_chain(&err))?;
+    let nr_cpus = aya::util::nr_cpus()
+        .map_err(|(_, err)| error_chain(&err))?
+        .get() as usize;
     set_ifindex(&mut ebpf, ifindex)?;
     insert_ids(&mut ebpf, ids)?;
     let mut handle = AttachHandle {
@@ -192,7 +215,8 @@ pub fn attach(ifindex: u32, ids: &[(u64, u32)], hook: EgressHook) -> Result<Atta
         ingress: None,
         egress: None,
         ifindex,
-        known_ids: ids.to_vec(),
+        nr_cpus,
+        known_ids: ids.iter().copied().collect(),
     };
     handle.ingress = Some(attach_ingress(&mut handle.ebpf)?);
     match hook {
@@ -301,4 +325,180 @@ fn attach_tcx(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, Stri
         )
         .map_err(|err| error_chain(&err))?;
     program.take_link(id).map_err(|err| error_chain(&err))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use netledger_bpf_abi::CGROUP_MAP_CAP;
+
+    use super::{insert_ids_with, is_missing_key_error, remove_stale_ids_with};
+
+    #[test]
+    fn steady_state_flush_issues_zero_map_updates_or_removals() {
+        let active: Vec<(u64, u32)> = (0..u64::from(CGROUP_MAP_CAP))
+            .map(|i| (10_000 + i, (i % 32) as u32))
+            .collect();
+        let mut known: BTreeMap<u64, u32> = active.iter().copied().collect();
+
+        let mut remove_calls = 0usize;
+        remove_stale_ids_with(&mut known, &active, &[], &[], |_| {
+            remove_calls += 1;
+            Ok(())
+        })
+        .expect("steady-state remove should succeed");
+
+        let mut insert_calls = 0usize;
+        insert_ids_with(&mut known, &active, |_, _| {
+            insert_calls += 1;
+            Ok(())
+        })
+        .expect("steady-state insert should succeed");
+
+        assert_eq!(remove_calls, 0);
+        assert_eq!(insert_calls, 0);
+        assert_eq!(known.len(), CGROUP_MAP_CAP as usize);
+    }
+
+    #[test]
+    fn sync_applies_only_additions_and_removals() {
+        let mut known = BTreeMap::from([(10, 0), (20, 1), (30, 2)]);
+        let active = vec![(20, 1), (40, 3), (50, 4)];
+
+        let mut removed = Vec::new();
+        remove_stale_ids_with(&mut known, &active, &[], &[], |id| {
+            removed.push(id);
+            Ok(())
+        })
+        .expect("remove should succeed");
+
+        let mut inserted = Vec::new();
+        insert_ids_with(&mut known, &active, |id, slot| {
+            inserted.push((id, slot));
+            Ok(())
+        })
+        .expect("insert should succeed");
+
+        assert_eq!(removed, vec![10, 30]);
+        assert_eq!(inserted, vec![(40, 3), (50, 4)]);
+        assert_eq!(known, BTreeMap::from([(20, 1), (40, 3), (50, 4)]));
+    }
+
+    #[test]
+    fn reset_slots_override_preserve_slots_and_preserve_keeps_absent_ids() {
+        // id 10 (slot 0): absent from active, preserved -> keep
+        // id 20 (slot 1): present in active, both preserved and reset -> remove (reset wins)
+        // id 30 (slot 2): present in active, reset only -> remove
+        // id 40 (slot 3): present in active, neither -> keep
+        let mut known = BTreeMap::from([(10, 0), (20, 1), (30, 2), (40, 3)]);
+        let active = vec![(20, 1), (30, 2), (40, 3)];
+
+        let mut removed = Vec::new();
+        remove_stale_ids_with(&mut known, &active, &[1, 2], &[0, 1], |id| {
+            removed.push(id);
+            Ok(())
+        })
+        .expect("remove should succeed");
+
+        assert_eq!(removed, vec![20, 30]);
+        assert_eq!(known, BTreeMap::from([(10, 0), (40, 3)]));
+    }
+
+    #[test]
+    fn insert_skips_slot_conflicts_and_duplicate_active_ids() {
+        // id 10 is already mapped to slot 0 (e.g. preserved or un-evicted).
+        // active_ids tries to map id 10 to slot 5 -> must skip without overwriting.
+        // active_ids also has duplicate id 20 -> only first insertion runs.
+        let mut known = BTreeMap::from([(10, 0)]);
+        let active = vec![(10, 5), (20, 1), (20, 1), (20, 2)];
+
+        let mut inserted = Vec::new();
+        insert_ids_with(&mut known, &active, |id, slot| {
+            inserted.push((id, slot));
+            Ok(())
+        })
+        .expect("insert should succeed");
+
+        assert_eq!(inserted, vec![(20, 1)]);
+        assert_eq!(known, BTreeMap::from([(10, 0), (20, 1)]));
+    }
+
+    #[test]
+    fn remove_partial_failure_keeps_failed_keys_and_retries_cleanly() {
+        let mut known = BTreeMap::from([(10, 0), (20, 1), (30, 2), (40, 3)]);
+        let active = vec![(40, 3)];
+
+        let mut attempts = Vec::new();
+        let err = remove_stale_ids_with(&mut known, &active, &[], &[], |id| {
+            attempts.push(id);
+            match id {
+                10 => Err("first failure".to_string()),
+                30 => Err("second failure".to_string()),
+                _ => Ok(()),
+            }
+        })
+        .expect_err("partial failure should return first error");
+
+        assert_eq!(err, "first failure");
+        assert_eq!(attempts, vec![10, 20, 30]);
+        // 20 was removed; 10 and 30 remain for retry; 40 is still active.
+        assert_eq!(known, BTreeMap::from([(10, 0), (30, 2), (40, 3)]));
+
+        // Retry succeeds and removes only the previously failed keys.
+        let mut retry_attempts = Vec::new();
+        remove_stale_ids_with(&mut known, &active, &[], &[], |id| {
+            retry_attempts.push(id);
+            Ok(())
+        })
+        .expect("retry should succeed");
+
+        assert_eq!(retry_attempts, vec![10, 30]);
+        assert_eq!(known, BTreeMap::from([(40, 3)]));
+    }
+
+    #[test]
+    fn insert_partial_failure_stops_early_and_retries_remaining_keys() {
+        let mut known = BTreeMap::from([(10, 0)]);
+        let active = vec![(10, 0), (20, 1), (30, 2), (40, 3)];
+
+        let mut attempts = Vec::new();
+        let err = insert_ids_with(&mut known, &active, |id, slot| {
+            attempts.push((id, slot));
+            if id == 30 {
+                Err("map full".to_string())
+            } else {
+                Ok(())
+            }
+        })
+        .expect_err("insert failure should abort");
+
+        assert_eq!(err, "map full");
+        // 10 was skipped, 20 succeeded, 30 failed, 40 was not attempted.
+        assert_eq!(attempts, vec![(20, 1), (30, 2)]);
+        assert_eq!(known, BTreeMap::from([(10, 0), (20, 1)]));
+
+        // Retry inserts only 30 and 40.
+        let mut retry_attempts = Vec::new();
+        insert_ids_with(&mut known, &active, |id, slot| {
+            retry_attempts.push((id, slot));
+            Ok(())
+        })
+        .expect("retry should succeed");
+
+        assert_eq!(retry_attempts, vec![(30, 2), (40, 3)]);
+        assert_eq!(known, BTreeMap::from([(10, 0), (20, 1), (30, 2), (40, 3)]));
+    }
+
+    #[test]
+    fn missing_key_errors_are_recognized() {
+        assert!(is_missing_key_error(&aya::maps::MapError::KeyNotFound));
+        assert!(is_missing_key_error(&aya::maps::MapError::ElementNotFound));
+        assert!(is_missing_key_error(&aya::maps::MapError::IoError(
+            std::io::Error::from(std::io::ErrorKind::NotFound)
+        )));
+        assert!(!is_missing_key_error(&aya::maps::MapError::IoError(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+        )));
+    }
 }
