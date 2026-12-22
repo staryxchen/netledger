@@ -4,8 +4,8 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use super::aggregate::{
-    ByteCount, HealthSurface, HistoryGranularity, HistoryReport, ServiceStatusRow, SignedByteCount,
-    StatusReport,
+    AllStatusReport, ByteCount, HealthSurface, HistoryGranularity, HistoryReport, ServiceStatusRow,
+    SignedByteCount, StatusReport,
 };
 use crate::ledger::AnomalyCounts;
 use crate::units::{format_bytes, format_rate_per_day, format_signed_bytes};
@@ -14,43 +14,66 @@ const MIN_NUMERIC_COL_WIDTH: usize = 12;
 
 impl StatusReport {
     pub fn render_table(&self, tz: &TimeZone) -> String {
-        let updated_label = match &self.updated_at {
-            Some(ts) if self.stale => match self.stale_age_seconds {
-                Some(age) => format!(
-                    "updated {}, stale {}",
-                    format_local_minute(ts, tz),
-                    format_stale_age(age)
-                ),
-                None => format!("updated {}, stale", format_local_minute(ts, tz)),
-            },
-            Some(ts) => format!("updated {}", format_local_minute(ts, tz)),
-            None => "no samples yet".to_string(),
-        };
-
-        let today_cells = [
-            format_bytes(self.today.rx_bytes),
-            format_bytes(self.today.tx_bytes),
-            format_bytes(self.today.total_bytes),
-            format_optional_bytes(self.today.estimated_bytes),
-        ];
-        let month_cells = [
-            format_bytes(self.month.rx_bytes),
-            format_bytes(self.month.tx_bytes),
-            format_bytes(self.month.total_bytes),
-            format_optional_bytes(self.month.estimated_bytes),
-        ];
-        let col_width = today_cells
+        let cells = self.formatted_summary_cells();
+        let col_width = cells
+            .today
             .iter()
-            .chain(month_cells.iter())
+            .chain(cells.month.iter())
             .map(String::len)
             .fold(MIN_NUMERIC_COL_WIDTH, usize::max);
 
         let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "{} ({}, {updated_label})",
-            self.interface, self.timezone
+        self.append_summary_section(&mut out, tz, false, col_width, &cells);
+        if let Some(summary) = format_anomalies(&self.anomalies) {
+            let _ = writeln!(out, "anomalies: {summary}");
+        }
+        out
+    }
+
+    fn formatted_summary_cells(&self) -> StatusSummaryCells {
+        StatusSummaryCells {
+            today: [
+                format_bytes(self.today.rx_bytes),
+                format_bytes(self.today.tx_bytes),
+                format_bytes(self.today.total_bytes),
+                format_optional_bytes(self.today.estimated_bytes),
+            ],
+            month: [
+                format_bytes(self.month.rx_bytes),
+                format_bytes(self.month.tx_bytes),
+                format_bytes(self.month.total_bytes),
+                format_optional_bytes(self.month.estimated_bytes),
+            ],
+        }
+    }
+
+    fn append_summary_section(
+        &self,
+        out: &mut String,
+        tz: &TimeZone,
+        mark_primary: bool,
+        col_width: usize,
+        cells: &StatusSummaryCells,
+    ) {
+        let updated_label = format_updated_label(
+            self.updated_at.as_deref(),
+            self.stale,
+            self.stale_age_seconds,
+            tz,
         );
+        if mark_primary {
+            let _ = writeln!(
+                out,
+                "{} [primary] ({}, {updated_label})",
+                self.interface, self.timezone
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{} ({}, {updated_label})",
+                self.interface, self.timezone
+            );
+        }
         let _ = writeln!(
             out,
             "{:<10} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
@@ -59,19 +82,19 @@ impl StatusReport {
         let _ = writeln!(
             out,
             "  {:<8} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
-            "today:", today_cells[0], today_cells[1], today_cells[2], today_cells[3],
+            "today:", cells.today[0], cells.today[1], cells.today[2], cells.today[3],
         );
         let _ = writeln!(
             out,
             "  {:<8} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
             format!("{}:", self.month.month),
-            month_cells[0],
-            month_cells[1],
-            month_cells[2],
-            month_cells[3],
+            cells.month[0],
+            cells.month[1],
+            cells.month[2],
+            cells.month[3],
         );
 
-        self.append_services(&mut out);
+        self.append_services(out);
         if self.missing {
             let _ = writeln!(
                 out,
@@ -79,10 +102,6 @@ impl StatusReport {
                 self.interface
             );
         }
-        if let Some(summary) = format_anomalies(&self.anomalies) {
-            let _ = writeln!(out, "anomalies: {summary}");
-        }
-        out
     }
 
     pub fn render_compact(&self) -> String {
@@ -189,6 +208,74 @@ impl StatusReport {
     }
 }
 
+impl AllStatusReport {
+    pub fn render_table(&self, tz: &TimeZone) -> String {
+        let all_cells: Vec<StatusSummaryCells> = self
+            .interfaces
+            .iter()
+            .map(|entry| entry.status.formatted_summary_cells())
+            .collect();
+        let col_width = all_cells
+            .iter()
+            .flat_map(|cells| cells.today.iter().chain(cells.month.iter()))
+            .map(String::len)
+            .fold(MIN_NUMERIC_COL_WIDTH, usize::max);
+
+        let mut out = String::new();
+        for (idx, (entry, cells)) in self.interfaces.iter().zip(all_cells.iter()).enumerate() {
+            if idx > 0 {
+                let _ = writeln!(out);
+            }
+            entry
+                .status
+                .append_summary_section(&mut out, tz, entry.primary, col_width, cells);
+        }
+        if let Some(anomalies) = self.interfaces.first().map(|entry| &entry.status.anomalies)
+            && let Some(summary) = format_anomalies(anomalies)
+        {
+            let _ = writeln!(out, "anomalies: {summary}");
+        }
+        out
+    }
+
+    pub fn render_compact(&self) -> String {
+        let mut out = String::new();
+        for entry in &self.interfaces {
+            out.push_str(&entry.status.render_compact());
+        }
+        out
+    }
+
+    pub fn render_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("AllStatusReport serialization never fails")
+    }
+}
+
+struct StatusSummaryCells {
+    today: [String; 4],
+    month: [String; 4],
+}
+
+fn format_updated_label(
+    updated_at: Option<&str>,
+    stale: bool,
+    stale_age_seconds: Option<u64>,
+    tz: &TimeZone,
+) -> String {
+    match updated_at {
+        Some(ts) if stale => match stale_age_seconds {
+            Some(age) => format!(
+                "updated {}, stale {}",
+                format_local_minute(ts, tz),
+                format_stale_age(age)
+            ),
+            None => format!("updated {}, stale", format_local_minute(ts, tz)),
+        },
+        Some(ts) => format!("updated {}", format_local_minute(ts, tz)),
+        None => "no samples yet".to_string(),
+    }
+}
+
 impl HistoryReport {
     pub fn render_table(&self) -> String {
         let header_col = match self.granularity {
@@ -200,8 +287,8 @@ impl HistoryReport {
         let mut out = String::new();
         let _ = writeln!(
             out,
-            "{} {} ({})",
-            self.interface, self.granularity, self.timezone
+            "{} {} {}..{} ({})",
+            self.interface, self.granularity, self.window_start, self.window_end, self.timezone
         );
         if self.stale {
             match self.stale_age_seconds {
@@ -249,18 +336,26 @@ impl HistoryReport {
                 rendered_rows.push(("unattributed", true, rx, tx, total));
             }
         }
-        let _ = writeln!(
-            out,
-            "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
-            header_col, "rx", "tx", "total"
-        );
-        let _ = writeln!(
-            out,
+        let total_rx = format_bytes(self.total.rx_bytes);
+        let total_tx = format_bytes(self.total.tx_bytes);
+        let total_all = format_bytes(self.total.total_bytes);
+        col_width = col_width
+            .max(total_rx.len())
+            .max(total_tx.len())
+            .max(total_all.len());
+
+        let divider = format!(
             "{}+{}+{}",
             "-".repeat(width + col_width + 2),
             "-".repeat(col_width + 2),
             "-".repeat(col_width + 1),
         );
+        let _ = writeln!(
+            out,
+            "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
+            header_col, "rx", "tx", "total"
+        );
+        let _ = writeln!(out, "{divider}");
         for (label, indented, rx, tx, total) in rendered_rows {
             if indented {
                 let _ = writeln!(
@@ -276,6 +371,12 @@ impl HistoryReport {
                 );
             }
         }
+        let _ = writeln!(out, "{divider}");
+        let _ = writeln!(
+            out,
+            "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
+            "total", total_rx, total_tx, total_all
+        );
         out
     }
 

@@ -92,11 +92,16 @@ netledger collect --quiet
 ```sh
 netledger status
 netledger status -i wg0
+netledger status --all
+netledger status --all --compact
+netledger status --all --json
 netledger status --compact
 netledger status --json
 ```
 
 默认是按列对齐的文本，风格接近 `vnstat`。`estimated` 取这块网卡最后一次观测的时刻，按当天或当月已经过的秒数，把当前累计流量线性推算到期末。下面例子的观测时刻是 2026-12-04 15:45:00（`Asia/Shanghai`）。屏幕上的时间只写到分钟。`--compact` 里的 `avg` 是把本月到目前为止的字节摊到一天。
+
+加上 `--all` 时，按配置文件里的顺序一次列出所有已配置网卡，并在主网卡标题后标出 `[primary]`，各网卡共用列宽且保留缺失网卡提示。`--all --compact` 为每块网卡输出一行紧凑摘要；`--all --json` 输出带 `schema_version`（1）、`timezone`、`updated_at`、`stale`（以及过期时的 `stale_age_seconds`）和 `interfaces` 数组的 JSON 对象。开启服务统计时，`--all` 只在主网卡条目里展示服务核对和 `collect_health`，次要网卡省略服务段。`--all` 不能和 `-i`/`--interface` 同时使用（退出码 2）。
 
 ```text
 eth0 (Asia/Shanghai, updated 2026-12-04 15:45)
@@ -147,7 +152,7 @@ netledger history --by-service
 netledger history --days 30 --by-service --json
 ```
 
-默认只显示网卡。`--by-service` 可以和 `--days`、`--months` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`。某一期没有服务数据时，这一期只保留网卡行。数据文件过期时，标题下面会输出过期警告行，`--json` 也会带出 `stale` 和 `stale_age_seconds`。加上 `--by-service` 时，如果 `collect-health.json` 存在非空的 `ok` 警告，或者 `bpf` 是 `degraded`、`off`，状态行也会打在标题下面、列名上面，内容和 `status` 相同。
+默认只显示网卡。标题行会标出查询窗口范围（例如 `eth0 daily 2026-12-16..2026-12-22 (UTC)` 或 `eth0 monthly 2026-07..2026-12 (UTC)`），即使窗口内没有记录而显示 `(no data)` 也会保留范围。至少有一行数据时，表格末尾会输出分隔线和 `total` 汇总行，汇总所返回周期里网卡级别的 `rx`、`tx` 和 `total`。`--json` 保持 `schema_version` 为 1，并包含 `window_start`、`window_end` 和 `total` 字段。`--by-service` 可以和 `--days`、`--months` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`，末尾的 `total` 仍只累加各周期的主网卡流量，不重复计算服务行。某一期没有服务数据时，这一期只保留网卡行。数据文件过期时，标题下面会输出过期警告行，`--json` 也会带出 `stale` 和 `stale_age_seconds`。加上 `--by-service` 时，如果 `collect-health.json` 存在非空的 `ok` 警告，或者 `bpf` 是 `degraded`、`off`，状态行也会打在标题下面、列名上面，内容和 `status` 相同。
 
 服务统计关闭时，`--by-service` 的退出码是 1，并说明服务统计没打开。`-i` 指向非主网卡时，这个选项也会失败。服务字节只和主网卡核对。
 

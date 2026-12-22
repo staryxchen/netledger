@@ -5,7 +5,8 @@ use std::path::Path;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
-use serde::Serialize;
+use serde::ser::SerializeStruct;
+use serde::{Serialize, Serializer};
 
 use crate::cgroup::{self, SignedTraffic};
 use crate::collect::{self, BpfHealth};
@@ -136,6 +137,58 @@ pub struct StatusReport {
     pub collect_health: Option<HealthSurface>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct AllStatusEntry {
+    pub primary: bool,
+    pub status: StatusReport,
+}
+
+impl Serialize for AllStatusEntry {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut field_count = 6;
+        if self.status.services.is_some() {
+            field_count += 1;
+        }
+        if self.status.unattributed.is_some() {
+            field_count += 1;
+        }
+        if self.status.collect_health.is_some() {
+            field_count += 1;
+        }
+        let mut state = serializer.serialize_struct("AllStatusEntry", field_count)?;
+        state.serialize_field("interface", &self.status.interface)?;
+        state.serialize_field("primary", &self.primary)?;
+        state.serialize_field("missing", &self.status.missing)?;
+        state.serialize_field("today", &self.status.today)?;
+        state.serialize_field("month", &self.status.month)?;
+        state.serialize_field("anomalies", &self.status.anomalies)?;
+        if let Some(services) = &self.status.services {
+            state.serialize_field("services", services)?;
+        }
+        if let Some(unattributed) = &self.status.unattributed {
+            state.serialize_field("unattributed", unattributed)?;
+        }
+        if let Some(collect_health) = &self.status.collect_health {
+            state.serialize_field("collect_health", collect_health)?;
+        }
+        state.end()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AllStatusReport {
+    pub schema_version: u32,
+    pub timezone: String,
+    pub updated_at: Option<String>,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_age_seconds: Option<u64>,
+    pub interfaces: Vec<AllStatusEntry>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryGranularity {
@@ -179,6 +232,9 @@ pub struct HistoryReport {
     pub timezone: String,
     pub granularity: HistoryGranularity,
     pub limit: u32,
+    pub window_start: String,
+    pub window_end: String,
+    pub total: ByteCount,
     pub rows: Vec<HistoryRow>,
     pub stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -214,21 +270,88 @@ pub fn build_status(
     now_ts: Timestamp,
     store: &LedgerStore,
 ) -> Result<StatusReport, ReportError> {
-    let iface = resolve_interface(config, requested_iface)?.to_string();
+    let iface = resolve_interface(config, requested_iface)?;
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz.clone()).date();
-    let show_services = service_view(config, &iface);
 
     let month_start_date = Date::new(today.year(), today.month(), 1)
         .map_err(|err| ReportError::new(format!("invalid month start date: {err}")))?;
     let snapshot = store.read_range_with_state(month_start_date, today)?;
+    let updated_at = snapshot
+        .state
+        .as_ref()
+        .and_then(|s| s.updated_at.as_deref());
+    let (stale, stale_age_seconds) = compute_staleness(updated_at, now_ts)?;
+
+    build_status_from_snapshot(
+        config,
+        iface,
+        today,
+        &tz,
+        &snapshot,
+        stale,
+        stale_age_seconds,
+    )
+}
+
+pub fn build_all_status(
+    config: &Config,
+    now_ts: Timestamp,
+    store: &LedgerStore,
+) -> Result<AllStatusReport, ReportError> {
+    let tz = config.timezone();
+    let today = now_ts.to_zoned(tz.clone()).date();
+
+    let month_start_date = Date::new(today.year(), today.month(), 1)
+        .map_err(|err| ReportError::new(format!("invalid month start date: {err}")))?;
+    let snapshot = store.read_range_with_state(month_start_date, today)?;
+    let updated_at = snapshot.state.as_ref().and_then(|s| s.updated_at.clone());
+    let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
+
+    let mut interfaces = Vec::with_capacity(config.interfaces.len());
+    for iface in &config.interfaces {
+        let status = build_status_from_snapshot(
+            config,
+            &iface.name,
+            today,
+            &tz,
+            &snapshot,
+            stale,
+            stale_age_seconds,
+        )?;
+        interfaces.push(AllStatusEntry {
+            primary: iface.primary,
+            status,
+        });
+    }
+
+    Ok(AllStatusReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        timezone: config.general.timezone.clone(),
+        updated_at,
+        stale,
+        stale_age_seconds,
+        interfaces,
+    })
+}
+
+fn build_status_from_snapshot(
+    config: &Config,
+    iface: &str,
+    today: Date,
+    tz: &TimeZone,
+    snapshot: &crate::ledger::RangeSnapshot,
+    stale: bool,
+    stale_age_seconds: Option<u64>,
+) -> Result<StatusReport, ReportError> {
+    let show_services = service_view(config, iface);
 
     let mut today_bytes = TrafficBytes::ZERO;
     let mut month_bytes = TrafficBytes::ZERO;
     let mut today_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
     let mut month_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
     for (date, bucket) in &snapshot.days {
-        if let Some(bytes) = bucket.interfaces.get(&iface) {
+        if let Some(bytes) = bucket.interfaces.get(iface) {
             month_bytes.add_assign(*bytes);
             if *date == today {
                 today_bytes.add_assign(*bytes);
@@ -242,9 +365,9 @@ pub fn build_status(
         }
     }
 
-    let (updated_at, missing, anomalies, obs_ts) = match snapshot.state {
+    let (updated_at, missing, anomalies, obs_ts) = match &snapshot.state {
         Some(state) => {
-            let cursor = state.cursors.interfaces.get(&iface);
+            let cursor = state.cursors.interfaces.get(iface);
             let obs_ts = match cursor {
                 Some(c) => Some(c.wall_time.parse::<Timestamp>().map_err(|err| {
                     ReportError::new(format!("invalid cursor wall_time '{}': {err}", c.wall_time))
@@ -252,16 +375,19 @@ pub fn build_status(
                 None => None,
             };
             let is_missing =
-                state.missing_interfaces.contains(&iface) || cursor.is_some_and(|c| c.missing);
-            (state.updated_at, is_missing, state.anomalies, obs_ts)
+                state.missing_interfaces.contains(iface) || cursor.is_some_and(|c| c.missing);
+            (
+                state.updated_at.clone(),
+                is_missing,
+                state.anomalies.clone(),
+                obs_ts,
+            )
         }
         None => (None, false, AnomalyCounts::default(), None),
     };
 
-    let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
-
-    let day_elapsed = day_elapsed_secs(today, obs_ts, &tz)?;
-    let month_elapsed = month_elapsed_secs(today, obs_ts, &tz)?;
+    let day_elapsed = day_elapsed_secs(today, obs_ts, tz)?;
+    let month_elapsed = month_elapsed_secs(today, obs_ts, tz)?;
 
     let today_est = day_elapsed
         .and_then(|(elapsed, total)| linear_estimate(today_bytes.total(), elapsed, total));
@@ -293,7 +419,7 @@ pub fn build_status(
 
     Ok(StatusReport {
         schema_version: REPORT_SCHEMA_VERSION,
-        interface: iface,
+        interface: iface.to_string(),
         timezone: config.general.timezone.clone(),
         updated_at,
         missing,
@@ -346,7 +472,7 @@ pub fn build_history(
     let today = now_ts.to_zoned(tz).date();
     let configured = config.services.units.as_slice();
 
-    let (rows, state) = match granularity {
+    let (window_start, window_end, rows, state) = match granularity {
         HistoryGranularity::Daily => {
             if limit == 0 || limit > MAX_HISTORY_DAYS {
                 return Err(ReportError::new(format!(
@@ -376,7 +502,7 @@ pub fn build_history(
                 let bytes = iface_bytes.unwrap_or(TrafficBytes::ZERO);
                 out.push(history_row(date.to_string(), bytes, breakdown));
             }
-            (out, snapshot.state)
+            (start.to_string(), today.to_string(), out, snapshot.state)
         }
         HistoryGranularity::Monthly => {
             if limit == 0 || limit > MAX_HISTORY_MONTHS {
@@ -425,9 +551,20 @@ pub fn build_history(
                 .into_iter()
                 .flatten()
                 .collect();
-            (out, snapshot.state)
+            (
+                format!("{:04}-{:02}", start.year(), start.month()),
+                format!("{:04}-{:02}", today.year(), today.month()),
+                out,
+                snapshot.state,
+            )
         }
     };
+
+    let mut total_traffic = TrafficBytes::ZERO;
+    for row in &rows {
+        total_traffic.add_assign(TrafficBytes::new(row.rx_bytes, row.tx_bytes));
+    }
+    let total = ByteCount::from_traffic(total_traffic);
 
     let updated_at = state.and_then(|s| s.updated_at);
     let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
@@ -444,6 +581,9 @@ pub fn build_history(
         timezone: config.general.timezone.clone(),
         granularity,
         limit,
+        window_start,
+        window_end,
+        total,
         rows,
         stale,
         stale_age_seconds,

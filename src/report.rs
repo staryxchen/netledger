@@ -7,10 +7,11 @@ mod aggregate;
 mod format;
 
 pub use aggregate::{
-    ByteCount, DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface, HistoryGranularity, HistoryReport,
-    HistoryRow, HistoryServiceRow, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, MonthStatus,
-    REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS, ServiceStatusRow, SignedByteCount,
-    StatusReport, UnattributedStatus, build_history, build_status, resolve_interface,
+    AllStatusEntry, AllStatusReport, ByteCount, DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface,
+    HistoryGranularity, HistoryReport, HistoryRow, HistoryServiceRow, MAX_HISTORY_DAYS,
+    MAX_HISTORY_MONTHS, MonthStatus, REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS,
+    ServiceStatusRow, SignedByteCount, StatusReport, UnattributedStatus, build_all_status,
+    build_history, build_status, resolve_interface,
 };
 pub use format::{format_local_minute, format_stale_age};
 
@@ -250,10 +251,18 @@ mod tests {
         // Daily last 7 days includes Dec 31 and Jan 2 (not Dec 10)
         let daily =
             build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
+        assert_eq!(daily.window_start, "2025-12-27");
+        assert_eq!(daily.window_end, "2026-01-02");
+        assert_eq!(daily.total.rx_bytes, 1_200);
+        assert_eq!(daily.total.tx_bytes, 1_400);
+        assert_eq!(daily.total.total_bytes, 2_600);
         assert_eq!(daily.rows.len(), 2);
         assert_eq!(daily.rows[0].period, "2025-12-31");
         assert_eq!(daily.rows[1].period, "2026-01-02");
-        assert!(daily.render_table().contains("2025-12-31"));
+        let daily_table = daily.render_table();
+        assert!(daily_table.contains("eth0 daily 2025-12-27..2026-01-02 (UTC)"));
+        assert!(daily_table.contains("2025-12-31"));
+        assert!(daily_table.contains("\ntotal "));
 
         // Monthly last 3 months -> 2025-11, 2025-12 (merged 800/1000), 2026-01
         let monthly = build_history(
@@ -266,6 +275,11 @@ mod tests {
             false,
         )
         .unwrap();
+        assert_eq!(monthly.window_start, "2025-11");
+        assert_eq!(monthly.window_end, "2026-01");
+        assert_eq!(monthly.total.rx_bytes, 1_600);
+        assert_eq!(monthly.total.tx_bytes, 2_000);
+        assert_eq!(monthly.total.total_bytes, 3_600);
         assert_eq!(monthly.rows.len(), 3);
         assert_eq!(monthly.rows[0].period, "2025-11");
         assert_eq!(monthly.rows[1].period, "2025-12");
@@ -273,10 +287,11 @@ mod tests {
         assert_eq!(monthly.rows[1].tx_bytes, 1000);
         assert_eq!(monthly.rows[2].period, "2026-01");
         let monthly_table = monthly.render_table();
-        assert!(monthly_table.contains("eth0 monthly (UTC)"));
+        assert!(monthly_table.contains("eth0 monthly 2025-11..2026-01 (UTC)"));
         assert!(monthly_table.contains("2025-12"));
+        assert!(monthly_table.contains("\ntotal "));
 
-        // Empty interface wg0 renders "(no data)"
+        // Empty interface wg0 renders window header and "(no data)" without total row
         let empty_hist = build_history(
             &cfg,
             Some("wg0"),
@@ -287,8 +302,16 @@ mod tests {
             false,
         )
         .unwrap();
+        assert_eq!(empty_hist.window_start, "2025-12-27");
+        assert_eq!(empty_hist.window_end, "2026-01-02");
+        assert_eq!(empty_hist.total.rx_bytes, 0);
+        assert_eq!(empty_hist.total.tx_bytes, 0);
+        assert_eq!(empty_hist.total.total_bytes, 0);
         assert!(empty_hist.rows.is_empty());
-        assert!(empty_hist.render_table().contains("(no data)"));
+        let empty_table = empty_hist.render_table();
+        assert!(empty_table.contains("wg0 daily 2025-12-27..2026-01-02 (UTC)"));
+        assert!(empty_table.contains("(no data)"));
+        assert!(!empty_table.contains("\ntotal "));
 
         // Bounds validation
         assert!(
@@ -1234,7 +1257,21 @@ mod tests {
         let sep_pluses = char_positions(hist_lines[2], '+');
         assert_eq!(sep_pluses, header_pipes, "{history_table}");
         assert_eq!(hist_lines[2].len(), hist_lines[1].len(), "{history_table}");
-        for line in &hist_lines[3..] {
+        let footer_sep_idx = hist_lines.len() - 2;
+        assert_eq!(
+            char_positions(hist_lines[footer_sep_idx], '+'),
+            header_pipes,
+            "{history_table}"
+        );
+        assert_eq!(
+            hist_lines[footer_sep_idx].len(),
+            hist_lines[1].len(),
+            "{history_table}"
+        );
+        for (idx, line) in hist_lines.iter().enumerate().skip(3) {
+            if idx == footer_sep_idx {
+                continue;
+            }
             assert_eq!(
                 char_positions(line, '|'),
                 header_pipes,
@@ -1242,6 +1279,7 @@ mod tests {
             );
             assert_eq!(line.len(), hist_lines[1].len(), "{history_table}");
         }
+        assert!(hist_lines[hist_lines.len() - 1].starts_with("total "));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1259,6 +1297,13 @@ mod tests {
             timezone: "UTC".to_string(),
             granularity: HistoryGranularity::Daily,
             limit: 7,
+            window_start: "2026-11-28".to_string(),
+            window_end: "2026-12-04".to_string(),
+            total: ByteCount {
+                rx_bytes: 1_048_575,
+                tx_bytes: 0,
+                total_bytes: 1_048_575,
+            },
             stale: false,
             stale_age_seconds: None,
             collect_health: None,
@@ -1277,9 +1322,320 @@ mod tests {
         assert_eq!(header_pipes.len(), 2, "{table}");
         assert_eq!(char_positions(lines[2], '+'), header_pipes, "{table}");
         assert_eq!(lines[2].len(), lines[1].len(), "{table}");
-        for line in &lines[3..] {
+        let footer_sep_idx = lines.len() - 2;
+        assert_eq!(
+            char_positions(lines[footer_sep_idx], '+'),
+            header_pipes,
+            "{table}"
+        );
+        assert_eq!(lines[footer_sep_idx].len(), lines[1].len(), "{table}");
+        for (idx, line) in lines.iter().enumerate().skip(3) {
+            if idx == footer_sep_idx {
+                continue;
+            }
             assert_eq!(char_positions(line, '|'), header_pipes, "{table}");
             assert_eq!(line.len(), lines[1].len(), "{table}");
         }
+    }
+
+    #[test]
+    fn builds_and_renders_all_status_preserving_config_order_primary_services_and_missing() {
+        let dir = temp_dir("status-all");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "eth1"
+            primary = false
+
+            [services]
+            enabled = true
+            units = ["app.service"]
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let dec1 = Date::constant(2026, 12, 1);
+        let dec4 = Date::constant(2026, 12, 4);
+        let mut earlier = DayBucket::new(dec1);
+        earlier.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(10 * 1024_u64.pow(3), 20 * 1024_u64.pow(3)),
+        );
+        earlier.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(1024_u64.pow(2), 2 * 1024_u64.pow(2)),
+        );
+
+        let mut active = DayBucket::new(dec4);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(2_000, 1_000),
+        );
+        active.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(500, 250),
+        );
+        active.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(2_500, 400),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(active);
+        state.anomalies.reboots = 2;
+        state.missing_interfaces.insert("eth1".to_string());
+        for iface in ["eth0", "wg0"] {
+            state.cursors.interfaces.insert(
+                iface.to_string(),
+                EntityCursor {
+                    boot_id: "b1".to_string(),
+                    generation_id: 2,
+                    boot_time_ns: 100,
+                    wall_time: "2026-12-04T12:00:00Z".to_string(),
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    missing: false,
+                },
+            );
+        }
+        store
+            .commit(&lock, &BTreeMap::from([(dec1, earlier)]), &state)
+            .unwrap();
+        drop(lock);
+
+        crate::collect::write_health(
+            &dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Degraded,
+                "attach failed: clsact",
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let report = build_all_status(&cfg, now, &store).unwrap();
+        assert_eq!(report.schema_version, 1);
+        assert_eq!(report.timezone, "UTC");
+        assert_eq!(report.updated_at.as_deref(), Some("2026-12-04T12:00:00Z"));
+        assert!(!report.stale);
+        assert_eq!(report.interfaces.len(), 3);
+        assert_eq!(report.interfaces[0].status.interface, "wg0");
+        assert!(!report.interfaces[0].primary);
+        assert!(report.interfaces[0].status.services.is_none());
+        assert!(report.interfaces[0].status.collect_health.is_none());
+        assert_eq!(report.interfaces[1].status.interface, "eth0");
+        assert!(report.interfaces[1].primary);
+        assert!(report.interfaces[1].status.services.is_some());
+        assert!(report.interfaces[1].status.unattributed.is_some());
+        assert!(report.interfaces[1].status.collect_health.is_some());
+        assert_eq!(report.interfaces[2].status.interface, "eth1");
+        assert!(!report.interfaces[2].primary);
+        assert!(report.interfaces[2].status.missing);
+        assert!(report.interfaces[2].status.services.is_none());
+        assert!(report.interfaces[2].status.collect_health.is_none());
+
+        // Table preserves config order, primary tag, shared column alignment, services only on primary,
+        // missing note on eth1, and single global anomalies line.
+        let table = report.render_table(&cfg.timezone());
+        let wg0_pos = table.find("wg0 (UTC, updated 2026-12-04 12:00)").unwrap();
+        let eth0_pos = table
+            .find("eth0 [primary] (UTC, updated 2026-12-04 12:00)")
+            .unwrap();
+        let eth1_pos = table.find("eth1 (UTC, updated 2026-12-04 12:00)").unwrap();
+        assert!(wg0_pos < eth0_pos && eth0_pos < eth1_pos, "{table}");
+        assert!(table.contains("services (primary eth0):"), "{table}");
+        assert!(
+            table.contains("collect: degraded (attach failed: clsact)"),
+            "{table}"
+        );
+        assert!(!table.contains("services (primary wg0):"), "{table}");
+        assert!(!table.contains("services (primary eth1):"), "{table}");
+        assert!(
+            table.contains("note: interface 'eth1' is currently missing"),
+            "{table}"
+        );
+        assert_eq!(table.matches("anomalies: reboots=2").count(), 1, "{table}");
+
+        let slash_lines: Vec<Vec<usize>> = table
+            .lines()
+            .filter(|line| {
+                line.contains('/')
+                    && (line.contains("estimated")
+                        || line.trim_start().starts_with("today:")
+                        || line.trim_start().starts_with("2026-12:"))
+            })
+            .map(|line| char_positions(line, '/'))
+            .collect();
+        assert_eq!(slash_lines.len(), 9, "{table}");
+        for positions in &slash_lines {
+            assert_eq!(positions, &slash_lines[0], "{table}");
+        }
+
+        // Compact renders one line per interface in config order.
+        let compact = report.render_compact();
+        let compact_lines: Vec<&str> = compact.lines().collect();
+        assert_eq!(compact_lines.len(), 3, "{compact}");
+        assert!(compact_lines[0].starts_with("wg0 today=750 B"));
+        assert!(!compact_lines[0].contains("svc="));
+        assert!(!compact_lines[0].contains("bpf="));
+        assert!(compact_lines[1].starts_with("eth0 today=2.93 KiB"));
+        assert!(compact_lines[1].contains("svc=1"));
+        assert!(compact_lines[1].contains("unattributed="));
+        assert!(compact_lines[1].contains("bpf=degraded (attach failed: clsact)"));
+        assert!(compact_lines[2].starts_with("eth1 today=0 B"));
+        assert!(compact_lines[2].contains("[missing]"));
+        assert!(!compact_lines[2].contains("svc="));
+
+        // JSON serializes cleanly (including negative i128 unattributed values on primary).
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["timezone"], "UTC");
+        assert_eq!(json["updated_at"], "2026-12-04T12:00:00Z");
+        assert_eq!(json["stale"], false);
+        assert!(json.get("stale_age_seconds").is_none());
+        let ifaces = json["interfaces"].as_array().unwrap();
+        assert_eq!(ifaces.len(), 3);
+        assert_eq!(ifaces[0]["interface"], "wg0");
+        assert_eq!(ifaces[0]["primary"], false);
+        assert!(ifaces[0].get("services").is_none());
+        assert!(ifaces[0].get("collect_health").is_none());
+        assert_eq!(ifaces[1]["interface"], "eth0");
+        assert_eq!(ifaces[1]["primary"], true);
+        assert_eq!(ifaces[1]["services"][0]["unit"], "app.service");
+        assert_eq!(ifaces[1]["unattributed"]["today"]["rx_bytes"], -500);
+        assert_eq!(ifaces[1]["collect_health"]["bpf"], "degraded");
+        assert_eq!(ifaces[2]["interface"], "eth1");
+        assert_eq!(ifaces[2]["primary"], false);
+        assert_eq!(ifaces[2]["missing"], true);
+        assert!(ifaces[2].get("services").is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_totals_exclude_nested_service_rows_and_saturate_on_overflow() {
+        let dir = temp_dir("history-totals");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let dec1 = Date::constant(2026, 12, 1);
+        let dec3 = Date::constant(2026, 12, 3);
+        let mut b1 = DayBucket::new(dec1);
+        b1.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 2_000),
+        );
+        b1.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(900, 1_500),
+        );
+
+        let mut b3 = DayBucket::new(dec3);
+        b3.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(3_000, 4_000),
+        );
+        b3.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(2_500, 3_500),
+        );
+        b3.add_traffic(
+            &EntityKey::Service("edge-proxy.service".to_string()),
+            TrafficBytes::new(500, 500),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        store
+            .commit(&lock, &BTreeMap::from([(dec1, b1), (dec3, b3)]), &state)
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let plain =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
+        let by_svc =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, true).unwrap();
+
+        assert_eq!(plain.window_start, "2026-11-28");
+        assert_eq!(plain.window_end, "2026-12-04");
+        assert_eq!(by_svc.window_start, "2026-11-28");
+        assert_eq!(by_svc.window_end, "2026-12-04");
+        assert_eq!(plain.total.rx_bytes, 4_000);
+        assert_eq!(plain.total.tx_bytes, 6_000);
+        assert_eq!(plain.total.total_bytes, 10_000);
+        // --by-service must not double-count nested service rows into total.
+        assert_eq!(by_svc.total, plain.total);
+
+        let by_svc_json: serde_json::Value = serde_json::from_str(&by_svc.render_json()).unwrap();
+        assert_eq!(by_svc_json["schema_version"], 1);
+        assert_eq!(by_svc_json["window_start"], "2026-11-28");
+        assert_eq!(by_svc_json["window_end"], "2026-12-04");
+        assert_eq!(by_svc_json["total"]["rx_bytes"], 4_000);
+        assert_eq!(by_svc_json["total"]["tx_bytes"], 6_000);
+        assert_eq!(by_svc_json["total"]["total_bytes"], 10_000);
+
+        // Overflow saturation across multi-day u64::MAX values must not panic.
+        let ovf_dir = temp_dir("history-overflow");
+        let ovf_cfg = test_config(&ovf_dir, "UTC");
+        let ovf_store = LedgerStore::new(&ovf_dir);
+        let lock = ovf_store.lock_exclusive().unwrap();
+        let mut ob1 = DayBucket::new(dec1);
+        ob1.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(u64::MAX - 5, u64::MAX - 10),
+        );
+        let mut ob3 = DayBucket::new(dec3);
+        ob3.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(100, 200),
+        );
+        let mut ovf_state = CurrentState::empty();
+        ovf_state.seq = 1;
+        ovf_store
+            .commit(
+                &lock,
+                &BTreeMap::from([(dec1, ob1), (dec3, ob3)]),
+                &ovf_state,
+            )
+            .unwrap();
+        drop(lock);
+
+        let ovf = build_history(
+            &ovf_cfg,
+            None,
+            HistoryGranularity::Daily,
+            7,
+            now,
+            &ovf_store,
+            false,
+        )
+        .unwrap();
+        assert_eq!(ovf.total.rx_bytes, u64::MAX);
+        assert_eq!(ovf.total.tx_bytes, u64::MAX);
+        assert_eq!(ovf.total.total_bytes, u64::MAX);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&ovf_dir);
     }
 }
