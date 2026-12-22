@@ -1239,43 +1239,12 @@ fn subtract_months_to_first(today: Date, months_back: u32) -> Result<Date, Repor
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_config;
     use super::*;
     use crate::ledger::{CurrentState, DayBucket, EntityCursor};
     use crate::source::EntityKey;
+    use crate::test_support::temp_dir;
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "netledger-report-{tag}-{}-{nanos}",
-            std::process::id()
-        ))
-    }
-
-    fn test_config(dir: &Path, tz: &str) -> Config {
-        Config::from_toml_str(&format!(
-            r#"
-            [general]
-            data_dir = "{}"
-            timezone = "{tz}"
-
-            [[interfaces]]
-            name = "eth0"
-            primary = true
-
-            [[interfaces]]
-            name = "wg0"
-            primary = false
-            "#,
-            dir.display()
-        ))
-        .unwrap()
-    }
 
     #[test]
     fn dst_day_length_and_estimate_clamp() {

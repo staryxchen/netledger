@@ -1148,12 +1148,13 @@ mod tests {
     use crate::check::DataDirStatus;
     use crate::clock::{ClockError, ClockSnapshot};
     use crate::source::{RawCounterSample, SourceError};
+    use crate::test_support::temp_dir;
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::fs;
     use std::path::Path;
     use std::rc::Rc;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::Duration;
 
     struct HealthyProbe;
 
@@ -1404,14 +1405,7 @@ mod tests {
 
     #[test]
     fn missing_config_hint_is_only_emitted_by_cli_not_check_config_report() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "netledger-cli-missing-cfg-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = temp_dir("cli-missing-cfg");
         fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("missing.toml");
         let missing_str = missing.to_string_lossy().to_string();
@@ -1838,12 +1832,7 @@ mod tests {
 
     #[test]
     fn runs_full_sample_status_history_and_check_config_workflow() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("netledger-cli-e2e-{}-{nanos}", std::process::id()));
+        let dir = temp_dir("cli-e2e");
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.toml");
         let data_dir = dir.join("data");
@@ -1986,14 +1975,7 @@ mod tests {
 
     #[test]
     fn reports_initially_absent_interface_as_missing_until_observed() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "netledger-cli-missing-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = temp_dir("cli-missing");
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.toml");
         let data_dir = dir.join("data");
@@ -2096,14 +2078,7 @@ mod tests {
     fn sample_command_does_not_mark_service_cursors_missing() {
         use crate::sampler::{SamplePurpose, sample_once_with};
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "netledger-cli-sample-svc-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = temp_dir("cli-sample-svc");
         let data_dir = dir.join("data");
         fs::create_dir_all(&data_dir).unwrap();
         let cfg_path = dir.join("config.toml");
@@ -2179,14 +2154,7 @@ mod tests {
 
     #[test]
     fn status_and_history_surface_service_reconciliation_without_bpf() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "netledger-cli-reconcile-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = temp_dir("cli-reconcile");
         let data_dir = dir.join("data");
         fs::create_dir_all(&data_dir).unwrap();
         let cfg_path = dir.join("config.toml");
@@ -2541,12 +2509,7 @@ mod tests {
         assert!(Config::from_toml_str(&preview).is_ok());
 
         // 2. --write creates file and check-config succeeds with zero warnings.
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("netledger-cli-init-{}-{nanos}", std::process::id()));
+        let dir = temp_dir("cli-init");
         let cfg_path = dir.join("config.toml");
         let cfg_str = cfg_path.to_string_lossy().to_string();
 
@@ -2644,14 +2607,7 @@ mod tests {
 
     #[test]
     fn status_all_cli_renders_multi_interface_table_compact_and_json() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "netledger-cli-status-all-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = temp_dir("cli-status-all");
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.toml");
         let data_dir = dir.join("data");
@@ -2792,14 +2748,7 @@ mod tests {
 
     #[test]
     fn history_cli_supports_begin_end_top_and_rejects_future_begin() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "netledger-cli-history-range-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = temp_dir("cli-history-range");
         let data_dir = dir.join("data");
         fs::create_dir_all(&data_dir).unwrap();
         let cfg_path = dir.join("config.toml");
@@ -2914,12 +2863,7 @@ mod tests {
 
     #[test]
     fn runs_live_subcommand_deterministically_without_touching_ledger() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("netledger-cli-live-{}-{nanos}", std::process::id()));
+        let dir = temp_dir("cli-live");
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.toml");
         let data_dir = dir.join("nonexistent-data-dir");
@@ -3057,14 +3001,7 @@ mod tests {
 
     #[test]
     fn status_and_history_cli_support_merged_queries_and_history_all() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "netledger-cli-merged-all-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = temp_dir("cli-merged-all");
         let data_dir = dir.join("data");
         fs::create_dir_all(&data_dir).unwrap();
         let cfg_path = dir.join("config.toml");

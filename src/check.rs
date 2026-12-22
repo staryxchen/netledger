@@ -965,8 +965,8 @@ impl CheckReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::temp_dir;
     use std::collections::HashSet;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     struct MockProbe {
         proc_ok: Result<(), String>,
@@ -989,14 +989,9 @@ mod tests {
     }
 
     fn write_temp_config(name: &str, content: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "netledger-test-{name}-{}-{nanos}.toml",
-            std::process::id()
-        ));
+        let mut path = temp_dir(&format!("test-{name}")).into_os_string();
+        path.push(".toml");
+        let path = PathBuf::from(path);
         fs::write(&path, content).unwrap();
         path
     }
@@ -1107,12 +1102,7 @@ mod tests {
 
     #[test]
     fn probes_real_temp_directory_statuses() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("netledger-probe-{}-{nanos}", std::process::id()));
+        let base = temp_dir("probe");
         fs::create_dir_all(&base).unwrap();
         assert_eq!(probe_data_dir(&base), DataDirStatus::Writable);
 
@@ -1139,10 +1129,7 @@ mod tests {
             DataDirStatus::NotWritable { reason } if reason.contains("dangling symlink")
         ));
 
-        let relative_missing = PathBuf::from(format!(
-            "netledger-nonexistent-rel-{}-{nanos}",
-            std::process::id()
-        ));
+        let relative_missing = PathBuf::from(temp_dir("nonexistent-rel").file_name().unwrap());
         assert_eq!(
             probe_data_dir(&relative_missing),
             DataDirStatus::Creatable {
@@ -1739,12 +1726,7 @@ CapAmb:\t0000000000000000\n";
 
     #[test]
     fn list_sys_class_net_returns_sorted_dir_and_symlink_names() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base =
-            std::env::temp_dir().join(format!("netledger-sys-net-{}-{nanos}", std::process::id()));
+        let base = temp_dir("sys-net");
         let target_lo = base.join("target-lo");
         let sys_net = base.join("net");
         fs::create_dir_all(&target_lo).unwrap();
@@ -1884,14 +1866,7 @@ eth1\t00000000\t0100A8C0\t0003\t0\t0\t10
 
     #[test]
     fn falls_back_to_sysfs_device_symlink_excluding_lo_and_sit0() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "netledger-sysfs-fallback-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = temp_dir("sysfs-fallback");
         let sys_net = dir.join("sys_class_net");
         let dev_target = dir.join("pci_dev");
         fs::create_dir_all(&dev_target).unwrap();
@@ -1929,14 +1904,7 @@ eth1\t00000000\t0100A8C0\t0003\t0\t0\t10
 
     #[test]
     fn detects_timezone_from_localtime_symlink_and_etc_timezone_fallback() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "netledger-tz-detect-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = temp_dir("tz-detect");
         fs::create_dir_all(&dir).unwrap();
         let localtime = dir.join("localtime");
         let etc_tz = dir.join("timezone");

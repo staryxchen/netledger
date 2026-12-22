@@ -878,18 +878,7 @@ fn sync_dir(dir: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "netledger-ledger-{tag}-{}-{nanos}",
-            std::process::id()
-        ))
-    }
+    use crate::test_support::temp_dir;
 
     #[test]
     fn flock_enforces_mutual_exclusion() {

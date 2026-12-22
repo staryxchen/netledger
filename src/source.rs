@@ -252,7 +252,7 @@ pub fn parse_proc_net_dev(content: &str) -> Result<BTreeMap<String, TrafficBytes
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::test_support::temp_dir;
 
     const SAMPLE_PROC_NET_DEV: &str = "\
 Inter-|   Receive                                                |  Transmit
@@ -284,12 +284,7 @@ Inter-|   Receive                                                |  Transmit
 
     #[test]
     fn reads_configured_interfaces_and_skips_missing_ones() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root =
-            std::env::temp_dir().join(format!("netledger-src-{}-{nanos}", std::process::id()));
+        let root = temp_dir("src");
         let proc_file = root.join("proc_net_dev");
         let sys_net = root.join("sys_class_net");
         fs::create_dir_all(sys_net.join("eth0")).unwrap();

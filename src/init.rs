@@ -198,7 +198,7 @@ fn create_dir_all_with_mode(dir: &Path, mode: u32) -> io::Result<()> {
 mod tests {
     use super::*;
     use crate::check::{DataDirStatus, run_check};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::test_support::temp_dir;
 
     struct StaticProbe {
         iface: Option<String>,
@@ -228,20 +228,9 @@ mod tests {
         }
     }
 
-    fn unique_temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "netledger-init-{tag}-{}-{nanos}",
-            std::process::id()
-        ))
-    }
-
     #[test]
     fn renders_valid_toml_with_services_commented_out_and_no_disk_writes_by_default() {
-        let dir = unique_temp_dir("preview");
+        let dir = temp_dir("init-preview");
         let cfg_path = dir.join("nested").join("config.toml");
         let probe = StaticProbe {
             iface: Some("ens3".to_string()),
@@ -319,7 +308,7 @@ mod tests {
 
     #[test]
     fn writes_atomically_with_0644_mode_and_passes_check_config() {
-        let dir = unique_temp_dir("write");
+        let dir = temp_dir("init-write");
         let cfg_path = dir.join("etc").join("config.toml");
         let data_dir = dir.join("data");
         fs::create_dir_all(&data_dir).unwrap();
@@ -361,7 +350,7 @@ mod tests {
 
     #[test]
     fn refuses_overwrite_without_force_and_overwrites_with_force() {
-        let dir = unique_temp_dir("overwrite");
+        let dir = temp_dir("init-overwrite");
         fs::create_dir_all(&dir).unwrap();
         let cfg_path = dir.join("config.toml");
         fs::write(&cfg_path, "# sentinel\n").unwrap();
@@ -399,7 +388,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_overrides_without_creating_files() {
-        let dir = unique_temp_dir("invalid");
+        let dir = temp_dir("init-invalid");
         let cfg_path = dir.join("config.toml");
         let probe = StaticProbe {
             iface: Some("ens3".to_string()),
