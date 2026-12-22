@@ -70,39 +70,47 @@ fn primary_ifindex() -> u32 {
 }
 
 fn slot_for(skb: *mut __sk_buff) -> Option<u32> {
-    if let Some(slot) = lookup_slot(unsafe { bpf_skb_cgroup_id(skb) }) {
+    let own_id = unsafe { bpf_skb_cgroup_id(skb) };
+    if own_id == 0 {
+        return None;
+    }
+    if let Some(slot) = lookup_slot(own_id) {
         return Some(slot);
     }
-    if let Some(slot) = ancestor_slot(skb, 8) {
+    if let Some(slot) = ancestor_slot(skb, 8, own_id) {
         return Some(slot);
     }
-    if let Some(slot) = ancestor_slot(skb, 7) {
+    if let Some(slot) = ancestor_slot(skb, 7, own_id) {
         return Some(slot);
     }
-    if let Some(slot) = ancestor_slot(skb, 6) {
+    if let Some(slot) = ancestor_slot(skb, 6, own_id) {
         return Some(slot);
     }
-    if let Some(slot) = ancestor_slot(skb, 5) {
+    if let Some(slot) = ancestor_slot(skb, 5, own_id) {
         return Some(slot);
     }
-    if let Some(slot) = ancestor_slot(skb, 4) {
+    if let Some(slot) = ancestor_slot(skb, 4, own_id) {
         return Some(slot);
     }
-    if let Some(slot) = ancestor_slot(skb, 3) {
+    if let Some(slot) = ancestor_slot(skb, 3, own_id) {
         return Some(slot);
     }
-    if let Some(slot) = ancestor_slot(skb, 2) {
+    if let Some(slot) = ancestor_slot(skb, 2, own_id) {
         return Some(slot);
     }
-    if let Some(slot) = ancestor_slot(skb, 1) {
+    if let Some(slot) = ancestor_slot(skb, 1, own_id) {
         return Some(slot);
     }
     None
 }
 
 #[inline(always)]
-fn ancestor_slot(skb: *mut __sk_buff, level: i32) -> Option<u32> {
-    lookup_slot(unsafe { bpf_skb_ancestor_cgroup_id(skb, level) })
+fn ancestor_slot(skb: *mut __sk_buff, level: i32, own_id: u64) -> Option<u32> {
+    let id = unsafe { bpf_skb_ancestor_cgroup_id(skb, level) };
+    if id == 0 || id == own_id {
+        return None;
+    }
+    lookup_slot(id)
 }
 
 #[inline(always)]

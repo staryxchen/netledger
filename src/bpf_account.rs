@@ -139,7 +139,19 @@ impl ServiceCounters {
     }
 
     fn resolve_slot(&self, packet: &Packet) -> Option<usize> {
-        if let Some(slot) = self.slots.get(&packet.cgroup_id).copied() {
+        self.resolve_slot_with(packet, |id| self.slots.get(&id).copied())
+    }
+
+    fn resolve_slot_with(
+        &self,
+        packet: &Packet,
+        mut lookup: impl FnMut(u64) -> Option<u32>,
+    ) -> Option<usize> {
+        let own_id = packet.cgroup_id;
+        if own_id == 0 {
+            return None;
+        }
+        if let Some(slot) = lookup(own_id) {
             return slot_index(slot);
         }
         for ancestor in packet.ancestor_at_level[1..=ANCESTOR_LEVELS]
@@ -147,10 +159,10 @@ impl ServiceCounters {
             .rev()
             .copied()
         {
-            if ancestor == 0 {
+            if ancestor == 0 || ancestor == own_id {
                 continue;
             }
-            if let Some(slot) = self.slots.get(&ancestor).copied() {
+            if let Some(slot) = lookup(ancestor) {
                 return slot_index(slot);
             }
         }
@@ -361,5 +373,80 @@ mod tests {
         maps.clear_slot(SLOT_LEN);
         maps.clear_slot(usize::MAX);
         assert_eq!(maps.per_cpu[1][1].tx, 7);
+    }
+
+    #[test]
+    fn socketless_packet_short_circuits_before_ancestor_walk() {
+        let mut maps = ServiceCounters::new(1, 2);
+        maps.insert_cgroup(200, 0).unwrap();
+
+        let mut socketless = Packet::new(128, 2, 0);
+        socketless.ancestor_at_level[1] = 100;
+        socketless.ancestor_at_level[2] = 200;
+
+        let mut probed = Vec::new();
+        let slot = maps.resolve_slot_with(&socketless, |id| {
+            probed.push(id);
+            maps.slots.get(&id).copied()
+        });
+        assert_eq!(slot, None);
+        assert_eq!(probed, Vec::<u64>::new());
+
+        assert_eq!(maps.account_ingress(0, &socketless), CGROUP_SKB_ALLOW);
+        assert_eq!(maps.account_egress(0, &socketless), TC_ACT_OK);
+        assert_eq!(maps.sum()[0], SlotCounters::default());
+    }
+
+    #[test]
+    fn untracked_packet_skips_own_id_and_zero_ancestors() {
+        let mut maps = ServiceCounters::new(1, 2);
+        maps.insert_cgroup(999, 0).unwrap();
+
+        // Realistic cgroup v2 hierarchy at depth 4: distinct ancestors at 1..=3,
+        // own_id at depth 4, and 0 for all levels above depth (5..=8).
+        let mut untracked = Packet::new(64, 2, 42);
+        untracked.ancestor_at_level[1] = 10;
+        untracked.ancestor_at_level[2] = 20;
+        untracked.ancestor_at_level[3] = 30;
+        untracked.ancestor_at_level[4] = 42;
+
+        let mut probed = Vec::new();
+        let slot = maps.resolve_slot_with(&untracked, |id| {
+            probed.push(id);
+            maps.slots.get(&id).copied()
+        });
+        assert_eq!(slot, None);
+        assert_eq!(probed, vec![42, 30, 20, 10]);
+
+        assert_eq!(maps.account_ingress(0, &untracked), CGROUP_SKB_ALLOW);
+        assert_eq!(maps.account_egress(0, &untracked), TC_ACT_OK);
+        assert_eq!(maps.sum()[0], SlotCounters::default());
+    }
+
+    #[test]
+    fn deduplicated_walk_preserves_deeper_mapped_unit_precedence() {
+        let mut maps = ServiceCounters::new(1, 2);
+        maps.insert_cgroup(100, 0).unwrap();
+        maps.insert_cgroup(200, 1).unwrap();
+
+        // Realistic cgroup v2 hierarchy at depth 4: mapped ancestors at levels 1 and 2,
+        // unmapped child at level 3, own_id at depth 4, and 0 at levels 5..=8.
+        let mut packet = Packet::new(33, 2, 500);
+        packet.ancestor_at_level[1] = 100;
+        packet.ancestor_at_level[2] = 200;
+        packet.ancestor_at_level[3] = 300;
+        packet.ancestor_at_level[4] = 500;
+
+        let mut probed = Vec::new();
+        let slot = maps.resolve_slot_with(&packet, |id| {
+            probed.push(id);
+            maps.slots.get(&id).copied()
+        });
+        assert_eq!(slot, Some(1));
+        assert_eq!(probed, vec![500, 300, 200]);
+
+        assert_eq!(maps.account_ingress(0, &packet), CGROUP_SKB_ALLOW);
+        assert_eq!(maps.per_cpu[0][1].rx, 33);
+        assert_eq!(maps.per_cpu[0][0].rx, 0);
     }
 }
