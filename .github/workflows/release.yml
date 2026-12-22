@@ -37,16 +37,16 @@ jobs:
           shared-key: release
           workspaces: |
             . -> target
-            netledger-ebpf -> ../target/bpfel-unknown-none
+            netledger-ebpf -> ../target
       - name: Cache bpf-linker
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: target/toolchains/bpf-linker-0.13.0
+          path: target/toolchains
           key: bpf-linker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
       - name: Cache eBPF nightly toolchain
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.rustup/toolchains/nightly-2026-11-01-*
+          path: ~/.rustup/toolchains/nightly-*
           key: ebpf-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
       - name: Install cargo-audit
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13

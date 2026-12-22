@@ -112,16 +112,16 @@ jobs:
           shared-key: ebpf
           workspaces: |
             . -> target
-            netledger-ebpf -> ../target/bpfel-unknown-none
+            netledger-ebpf -> ../target
       - name: Cache bpf-linker
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: target/toolchains/bpf-linker-0.13.0
+          path: target/toolchains
           key: bpf-linker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
       - name: Cache eBPF nightly toolchain
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.rustup/toolchains/nightly-2026-11-01-*
+          path: ~/.rustup/toolchains/nightly-*
           key: ebpf-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
       - name: Check BPF crate formatting
         run: cargo fmt --check --manifest-path netledger-ebpf/Cargo.toml
@@ -236,6 +236,8 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           clean: false
+      - name: Clean untracked PR files
+        run: git clean -ffd -e target
       - name: Measure base coverage
         run: |
           set -euo pipefail
