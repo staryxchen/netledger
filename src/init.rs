@@ -11,6 +11,7 @@ use crate::check::EnvProbe;
 use crate::config::{Config, DEFAULT_DATA_DIR, DEFAULT_TIMEZONE};
 
 const CONFIG_FILE_MODE: u32 = 0o644;
+const CONFIG_DIR_MODE: u32 = 0o755;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -161,7 +162,7 @@ fn atomic_write_config(target: &Path, payload: &[u8]) -> Result<(), String> {
     };
 
     if !parent.exists() {
-        fs::create_dir_all(parent).map_err(|err| {
+        create_dir_all_with_mode(parent, CONFIG_DIR_MODE).map_err(|err| {
             format!(
                 "failed to create parent directory '{}': {err}",
                 parent.display()
@@ -193,6 +194,30 @@ fn atomic_write_config(target: &Path, payload: &[u8]) -> Result<(), String> {
             "failed to write config '{}': {err}",
             target.display()
         ));
+    }
+    Ok(())
+}
+
+fn create_dir_all_with_mode(dir: &Path, mode: u32) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() {
+        missing.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() && parent != cur => {
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    for path in missing.into_iter().rev() {
+        match fs::create_dir(&path) {
+            Ok(()) => {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
     }
     Ok(())
 }
@@ -352,6 +377,12 @@ mod tests {
 
         let mode = fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
+        let parent_mode = fs::metadata(cfg_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(parent_mode, 0o755);
 
         let report = run_check(&cfg_path, &probe);
         assert!(report.ok);
@@ -444,5 +475,36 @@ mod tests {
         };
         assert!(run_init(&blank_dir, &probe).is_err());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn round_trips_data_dir_with_quotes_and_backslashes() {
+        let probe = StaticProbe {
+            iface: Some("ens3".to_string()),
+            tz: Some("UTC".to_string()),
+            existing_iface: Some("ens3".to_string()),
+        };
+        let special_dir = r#"/var/lib/net"ledger\data"#;
+        let opts = InitOptions {
+            config_path: PathBuf::from("/etc/netledger/config.toml"),
+            write: false,
+            force: false,
+            interface: None,
+            timezone: None,
+            data_dir: Some(special_dir.to_string()),
+        };
+
+        let outcome = run_init(&opts, &probe).unwrap();
+        assert_eq!(outcome.data_dir, special_dir);
+        assert!(
+            outcome
+                .toml
+                .contains(r#"data_dir = "/var/lib/net\"ledger\\data""#),
+            "unexpected TOML:\n{}",
+            outcome.toml
+        );
+
+        let parsed = Config::from_toml_str(&outcome.toml).unwrap();
+        assert_eq!(parsed.general.data_dir, PathBuf::from(special_dir));
     }
 }

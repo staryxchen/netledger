@@ -23,6 +23,7 @@ pub mod config;
 pub mod ebpf_embed;
 pub mod init;
 pub mod ledger;
+pub mod live;
 pub mod report;
 pub mod sampler;
 pub mod source;
