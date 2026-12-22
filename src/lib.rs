@@ -22,6 +22,7 @@ pub mod config;
 #[cfg(feature = "ebpf")]
 pub mod ebpf_embed;
 pub mod ledger;
+pub mod live;
 pub mod report;
 pub mod sampler;
 pub mod source;

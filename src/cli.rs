@@ -8,9 +8,13 @@ use crate::clock::{Clock, LinuxClock};
 use crate::collect;
 use crate::config::{Config, ConfigError, DEFAULT_CONFIG_PATH};
 use crate::ledger::LedgerStore;
+use crate::live::{
+    DEFAULT_LIVE_INTERVAL_SECS, LinuxLiveSleeper, LiveOptions, LiveSleeper, MAX_LIVE_DURATION_SECS,
+    MAX_LIVE_INTERVAL_SECS, run_live,
+};
 use crate::report::{
     DEFAULT_HISTORY_DAYS, HistoryGranularity, HistoryQuery, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS,
-    build_history_with_query, build_status, format_local_minute,
+    build_history_with_query, build_status, format_local_minute, resolve_interface,
 };
 use crate::sampler::sample_once;
 use crate::source::{CounterSource, EntityKey, ProcNetDevSource};
@@ -24,6 +28,7 @@ pub trait Runtime {
     fn env_probe(&self) -> &dyn EnvProbe;
     fn clock(&self) -> &dyn Clock;
     fn counter_source(&self, interfaces: &[String]) -> Box<dyn CounterSource>;
+    fn live_sleeper(&self) -> Result<Box<dyn LiveSleeper>, String>;
 }
 
 #[derive(Debug, Default)]
@@ -43,6 +48,10 @@ impl Runtime for LinuxRuntime {
 
     fn counter_source(&self, interfaces: &[String]) -> Box<dyn CounterSource> {
         Box::new(ProcNetDevSource::new(interfaces.to_vec()))
+    }
+
+    fn live_sleeper(&self) -> Result<Box<dyn LiveSleeper>, String> {
+        Ok(Box::new(LinuxLiveSleeper::install()?))
     }
 }
 
@@ -79,6 +88,13 @@ pub enum Command {
         json: bool,
         by_service: bool,
     },
+    Live {
+        config_path: PathBuf,
+        interface: Option<String>,
+        interval_secs: u32,
+        duration_secs: Option<u32>,
+        json: bool,
+    },
 }
 
 pub fn version_line() -> String {
@@ -96,13 +112,16 @@ pub fn usage_text() -> &'static str {
      \x20   collect         Run the resident sampler until SIGTERM\n\
      \x20   status          Show today and current-month traffic summary\n\
      \x20   history         Show daily or monthly traffic history\n\
+     \x20   live            Stream live interface throughput rates\n\
      \x20   check-config    Validate config file and runtime environment\n\
      \x20   version         Print version information\n\
      \x20   help [COMMAND]  Print global or command-specific help\n\
      \n\
      OPTIONS:\n\
      \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
-     \x20   -i, --interface <NAME>   Target configured interface (for status/history)\n\
+     \x20   -i, --interface <NAME>   Target configured interface (for status/history/live)\n\
+     \x20   --interval <SECS>        Polling interval in seconds (for live, default: 1, 1..=60)\n\
+     \x20   --duration <SECS>        Stop live monitoring after N seconds (for live)\n\
      \x20   --days <N>               Show last N days (for history, default: 7)\n\
      \x20   --months <N>             Show last N months (for history)\n\
      \x20   --begin <YYYY-MM-DD>     Start date for history (inclusive)\n\
@@ -111,7 +130,7 @@ pub fn usage_text() -> &'static str {
      \x20   --by-service             Show services and unattributed (for history)\n\
      \x20   --compact                Single-line summary output (for status)\n\
      \x20   --quiet                  Suppress normal output (for sample/collect)\n\
-     \x20   --json                   Emit JSON output (for check-config/status/history)\n\
+     \x20   --json                   Emit JSON output (for check-config/status/history/live)\n\
      \x20   -V, --version            Print version information\n\
      \x20   -h, --help               Print this help message\n"
 }
@@ -171,6 +190,20 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   --json                   Emit JSON output\n\
              \x20   -h, --help               Print this help message\n",
         ),
+        "live" => Some(
+            "netledger live - stream live interface throughput rates\n\
+             \n\
+             USAGE:\n\
+             \x20   netledger live [OPTIONS]\n\
+             \n\
+             OPTIONS:\n\
+             \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
+             \x20   -i, --interface <NAME>   Target configured interface\n\
+             \x20   --interval <SECS>        Polling interval in seconds (1..=60, default: 1)\n\
+             \x20   --duration <SECS>        Stop live monitoring after N seconds (1..=86400)\n\
+             \x20   --json                   Emit newline-delimited JSON (NDJSON) output\n\
+             \x20   -h, --help               Print this help message\n",
+        ),
         "check-config" => Some(
             "netledger check-config - validate config file and runtime environment\n\
              \n\
@@ -223,6 +256,8 @@ where
     let mut begin: Option<Date> = None;
     let mut end: Option<Date> = None;
     let mut top: Option<u32> = None;
+    let mut interval: Option<u32> = None;
+    let mut duration: Option<u32> = None;
     let mut compact = false;
     let mut quiet = false;
     let mut json = false;
@@ -312,6 +347,42 @@ where
                 top = Some(parse_positive_u32(val, "--top", MAX_HISTORY_DAYS)?);
                 i += 1;
             }
+            "--interval" => {
+                let val = take_value(&items, i, arg)?;
+                interval = Some(parse_positive_u32(
+                    val,
+                    "--interval",
+                    MAX_LIVE_INTERVAL_SECS,
+                )?);
+                i += 2;
+            }
+            _ if arg.starts_with("--interval=") => {
+                let val = take_inline_value(arg, "--interval=")?;
+                interval = Some(parse_positive_u32(
+                    val,
+                    "--interval",
+                    MAX_LIVE_INTERVAL_SECS,
+                )?);
+                i += 1;
+            }
+            "--duration" => {
+                let val = take_value(&items, i, arg)?;
+                duration = Some(parse_positive_u32(
+                    val,
+                    "--duration",
+                    MAX_LIVE_DURATION_SECS,
+                )?);
+                i += 2;
+            }
+            _ if arg.starts_with("--duration=") => {
+                let val = take_inline_value(arg, "--duration=")?;
+                duration = Some(parse_positive_u32(
+                    val,
+                    "--duration",
+                    MAX_LIVE_DURATION_SECS,
+                )?);
+                i += 1;
+            }
             "--compact" => {
                 compact = true;
                 i += 1;
@@ -366,6 +437,8 @@ where
         || days.is_some()
         || months.is_some()
         || has_range_or_top
+        || interval.is_some()
+        || duration.is_some()
         || compact
         || quiet
         || json
@@ -403,6 +476,8 @@ where
                 || days.is_some()
                 || months.is_some()
                 || has_range_or_top
+                || interval.is_some()
+                || duration.is_some()
                 || compact
                 || quiet
                 || by_service
@@ -419,6 +494,8 @@ where
                 || days.is_some()
                 || months.is_some()
                 || has_range_or_top
+                || interval.is_some()
+                || duration.is_some()
                 || compact
                 || json
                 || by_service
@@ -435,6 +512,8 @@ where
                 || days.is_some()
                 || months.is_some()
                 || has_range_or_top
+                || interval.is_some()
+                || duration.is_some()
                 || compact
                 || json
                 || by_service
@@ -447,7 +526,14 @@ where
             }
         }
         Some("status") => {
-            if days.is_some() || months.is_some() || has_range_or_top || quiet || by_service {
+            if days.is_some()
+                || months.is_some()
+                || has_range_or_top
+                || interval.is_some()
+                || duration.is_some()
+                || quiet
+                || by_service
+            {
                 return Err(
                     "'status' only accepts '-c/--config', '-i/--interface', '--compact', and '--json'"
                         .to_string(),
@@ -464,7 +550,7 @@ where
             }
         }
         Some("history") => {
-            if compact || quiet {
+            if interval.is_some() || duration.is_some() || compact || quiet {
                 return Err(
                     "'history' only accepts '-c/--config', '-i/--interface', '--days', '--months', '--begin', '--end', '--top', '--by-service', and '--json'"
                         .to_string(),
@@ -503,6 +589,27 @@ where
                 by_service,
             }
         }
+        Some("live") => {
+            if days.is_some()
+                || months.is_some()
+                || has_range_or_top
+                || compact
+                || quiet
+                || by_service
+            {
+                return Err(
+                    "'live' only accepts '-c/--config', '-i/--interface', '--interval', '--duration', and '--json'"
+                        .to_string(),
+                );
+            }
+            Command::Live {
+                config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+                interface,
+                interval_secs: interval.unwrap_or(DEFAULT_LIVE_INTERVAL_SECS),
+                duration_secs: duration,
+                json,
+            }
+        }
         Some(other) => return Err(format!("unknown command '{other}'")),
     };
 
@@ -524,8 +631,10 @@ fn take_value<'a>(items: &'a [String], idx: usize, flag: &str) -> Result<&'a str
     let next = items
         .get(idx + 1)
         .ok_or_else(|| format!("missing value for '{flag}'"))?;
-    let allow_negative_num =
-        matches!(flag, "--days" | "--months" | "--top") && is_negative_number(next);
+    let allow_negative_num = matches!(
+        flag,
+        "--days" | "--months" | "--top" | "--interval" | "--duration"
+    ) && is_negative_number(next);
     if next.is_empty() || (next.starts_with('-') && !allow_negative_num) {
         return Err(format!("missing value for '{flag}'"));
     }
@@ -780,6 +889,55 @@ where
                 }
             }
         }
+        Command::Live {
+            config_path,
+            interface,
+            interval_secs,
+            duration_secs,
+            json,
+        } => {
+            let cfg = match Config::load(&config_path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    write_config_error(&mut err, &e);
+                    return 1;
+                }
+            };
+            let iface = match resolve_interface(&cfg, interface.as_deref()) {
+                Ok(iface) => iface.to_string(),
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            };
+            let mut sleeper = match runtime.live_sleeper() {
+                Ok(sleeper) => sleeper,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            };
+            let source = runtime.counter_source(std::slice::from_ref(&iface));
+            let opts = LiveOptions {
+                interface: iface,
+                interval_secs,
+                duration_secs,
+                json,
+            };
+            match run_live(
+                &opts,
+                source.as_ref(),
+                runtime.clock(),
+                sleeper.as_mut(),
+                &mut out,
+            ) {
+                Ok(_) => 0,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    1
+                }
+            }
+        }
     }
 }
 
@@ -790,10 +948,11 @@ mod tests {
     use crate::clock::{ClockError, ClockSnapshot};
     use crate::source::{RawCounterSample, SourceError};
     use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::fs;
     use std::path::Path;
     use std::rc::Rc;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     struct HealthyProbe;
 
@@ -810,7 +969,7 @@ mod tests {
     }
 
     struct MockClock {
-        snap: RefCell<ClockSnapshot>,
+        snap: Rc<RefCell<ClockSnapshot>>,
     }
 
     impl Clock for MockClock {
@@ -829,10 +988,35 @@ mod tests {
         }
     }
 
+    struct MockLiveStep {
+        snap: ClockSnapshot,
+        samples: Vec<RawCounterSample>,
+        signal: bool,
+    }
+
+    struct MockLiveSleeper {
+        clock_snap: Rc<RefCell<ClockSnapshot>>,
+        samples: Rc<RefCell<Vec<RawCounterSample>>>,
+        steps: Rc<RefCell<VecDeque<MockLiveStep>>>,
+    }
+
+    impl LiveSleeper for MockLiveSleeper {
+        fn sleep_or_signal(&mut self, _duration: Duration) -> Result<bool, String> {
+            if let Some(step) = self.steps.borrow_mut().pop_front() {
+                *self.clock_snap.borrow_mut() = step.snap;
+                *self.samples.borrow_mut() = step.samples;
+                Ok(step.signal)
+            } else {
+                Ok(true)
+            }
+        }
+    }
+
     struct MockRuntime {
         probe: HealthyProbe,
         clock: MockClock,
         samples: Rc<RefCell<Vec<RawCounterSample>>>,
+        live_steps: Rc<RefCell<VecDeque<MockLiveStep>>>,
     }
 
     impl MockRuntime {
@@ -840,13 +1024,14 @@ mod tests {
             Self {
                 probe: HealthyProbe,
                 clock: MockClock {
-                    snap: RefCell::new(ClockSnapshot {
+                    snap: Rc::new(RefCell::new(ClockSnapshot {
                         wall_time: wall.parse().unwrap(),
                         boot_time_ns: boot_secs * 1_000_000_000,
                         boot_id: "boot-1".to_string(),
-                    }),
+                    })),
                 },
                 samples: Rc::new(RefCell::new(samples)),
+                live_steps: Rc::new(RefCell::new(VecDeque::new())),
             }
         }
 
@@ -857,6 +1042,24 @@ mod tests {
                 boot_id: "boot-1".to_string(),
             };
             *self.samples.borrow_mut() = samples;
+        }
+
+        fn push_live_step(
+            &self,
+            wall: &str,
+            boot_secs: u64,
+            samples: Vec<RawCounterSample>,
+            signal: bool,
+        ) {
+            self.live_steps.borrow_mut().push_back(MockLiveStep {
+                snap: ClockSnapshot {
+                    wall_time: wall.parse().unwrap(),
+                    boot_time_ns: boot_secs * 1_000_000_000,
+                    boot_id: "boot-1".to_string(),
+                },
+                samples,
+                signal,
+            });
         }
     }
 
@@ -873,6 +1076,14 @@ mod tests {
             Box::new(SharedSource {
                 samples: Rc::clone(&self.samples),
             })
+        }
+
+        fn live_sleeper(&self) -> Result<Box<dyn LiveSleeper>, String> {
+            Ok(Box::new(MockLiveSleeper {
+                clock_snap: Rc::clone(&self.clock.snap),
+                samples: Rc::clone(&self.samples),
+                steps: Rc::clone(&self.live_steps),
+            }))
         }
     }
 
@@ -938,6 +1149,7 @@ mod tests {
             "collect",
             "status",
             "history",
+            "live",
             "check-config",
             "version",
             "help",
@@ -1077,6 +1289,28 @@ mod tests {
         assert!(out.is_empty());
         let stderr = String::from_utf8(err).unwrap();
         assert!(stderr.contains("missing value for '--days'"), "{stderr}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(["live", "--interval", "-1"], &rt, &mut out, &mut err);
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(
+            stderr.contains("invalid value '-1' for '--interval'"),
+            "{stderr}"
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(["live", "--duration", "-5"], &rt, &mut out, &mut err);
+        assert_eq!(code, 2);
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(
+            stderr.contains("invalid value '-5' for '--duration'"),
+            "{stderr}"
+        );
     }
 
     #[test]
@@ -1205,6 +1439,37 @@ mod tests {
                 by_service: false,
             }
         );
+        assert_eq!(
+            parse_args(["live"]).unwrap(),
+            Command::Live {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                interval_secs: DEFAULT_LIVE_INTERVAL_SECS,
+                duration_secs: None,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "live",
+                "-c",
+                "/tmp/live.toml",
+                "-i",
+                "wg0",
+                "--interval",
+                "2",
+                "--duration=6",
+                "--json"
+            ])
+            .unwrap(),
+            Command::Live {
+                config_path: PathBuf::from("/tmp/live.toml"),
+                interface: Some("wg0".to_string()),
+                interval_secs: 2,
+                duration_secs: Some(6),
+                json: true,
+            }
+        );
     }
 
     #[test]
@@ -1255,6 +1520,20 @@ mod tests {
             vec!["history", "--days", "0"],
             vec!["history", "--months", "abc"],
             vec!["history", "--compact"],
+            vec!["history", "--interval", "2"],
+            vec!["status", "--duration", "5"],
+            vec!["live", "--interval", "0"],
+            vec!["live", "--interval", "61"],
+            vec!["live", "--interval="],
+            vec!["live", "--duration", "0"],
+            vec!["live", "--duration", "abc"],
+            vec!["live", "--compact"],
+            vec!["live", "--quiet"],
+            vec!["live", "--days", "7"],
+            vec!["live", "--begin", "2026-01-01"],
+            vec!["live", "--end", "2026-01-01"],
+            vec!["live", "--top", "5"],
+            vec!["live", "--by-service"],
         ] {
             let mut out = Vec::new();
             let mut err = Vec::new();
@@ -1923,6 +2202,149 @@ mod tests {
         );
         assert!(out.is_empty());
         assert!(String::from_utf8(err).unwrap().contains("today"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runs_live_subcommand_deterministically_without_touching_ledger() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("netledger-cli-live-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let data_dir = dir.join("nonexistent-data-dir");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\nprimary = true\n\n[[interfaces]]\nname = \"wg0\"\nprimary = false\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+
+        // 1. NDJSON fixed-duration run on primary interface (3 samples at interval 2s, duration 6s)
+        let rt = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            1_000,
+            vec![iface_sample("eth0", 10_000, 20_000)],
+        );
+        rt.push_live_step(
+            "2026-12-04T04:00:02Z",
+            1_002,
+            vec![iface_sample("eth0", 12_048, 24_096)],
+            false,
+        );
+        rt.push_live_step(
+            "2026-12-04T04:00:04Z",
+            1_004,
+            vec![iface_sample("eth0", 16_144, 32_288)],
+            false,
+        );
+        rt.push_live_step(
+            "2026-12-04T04:00:06Z",
+            1_006,
+            vec![iface_sample("eth0", 18_192, 34_336)],
+            false,
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                [
+                    "live",
+                    "-c",
+                    &cfg_str,
+                    "--interval",
+                    "2",
+                    "--duration",
+                    "6",
+                    "--json"
+                ],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        assert!(!data_dir.exists(), "live must not create or touch data_dir");
+
+        let ndjson = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), 4);
+        let summary: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
+        assert_eq!(summary["schema_version"], 1);
+        assert_eq!(summary["type"], "summary");
+        assert_eq!(summary["interface"], "eth0");
+        assert_eq!(summary["samples"], 3);
+        assert_eq!(summary["rx"]["total_bytes"], 8_192);
+        assert_eq!(summary["tx"]["total_bytes"], 14_336);
+
+        // 2. Text mode on secondary interface with missing -> recovery -> signal exit
+        let rt_wg = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            2_000,
+            vec![iface_sample("wg0", 5_000, 5_000)],
+        );
+        rt_wg.push_live_step(
+            "2026-12-04T04:00:01Z",
+            2_001,
+            vec![iface_sample("wg0", 6_024, 7_048)],
+            false,
+        );
+        rt_wg.push_live_step("2026-12-04T04:00:02Z", 2_002, vec![], false);
+        rt_wg.push_live_step(
+            "2026-12-04T04:00:03Z",
+            2_003,
+            vec![iface_sample("wg0", 100, 200)],
+            false,
+        );
+        rt_wg.push_live_step(
+            "2026-12-04T04:00:03Z",
+            2_003,
+            vec![iface_sample("wg0", 100, 200)],
+            true,
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-c", &cfg_str, "-i", "wg0"],
+                &rt_wg,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Monitoring wg0"));
+        assert!(text.contains("1.00 KiB/s"));
+        assert!(text.contains("waiting: interface 'wg0' is not present"));
+        assert!(text.contains("reset: interface reappeared"));
+        assert!(text.contains("wg0 summary (1 sample, 1.00s):"));
+
+        // 3. Unconfigured interface fails with exit code 1
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-c", &cfg_str, "-i", "eth9", "--duration", "1"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            1
+        );
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("not configured"));
 
         let _ = fs::remove_dir_all(&dir);
     }

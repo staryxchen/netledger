@@ -20,7 +20,7 @@ use aya::programs::{
 };
 use netledger_bpf_abi::{SLOT_LEN, SlotCounters};
 
-use crate::collect::EgressHook;
+use crate::collect::{AttachStage, EgressHook, format_attach_error, format_attach_message};
 use crate::ebpf_embed;
 
 const CLS_PRIORITY: u16 = 0x4E4C;
@@ -213,9 +213,10 @@ pub fn attach(
     ids: &[(u64, u32)],
     hook: EgressHook,
 ) -> Result<AttachHandle, String> {
-    let mut ebpf = Ebpf::load(ebpf_embed::embedded_elf()).map_err(|err| error_chain(&err))?;
+    let mut ebpf = Ebpf::load(ebpf_embed::embedded_elf())
+        .map_err(|err| format_attach_error(AttachStage::ElfLoad, &err))?;
     let nr_cpus = aya::util::nr_cpus()
-        .map_err(|(_, err)| error_chain(&err))?
+        .map_err(|(_, err)| format_attach_error(AttachStage::ElfLoad, &err))?
         .get() as usize;
     set_ifindex(&mut ebpf, ifindex)?;
     insert_ids(&mut ebpf, ids)?;
@@ -242,34 +243,48 @@ pub fn attach(
 }
 
 fn set_ifindex(ebpf: &mut Ebpf, ifindex: u32) -> Result<(), String> {
-    let map = ebpf
-        .map_mut("PRIMARY_IFINDEX")
-        .ok_or("missing PRIMARY_IFINDEX map")?;
-    let mut array: Array<_, u32> = Array::try_from(map).map_err(|err| error_chain(&err))?;
-    array.set(0, &ifindex, 0).map_err(|err| error_chain(&err))
+    let map = ebpf.map_mut("PRIMARY_IFINDEX").ok_or_else(|| {
+        format_attach_message(AttachStage::MapInit, "missing PRIMARY_IFINDEX map")
+    })?;
+    let mut array: Array<_, u32> =
+        Array::try_from(map).map_err(|err| format_attach_error(AttachStage::MapInit, &err))?;
+    array
+        .set(0, &ifindex, 0)
+        .map_err(|err| format_attach_error(AttachStage::MapInit, &err))
 }
 
 fn insert_ids(ebpf: &mut Ebpf, ids: &[(u64, u32)]) -> Result<(), String> {
     let map = ebpf
         .map_mut("CGROUP_SLOTS")
-        .ok_or("missing CGROUP_SLOTS map")?;
+        .ok_or_else(|| format_attach_message(AttachStage::MapInit, "missing CGROUP_SLOTS map"))?;
     let mut slots: HashMap<_, u64, u32> =
-        HashMap::try_from(map).map_err(|err| error_chain(&err))?;
+        HashMap::try_from(map).map_err(|err| format_attach_error(AttachStage::MapInit, &err))?;
     for (id, slot) in ids {
-        slots.insert(id, slot, 0).map_err(|err| error_chain(&err))?;
+        slots
+            .insert(id, slot, 0)
+            .map_err(|err| format_attach_error(AttachStage::MapInit, &err))?;
     }
     Ok(())
 }
 
 fn attach_ingress(ebpf: &mut Ebpf) -> Result<CgroupSkbLink, String> {
-    let cgroup = File::open("/sys/fs/cgroup").map_err(|err| error_chain(&err))?;
-    let program = ebpf
-        .program_mut("netledger_ingress")
-        .ok_or("missing netledger_ingress program")?;
-    let program: &mut CgroupSkb = program
-        .try_into()
-        .map_err(|err: aya::programs::ProgramError| error_chain(&err))?;
-    program.load().map_err(|err| error_chain(&err))?;
+    let cgroup = File::open("/sys/fs/cgroup")
+        .map_err(|err| format_attach_error(AttachStage::CgroupIngressAttach, &err))?;
+    let program = ebpf.program_mut("netledger_ingress").ok_or_else(|| {
+        format_attach_message(
+            AttachStage::CgroupIngressAttach,
+            "missing netledger_ingress program",
+        )
+    })?;
+    let program: &mut CgroupSkb =
+        program
+            .try_into()
+            .map_err(|err: aya::programs::ProgramError| {
+                format_attach_error(AttachStage::CgroupIngressAttach, &err)
+            })?;
+    program
+        .load()
+        .map_err(|err| format_attach_error(AttachStage::CgroupIngressAttach, &err))?;
     // bpf_link_create on Linux >= 5.7 rejects every link_create.flags value,
     // including BPF_F_ALLOW_MULTI, with -EINVAL. cgroup_bpf_link_attach ORs
     // that flag itself, so Single (flags = 0) is the only mode the link
@@ -280,27 +295,37 @@ fn attach_ingress(ebpf: &mut Ebpf) -> Result<CgroupSkbLink, String> {
             CgroupSkbAttachType::Ingress,
             CgroupAttachMode::Single,
         )
-        .map_err(|err| error_chain(&err))?;
-    program.take_link(id).map_err(|err| error_chain(&err))
+        .map_err(|err| format_attach_error(AttachStage::CgroupIngressAttach, &err))?;
+    program
+        .take_link(id)
+        .map_err(|err| format_attach_error(AttachStage::CgroupIngressAttach, &err))
 }
 
 fn ensure_clsact(ifindex: u32) -> Result<bool, String> {
     match tc::qdisc_add_clsact(ifindex) {
         Ok(()) => Ok(true),
         Err(TcError::NetlinkError(err)) if err.raw_os_error() == Some(EEXIST) => Ok(false),
-        Err(err) => Err(error_chain(&err)),
+        Err(err) => Err(format_attach_error(AttachStage::ClsactQdiscSetup, &err)),
     }
 }
 
 fn attach_clsact(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, String> {
     let _ = tc::qdisc_detach_program(ifindex, TcAttachType::Egress.into(), "netledger_egress");
-    let program = ebpf
-        .program_mut("netledger_egress")
-        .ok_or("missing netledger_egress program")?;
-    let program: &mut SchedClassifier = program
-        .try_into()
-        .map_err(|err: aya::programs::ProgramError| error_chain(&err))?;
-    program.load().map_err(|err| error_chain(&err))?;
+    let program = ebpf.program_mut("netledger_egress").ok_or_else(|| {
+        format_attach_message(
+            AttachStage::ClsactEgressAttach,
+            "missing netledger_egress program",
+        )
+    })?;
+    let program: &mut SchedClassifier =
+        program
+            .try_into()
+            .map_err(|err: aya::programs::ProgramError| {
+                format_attach_error(AttachStage::ClsactEgressAttach, &err)
+            })?;
+    program
+        .load()
+        .map_err(|err| format_attach_error(AttachStage::ClsactEgressAttach, &err))?;
     let id = program
         .attach(
             ifindex,
@@ -313,18 +338,28 @@ fn attach_clsact(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, S
                 },
             },
         )
-        .map_err(|err| error_chain(&err))?;
-    program.take_link(id).map_err(|err| error_chain(&err))
+        .map_err(|err| format_attach_error(AttachStage::ClsactEgressAttach, &err))?;
+    program
+        .take_link(id)
+        .map_err(|err| format_attach_error(AttachStage::ClsactEgressAttach, &err))
 }
 
 fn attach_tcx(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, String> {
-    let program = ebpf
-        .program_mut("netledger_egress")
-        .ok_or("missing netledger_egress program")?;
-    let program: &mut SchedClassifier = program
-        .try_into()
-        .map_err(|err: aya::programs::ProgramError| error_chain(&err))?;
-    program.load().map_err(|err| error_chain(&err))?;
+    let program = ebpf.program_mut("netledger_egress").ok_or_else(|| {
+        format_attach_message(
+            AttachStage::TcxEgressAttach,
+            "missing netledger_egress program",
+        )
+    })?;
+    let program: &mut SchedClassifier =
+        program
+            .try_into()
+            .map_err(|err: aya::programs::ProgramError| {
+                format_attach_error(AttachStage::TcxEgressAttach, &err)
+            })?;
+    program
+        .load()
+        .map_err(|err| format_attach_error(AttachStage::TcxEgressAttach, &err))?;
     let id = program
         .attach(
             ifindex,
@@ -333,8 +368,10 @@ fn attach_tcx(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, Stri
                 order: LinkOrder::default(),
             },
         )
-        .map_err(|err| error_chain(&err))?;
-    program.take_link(id).map_err(|err| error_chain(&err))
+        .map_err(|err| format_attach_error(AttachStage::TcxEgressAttach, &err))?;
+    program
+        .take_link(id)
+        .map_err(|err| format_attach_error(AttachStage::TcxEgressAttach, &err))
 }
 
 #[cfg(test)]
