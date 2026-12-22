@@ -138,17 +138,24 @@ fn open_attached(config: &Config, rollup: Result<&CgroupRollup, &CollectError>) 
     let self_cgroup = read_text("/proc/self/cgroup").unwrap_or_default();
     let controllers = Path::new(CGROUP_MOUNT).join("cgroup.controllers").is_file();
     let layout = classify_cgroup(&self_cgroup, controllers);
-    let ifindex = read_ifindex(&config.primary_interface().name);
-    match decide_attach(cfg!(feature = "ebpf"), release.trim(), layout, ifindex) {
+    let primary = config.primary_interface().name.as_str();
+    let ifindex = read_ifindex(primary);
+    match decide_attach(
+        cfg!(feature = "ebpf"),
+        release.trim(),
+        layout,
+        primary,
+        ifindex,
+    ) {
         AttachDecision::Degrade { reason } => Opened::Degraded(reason),
         AttachDecision::Attach { ifindex } => {
             let rollup = match rollup {
                 Ok(rollup) => rollup,
-                Err(err) => return Opened::Degraded(format!("attach failed: {err}")),
+                Err(err) => return Opened::Degraded(format!("cgroup scan failed: {err}")),
             };
             match load_attached(ifindex, release.trim(), rollup) {
                 Ok((link, reason)) => Opened::Ready { link, reason },
-                Err(err) => Opened::Degraded(format!("attach failed: {err}")),
+                Err(err) => Opened::Degraded(format!("attach failed on '{primary}': {err}")),
             }
         }
     }
@@ -386,7 +393,7 @@ fn load_attached(
     #[cfg(not(feature = "ebpf"))]
     {
         let _ = (ifindex, admitted.ids, reason, hook);
-        Err("ebpf feature not compiled".to_string())
+        Err(super::step::EBPF_UNAVAILABLE_REASON.to_string())
     }
 }
 
