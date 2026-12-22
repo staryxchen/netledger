@@ -490,7 +490,7 @@ const REQUIRED_CAPABILITIES: [(&str, u32); 3] = [
 
 /// Decodes a 64-bit hexadecimal Linux capability mask from `/proc/self/status`
 /// into presence booleans for the capabilities required by `netledger.service`.
-pub fn decode_required_capabilities(mask_hex: &str) -> Option<[(&'static str, bool); 3]> {
+fn decode_required_capabilities(mask_hex: &str) -> Option<[(&'static str, bool); 3]> {
     let bits = u64::from_str_radix(mask_hex.trim(), 16).ok()?;
     Some(REQUIRED_CAPABILITIES.map(|(name, bit)| (name, (bits & (1u64 << bit)) != 0)))
 }

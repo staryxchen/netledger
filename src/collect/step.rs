@@ -151,7 +151,7 @@ pub fn select_egress(prefer_tcx: bool, release: &str) -> EgressHook {
     }
 }
 
-pub const EBPF_UNAVAILABLE_REASON: &str = "this netledger binary was built without eBPF support; install an eBPF-enabled build to enable service attribution";
+pub(super) const EBPF_UNAVAILABLE_REASON: &str = "this netledger binary was built without eBPF support; install an eBPF-enabled build to enable service attribution";
 
 pub fn decide_attach(
     ebpf_compiled: bool,
@@ -221,7 +221,9 @@ const ERRNO_ENODEV: i32 = 19;
 #[cfg(any(test, feature = "ebpf"))]
 fn errno_hint_from_code(errno: i32) -> Option<&'static str> {
     match errno {
-        ERRNO_EPERM => Some("check CAP_BPF, CAP_PERFMON, and CAP_NET_ADMIN capabilities"),
+        ERRNO_EPERM => Some(
+            "check CAP_BPF, CAP_PERFMON, and CAP_NET_ADMIN capabilities (and LimitMEMLOCK=8M on Linux 5.10)",
+        ),
         ERRNO_ENOMEM => Some("check LimitMEMLOCK=8M in the service unit"),
         ERRNO_ENODEV => Some("check that the primary interface exists and is up"),
         _ => None,
@@ -232,8 +234,9 @@ fn errno_hint_from_code(errno: i32) -> Option<&'static str> {
 fn find_errno_in_chain(err: &(dyn std::error::Error + 'static)) -> Option<i32> {
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(node) = current {
-        if let Some(io_err) = node.downcast_ref::<std::io::Error>()
-            && let Some(code) = io_err.raw_os_error()
+        if let Some(code) = node
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
         {
             return Some(code);
         }
@@ -662,6 +665,7 @@ mod tests {
         assert!(msg.contains("CAP_BPF"));
         assert!(msg.contains("CAP_PERFMON"));
         assert!(msg.contains("CAP_NET_ADMIN"));
+        assert!(msg.contains("LimitMEMLOCK=8M"));
 
         let enomem = Wrapped {
             text: "map create failed",
