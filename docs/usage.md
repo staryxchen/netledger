@@ -36,6 +36,20 @@ primary = true
 
 ## 2. 常用命令
 
+### 2.0 `init`
+
+探测当前主机的默认路由网卡与 IANA 时区，并生成校验通过的 `config.toml`（默认将 `services.enabled = false` 保持注释状态）。
+
+```sh
+netledger init
+netledger init --write
+netledger init --write -c /etc/netledger/config.toml -i ens3 --timezone Asia/Shanghai --data-dir /var/lib/netledger
+```
+
+不传 `--write` 时只向 stdout 打印生成的 TOML，不修改任何文件或目录。传入 `--write` 时会按需创建缺失的父目录，并以 `0644` 权限原子写入目标路径；若目标文件已存在且未传 `--force`，则以退出码 1 拒绝覆盖。未传 `--write` 时传入 `--force` 会以退出码 2 报错。
+
+主网卡按以下顺序只读探测：`/proc/net/route` 中 metric 最小的活跃 IPv4 默认路由、`/proc/net/ipv6_route` 中的 IPv6 默认路由，以及 `/sys/class/net` 下第一个带 `device` 符号链接的非回环网卡（排除 `lo` 和 `sit0`）。均未找到时以退出码 1 提示使用 `-i <NAME>` 指定。时区依次从 `/etc/localtime` 符号链接目标和 `/etc/timezone` 探测，均不可用时回退为 `UTC`。
+
 ### 2.1 `check-config`
 
 检查配置和当前环境。
