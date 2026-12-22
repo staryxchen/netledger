@@ -52,7 +52,7 @@ Phase 2 的 eBPF 程序必须留在内核里。cgroup 创建或销毁时，计�
 
 常驻进程一直占用少量内存和 CPU。systemd 限额是 `MemoryHigh=32M`、`MemoryMax=64M`、`CPUQuota=10%`、`LimitMEMLOCK=8M`。`LimitMEMLOCK` 保持有限，不用 `infinity`。Linux 5.10 把 BPF 内存算在 `RLIMIT_MEMLOCK` 里，非 root 默认 64 KiB 会让加载失败。5.11 起改记到 memcg，这个限额仍然不放成无限。
 
-整机断电会丢掉最后一段还没写盘的流量。只是采集进程崩溃时，eBPF map 里的服务累计值会丢。网卡计数还在 `/proc/net/dev` 里，下次采样可以接上。仍不做亚秒级实时速率，留给 Phase 3 的单独命令。
+整机断电会丢掉最后一段还没写盘的流量。只是采集进程崩溃时，eBPF map 里的服务累计值会丢。网卡计数还在 `/proc/net/dev` 里，下次采样可以接上。实时速率由 Phase 3 的单独命令 `live` 提供，`collect` 仍只负责周期持久化。
 
 ### 什么时候重估
 
@@ -104,7 +104,7 @@ Phase 1 的采样和查询以非 root 运行，只读 `/proc/net/dev`、网卡 `
 
 `netledger.service` 把 `LimitMEMLOCK` 限在 8 MiB。不用 `infinity`，也不提高整机默认的 memlock。
 
-`status`、`history`、`check-config`、`sample` 不持有这些权限，也不调用 `bpf(2)`。
+`status`、`history`、`check-config`、`sample`、`live` 不持有这些权限，也不调用 `bpf(2)`。
 
 ### 为什么
 

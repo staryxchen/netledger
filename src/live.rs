@@ -23,6 +23,9 @@ pub const MAX_LIVE_DURATION_SECS: u32 = 86_400;
 const MIN_RATE_COL_WIDTH: usize = 12;
 
 const POLLIN: i16 = 0x1;
+const POLLERR: i16 = 0x8;
+const POLLHUP: i16 = 0x10;
+const POLLNVAL: i16 = 0x20;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SHUTDOWN_SIGNALS: [i32; 2] = [SIGTERM, SIGINT];
@@ -193,6 +196,12 @@ impl LiveSleeper for LinuxLiveSleeper {
                     continue;
                 }
                 return Err(format!("poll failed: {err}"));
+            }
+            if pollfd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                return Err(format!(
+                    "poll returned error revents on signalfd: {:#x}",
+                    pollfd.revents
+                ));
             }
             if pollfd.revents & POLLIN != 0 {
                 self.drain_signals();
@@ -625,6 +634,19 @@ pub fn run_live<W: Write>(
     sleeper: &mut dyn LiveSleeper,
     out: &mut W,
 ) -> Result<LiveSummaryRecord, LiveError> {
+    if !(1..=MAX_LIVE_INTERVAL_SECS).contains(&options.interval_secs) {
+        return Err(LiveError::new(format!(
+            "--interval must be between 1 and {MAX_LIVE_INTERVAL_SECS}"
+        )));
+    }
+    if let Some(duration_secs) = options.duration_secs {
+        if !(1..=MAX_LIVE_DURATION_SECS).contains(&duration_secs) {
+            return Err(LiveError::new(format!(
+                "--duration must be between 1 and {MAX_LIVE_DURATION_SECS}"
+            )));
+        }
+    }
+
     let mut tracker = LiveTracker::new(options.interface.clone());
     let initial_snap = clock
         .now()
@@ -960,6 +982,53 @@ mod tests {
         assert!(text.contains("avg:"));
         assert!(text.contains("max:"));
         assert!(text.contains("total:"));
+    }
+
+    #[test]
+    fn run_live_rejects_invalid_interval_and_duration() {
+        let clock_snap = Rc::new(RefCell::new(snap("2026-12-04T04:00:00Z", 100)));
+        let samples = Rc::new(RefCell::new(vec![sample("eth0", 1_000, 2_000, 2)]));
+        let clock = ScriptedClock {
+            snap: Rc::clone(&clock_snap),
+        };
+        let source = ScriptedSource {
+            samples: Rc::clone(&samples),
+        };
+        let mut sleeper = ScriptedSleeper {
+            clock_snap,
+            samples,
+            steps: VecDeque::new(),
+            slept_durations: Vec::new(),
+        };
+
+        let cases = [
+            (0, Some(5), "--interval must be between 1 and 60"),
+            (
+                MAX_LIVE_INTERVAL_SECS + 1,
+                None,
+                "--interval must be between 1 and 60",
+            ),
+            (1, Some(0), "--duration must be between 1 and 86400"),
+            (
+                1,
+                Some(MAX_LIVE_DURATION_SECS + 1),
+                "--duration must be between 1 and 86400",
+            ),
+        ];
+
+        for (interval_secs, duration_secs, expected_msg) in cases {
+            let opts = LiveOptions {
+                interface: "eth0".to_string(),
+                interval_secs,
+                duration_secs,
+                json: false,
+            };
+            let mut out = Vec::new();
+            let err = run_live(&opts, &source, &clock, &mut sleeper, &mut out).unwrap_err();
+            assert_eq!(err.message, expected_msg);
+            assert!(out.is_empty());
+        }
+        assert!(sleeper.slept_durations.is_empty());
     }
 
     #[test]
