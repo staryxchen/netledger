@@ -5,11 +5,11 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 prod="${repo_root}/scripts/verify-ebpf.sh"
 
-# shellcheck disable=SC1091
+# shellcheck source=SCRIPTDIR/common.sh
 source "${repo_root}/scripts/tests/common.sh"
 
 assert_source_quiet "$prod"
-# shellcheck disable=SC1090
+# shellcheck source=SCRIPTDIR/../verify-ebpf.sh
 source "$prod"
 # Unset globals must not reach the host systemctl. The mock lives in this subshell.
 sys_log="$(mktemp)"
@@ -94,7 +94,7 @@ sigpipe_self_test() {
   rc=0
   (
     set -o pipefail
-    tc qdisc show dev eth0 | grep -q 'qdisc clsact '
+    tc qdisc show dev eth0 | command grep -q 'qdisc clsact '
   ) || rc=$?
   if ((rc == 0)); then
     echo "error: grep -q clsact check did not SIGPIPE under pipefail" >&2
@@ -103,7 +103,7 @@ sigpipe_self_test() {
   rc=0
   (
     set -o pipefail
-    tc filter show dev eth0 egress | grep -Eq 'netledger|pref 20044'
+    tc filter show dev eth0 egress | command grep -Eq 'netledger|pref 20044'
   ) || rc=$?
   if ((rc == 0)); then
     echo "error: grep -Eq egress check did not SIGPIPE under pipefail" >&2

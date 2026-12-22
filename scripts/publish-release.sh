@@ -64,8 +64,8 @@ find_previous_release_tag() {
     return 1
   fi
 
-  local published_at tag_name
-  while IFS=$'\t' read -r published_at tag_name; do
+  local _ tag_name
+  while IFS=$'\t' read -r _ tag_name; do
     if [[ -n "$tag_name" && "$tag_name" != "$current_tag" ]]; then
       printf '%s\n' "$tag_name"
       return 0
@@ -77,7 +77,7 @@ find_previous_release_tag() {
 write_initial_release_notes() {
   local dest="$1"
   {
-    printf 'Initial release `%s` from commit `%s`.\n\n' "$tag" "$sha"
+    printf "Initial release \`%s\` from commit \`%s\`.\n\n" "$tag" "$sha"
     printf '### SHA256SUMS\n\n```text\n'
     cat "$sums_file"
     printf '```\n\n'
@@ -252,7 +252,7 @@ run_publish() {
     local built_at
     built_at="$(TZ=UTC date '+%Y-%m-%dT%H:%M:%SZ')"
     {
-      printf 'Automated nightly build from commit `%s` (%s).\n\n' "$sha" "$built_at"
+      printf "Automated nightly build from commit \`%s\` (%s).\n\n" "$sha" "$built_at"
       printf '### SHA256SUMS\n\n```text\n'
       cat "$sums_file"
       printf '```\n'

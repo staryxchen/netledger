@@ -6,11 +6,11 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 prod="${repo_root}/scripts/publish-release.sh"
 publish_script="$prod"
 
-# shellcheck disable=SC1091
+# shellcheck source=SCRIPTDIR/common.sh
 source "${repo_root}/scripts/tests/common.sh"
 
 assert_source_quiet "$prod"
-# shellcheck disable=SC1090
+# shellcheck source=SCRIPTDIR/../publish-release.sh
 source "$prod"
 dry_run=false
 synthetic_dist_parent=""
@@ -77,7 +77,7 @@ self_test_body_before_upload() {
 
 self_test_initial_notes_body() {
   local old_sha="$1"
-  printf 'Initial release `%s` from commit `%s`.\n\n### SHA256SUMS\n\n```text\n%s\n```\n\n**Full Changelog**: https://github.com/example/netledger/commits/%s\n' \
+  printf "Initial release \`%s\` from commit \`%s\`.\n\n### SHA256SUMS\n\n\`\`\`text\n%s\n\`\`\`\n\n**Full Changelog**: https://github.com/example/netledger/commits/%s\n" \
     "$tag" "$old_sha" "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef  stale-binary" "$tag"
 }
 
@@ -87,12 +87,12 @@ self_test_initial_notes_detector() {
     repo_slug="example/netledger"
     local sha64="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     local body
-    body="$(printf 'Initial release `%s` from commit `%s`.\n\n### SHA256SUMS\n\n```text\nabc\n```\n\n**Full Changelog**: https://github.com/%s/commits/%s\n' "$tag" "$sha64" "$repo_slug" "$tag")"
+    body="$(printf "Initial release \`%s\` from commit \`%s\`.\n\n### SHA256SUMS\n\n\`\`\`text\nabc\n\`\`\`\n\n**Full Changelog**: https://github.com/%s/commits/%s\n" "$tag" "$sha64" "$repo_slug" "$tag")"
     if ! is_initial_release_notes "$body"; then
       echo "error: self-test missed 64-char initial notes" >&2
       exit 1
     fi
-    body="$(printf 'Initial release `%s` from commit `%s`.\r\n\r\n### SHA256SUMS\r\n\r\n```text\r\nabc\r\n```\r\n\r\n**Full Changelog**: https://github.com/%s/commits/%s\r\n' "$tag" "$sha64" "$repo_slug" "$tag")"
+    body="$(printf "Initial release \`%s\` from commit \`%s\`.\r\n\r\n### SHA256SUMS\r\n\r\n\`\`\`text\r\nabc\r\n\`\`\`\r\n\r\n**Full Changelog**: https://github.com/%s/commits/%s\r\n" "$tag" "$sha64" "$repo_slug" "$tag")"
     if ! is_initial_release_notes "$body"; then
       echo "error: self-test missed CRLF initial notes" >&2
       exit 1
@@ -101,12 +101,12 @@ self_test_initial_notes_detector() {
       echo "error: self-test treated a heading without checksums as initial notes" >&2
       exit 1
     fi
-    body="$(printf 'Note\nInitial release `%s` from commit `%s`.\n### SHA256SUMS\n**Full Changelog**: https://github.com/%s/commits/%s\n' "$tag" "$sha64" "$repo_slug" "$tag")"
+    body="$(printf "Note\nInitial release \`%s\` from commit \`%s\`.\n### SHA256SUMS\n**Full Changelog**: https://github.com/%s/commits/%s\n" "$tag" "$sha64" "$repo_slug" "$tag")"
     if is_initial_release_notes "$body"; then
       echo "error: self-test treated a later heading as initial notes" >&2
       exit 1
     fi
-    body="$(printf 'Initial release `%s` from commit `%s`.\n\n### SHA256SUMS\n\n```text\nabc\n```\n\n**Full Changelog**: https://github.com/other/repo/commits/%s\n' "$tag" "$sha64" "$tag")"
+    body="$(printf "Initial release \`%s\` from commit \`%s\`.\n\n### SHA256SUMS\n\n\`\`\`text\nabc\n\`\`\`\n\n**Full Changelog**: https://github.com/other/repo/commits/%s\n" "$tag" "$sha64" "$tag")"
     if is_initial_release_notes "$body"; then
       echo "error: self-test ignored the repository in the changelog link" >&2
       exit 1

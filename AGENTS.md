@@ -1,6 +1,6 @@
 # AGENTS.md
 
-这份文件写给参与 `netledger` 开发的 AI 编程助手和维护者。它规定不能破坏的架构边界，以及 Issue、分支和 PR 怎么做。架构决策的全文在 [docs/design.md](docs/design.md)。本地要跑哪些检查，以及 CI 检查什么，以 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 为准。其他流水线在 [`.github/workflows/`](.github/workflows/)。
+这份文件写给参与 `netledger` 开发的 AI 编程助手和维护者。它规定不能破坏的架构边界，以及 Issue、分支和 PR 怎么做。架构决策的全文在 [docs/design.md](docs/design.md)。本地要跑哪些检查，以及 CI 检查什么，以 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 为准；改脚本或流水线后，可在本地运行 `shellcheck -x scripts/*.sh scripts/tests/*.sh`、`actionlint .github/workflows/*.yml`，或用 `NETLEDGER_REQUIRE_LINTERS=1 ./scripts/verify-repo.sh` 强制执行两项检查。其他流水线在 [`.github/workflows/`](.github/workflows/)。
 
 ## 项目是做什么的
 
