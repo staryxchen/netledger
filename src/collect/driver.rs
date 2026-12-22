@@ -681,7 +681,8 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::super::flush::{
-        FlushEnv, RollupInput, ServiceRollup, SlotOps, flush_with, snapshot_from_rollup,
+        FlushEnv, HealthState, RollupInput, ServiceRollup, SlotOps, flush_with,
+        snapshot_from_rollup,
     };
     use super::super::step::{BpfHealth, CollectError, CollectHealth, CollectWake};
     use super::*;
@@ -1026,7 +1027,11 @@ mod tests {
             store: &store,
             quiet: true,
         };
-        let mut health = CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:00:00Z");
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-12-04T00:00:00Z",
+        ));
         let mut tracked = Vec::new();
         let mut pending = BTreeSet::new();
         flush_with(

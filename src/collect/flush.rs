@@ -5,7 +5,7 @@ use std::path::Path;
 use super::driver::{FsCgroupTree, Link};
 use super::step::{
     BpfHealth, CollectError, CollectHealth, CollectWake, Tracked, admit_ids, apply_slot_totals,
-    plan, write_health,
+    health_path, plan, write_health,
 };
 use crate::cgroup::{CgroupRollup, CgroupTree, UnitSlot, rollup_units};
 use crate::clock::Clock;
@@ -63,7 +63,7 @@ pub(super) fn flush_best_effort(
     link: &mut Link,
     tracked: &mut Vec<Tracked>,
     pending_zero_slots: &mut BTreeSet<u32>,
-    health: &mut CollectHealth,
+    health: &mut HealthState,
     wake: CollectWake,
 ) -> Result<(), CollectError> {
     flush_best_effort_with(
@@ -83,7 +83,7 @@ fn flush_best_effort_with(
     link: &mut dyn SlotOps,
     tracked: &mut Vec<Tracked>,
     pending_zero_slots: &mut BTreeSet<u32>,
-    health: &mut CollectHealth,
+    health: &mut HealthState,
     wake: CollectWake,
 ) -> Result<(), CollectError> {
     flush_with(
@@ -146,7 +146,7 @@ pub(super) fn flush_with(
     link: &mut dyn SlotOps,
     tracked: &mut Vec<Tracked>,
     pending_zero_slots: &mut BTreeSet<u32>,
-    health: &mut CollectHealth,
+    health: &mut HealthState,
     wake: CollectWake,
     rollup: RollupInput<'_>,
 ) -> Result<(), CollectError> {
@@ -202,9 +202,39 @@ pub(super) fn fresh_health(
     Ok(CollectHealth::new(bpf, reason, snap.wall_time.to_string()))
 }
 
-pub(super) fn persist_health(data_dir: &Path, health: &CollectHealth) {
-    if let Err(err) = write_health(data_dir, health) {
-        let _ = writeln!(io::stderr(), "error: {err}");
+pub(super) struct HealthState {
+    pub(super) current: CollectHealth,
+    pub(super) pending_persist: bool,
+}
+
+impl HealthState {
+    pub(super) fn new(health: CollectHealth) -> Self {
+        Self {
+            current: health,
+            pending_persist: false,
+        }
+    }
+
+    pub(super) fn persist(&mut self, data_dir: &Path) -> bool {
+        let saved = persist_health(data_dir, &self.current);
+        self.pending_persist = !saved;
+        saved
+    }
+
+    pub(super) fn update_and_persist(&mut self, data_dir: &Path, next: CollectHealth) -> bool {
+        self.current = next;
+        self.pending_persist = true;
+        self.persist(data_dir)
+    }
+}
+
+pub(super) fn persist_health(data_dir: &Path, health: &CollectHealth) -> bool {
+    match write_health(data_dir, health) {
+        Ok(()) => true,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "error: {err}");
+            false
+        }
     }
 }
 
@@ -235,21 +265,20 @@ fn finish_flush(
     link: &mut dyn SlotOps,
     tracked: &mut Vec<Tracked>,
     pending_zero_slots: &mut BTreeSet<u32>,
-    health: &mut CollectHealth,
+    health: &mut HealthState,
     wake: CollectWake,
     snapshot: &ObservedSnapshot,
     nic_only: bool,
 ) -> Result<(), CollectError> {
     let attached = link.is_live() && !nic_only;
-    let mut health_dirty = false;
-    if attached && health.bpf == BpfHealth::Ok {
+    if attached && health.current.bpf == BpfHealth::Ok {
         let next_reason = search_limited_reason(&snapshot.search_limited);
-        if health.reason != next_reason {
+        if health.current.reason != next_reason {
             if !next_reason.is_empty() {
                 let _ = writeln!(io::stderr(), "warning: {next_reason}");
             }
-            health.reason = next_reason;
-            health_dirty = true;
+            health.current.reason = next_reason;
+            health.pending_persist = true;
         }
     }
     if attached && let Some(totals) = snapshot.sums.as_ref() {
@@ -286,8 +315,8 @@ fn finish_flush(
                 );
             }
         }
-        if health_dirty {
-            persist_health(&env.config.general.data_dir, health);
+        if health.pending_persist {
+            health.persist(&env.config.general.data_dir);
         }
         return Ok(());
     }
@@ -376,16 +405,18 @@ fn finish_flush(
                 &snapshot.pending_candidates,
             );
             let snap = outcome.sampled_at.to_string();
-            health.updated_at = snap.clone();
-            persist_health(&env.config.general.data_dir, health);
+            if health.pending_persist || !health_path(&env.config.general.data_dir).exists() {
+                health.current.updated_at = snap.clone();
+                health.persist(&env.config.general.data_dir);
+            }
             if !env.quiet {
                 let _ = writeln!(io::stdout(), "collected {snap}");
             }
         }
         Err(err) => {
             let _ = writeln!(io::stderr(), "error: {err}");
-            if health_dirty {
-                persist_health(&env.config.general.data_dir, health);
+            if health.pending_persist {
+                health.persist(&env.config.general.data_dir);
             }
         }
     }
@@ -600,7 +631,7 @@ mod tests {
         let blocker = dir.join("not-a-dir");
         fs::write(&blocker, b"x").unwrap();
         let health = CollectHealth::new(BpfHealth::Degraded, "busy", "2026-12-04T00:00:00Z");
-        persist_health(&blocker, &health);
+        assert!(!persist_health(&blocker, &health));
         assert!(read_health(&blocker).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -987,7 +1018,11 @@ mod tests {
             store: &store,
             quiet: true,
         };
-        let mut health = CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:00:00Z");
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-12-04T00:00:00Z",
+        ));
         let mut tracked = Vec::new();
         let mut pending = BTreeSet::new();
         let mut ops = MockSlotOps::new();
@@ -1110,7 +1145,11 @@ mod tests {
             store: &store,
             quiet: true,
         };
-        let mut health = CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:00:00Z");
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-12-04T00:00:00Z",
+        ));
         let mut tracked = Vec::new();
         let mut pending = BTreeSet::new();
         let mut ops = MockSlotOps::new();
@@ -1257,7 +1296,11 @@ mod tests {
             store: &store,
             quiet: true,
         };
-        let mut health = CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:00:00Z");
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-12-04T00:00:00Z",
+        ));
         let mut tracked = Vec::new();
         let mut pending = BTreeSet::new();
         let mut ops = MockSlotOps::new();
@@ -1348,7 +1391,11 @@ mod tests {
             store: &store,
             quiet: true,
         };
-        let mut health = CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:00:00Z");
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-12-04T00:00:00Z",
+        ));
         let mut tracked = Vec::new();
         let mut pending = BTreeSet::new();
         let mut ops = MockSlotOps::new();
@@ -1398,6 +1445,358 @@ mod tests {
         assert!(cleared.reason.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unchanged_consecutive_flushes_do_not_rewrite_collect_health() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = temp_dir("health-unchanged-skip");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-12-04T00:00:00Z",
+        ));
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut ops = MockSlotOps::new();
+
+        let mut tree = crate::cgroup::MemoryCgroupTree::default();
+        tree.insert("system.slice/edge-proxy.service", 10).unwrap();
+        tree.insert("system.slice/app.service", 20).unwrap();
+
+        // First tick creates collect-health.json because it does not exist yet.
+        flush_best_effort_with(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        let path = health_path(&dir);
+        let meta_first = fs::metadata(&path).unwrap();
+        assert_eq!(
+            read_health(&dir).unwrap().updated_at,
+            "2026-12-04T00:00:00Z"
+        );
+        assert_eq!(store.read_current().unwrap().unwrap().seq, 1);
+
+        // Second and third unchanged ticks advance ledger seq without rewriting collect-health.json.
+        for (idx, (wall, boot_secs)) in [
+            ("2026-12-04T00:01:00Z", 1_060),
+            ("2026-12-04T00:02:00Z", 1_120),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            clock.set(wall, boot_secs);
+            flush_best_effort_with(
+                &env,
+                &tree,
+                &mut ops,
+                &mut tracked,
+                &mut pending,
+                &mut health,
+                CollectWake::Tick,
+            )
+            .unwrap();
+            let meta_after = fs::metadata(&path).unwrap();
+            assert_eq!(meta_after.ino(), meta_first.ino());
+            assert_eq!(
+                meta_after.modified().unwrap(),
+                meta_first.modified().unwrap()
+            );
+            assert_eq!(health.current.updated_at, "2026-12-04T00:00:00Z");
+            assert_eq!(
+                read_health(&dir).unwrap().updated_at,
+                "2026-12-04T00:00:00Z"
+            );
+            assert_eq!(
+                store.read_current().unwrap().unwrap().seq,
+                u64::try_from(idx + 2).unwrap()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_health_file_or_reason_change_rewrites_collect_health() {
+        let dir = temp_dir("health-rewrite-triggers");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-12-04T00:00:00Z",
+        ));
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut ops = MockSlotOps::new();
+
+        let mut normal = crate::cgroup::MemoryCgroupTree::default();
+        normal
+            .insert("system.slice/edge-proxy.service", 10)
+            .unwrap();
+        normal.insert("system.slice/app.service", 20).unwrap();
+
+        flush_best_effort_with(
+            &env,
+            &normal,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        let path = health_path(&dir);
+        assert!(path.exists());
+
+        // Removing collect-health.json triggers recreation on the next flush even when unchanged.
+        fs::remove_file(&path).unwrap();
+        assert!(!path.exists());
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        flush_best_effort_with(
+            &env,
+            &normal,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        let recreated = read_health(&dir).unwrap();
+        assert_eq!(recreated.bpf, BpfHealth::Ok);
+        assert!(recreated.reason.is_empty());
+        assert_eq!(recreated.updated_at, "2026-12-04T00:01:00Z");
+
+        // Changing health.reason triggers an atomic rewrite with the new reason and timestamp.
+        let mut crowded = crate::cgroup::MemoryCgroupTree::default();
+        for i in 0..1_100 {
+            crowded
+                .insert(&format!("n{i:04}"), u64::try_from(i).unwrap() + 100)
+                .unwrap();
+        }
+        crowded
+            .insert("system.slice/edge-proxy.service", 10)
+            .unwrap();
+        clock.set("2026-12-04T00:02:00Z", 1_120);
+        flush_best_effort_with(
+            &env,
+            &crowded,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        let degraded_reason = read_health(&dir).unwrap();
+        assert_eq!(degraded_reason.bpf, BpfHealth::Ok);
+        assert!(degraded_reason.reason.contains("app.service"));
+        assert_eq!(degraded_reason.updated_at, "2026-12-04T00:02:00Z");
+
+        // Clearing health.reason also triggers a rewrite on the next flush.
+        clock.set("2026-12-04T00:03:00Z", 1_180);
+        flush_best_effort_with(
+            &env,
+            &normal,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        let recovered = read_health(&dir).unwrap();
+        assert_eq!(recovered.bpf, BpfHealth::Ok);
+        assert!(recovered.reason.is_empty());
+        assert_eq!(recovered.updated_at, "2026-12-04T00:03:00Z");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_health_persist_retries_and_heals_stale_file_on_next_flush() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = temp_dir("health-stale-recovery");
+        let blocker_root = temp_dir("health-stale-blocker");
+        fs::create_dir_all(&blocker_root).unwrap();
+        let blocker = blocker_root.join("not-a-dir");
+        fs::write(&blocker, b"x").unwrap();
+
+        let cfg = enabled_config(&dir);
+        let failing_cfg = enabled_config(&blocker);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let failing_env = FlushEnv {
+            config: &failing_cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut ops = MockSlotOps::new();
+
+        let mut normal = crate::cgroup::MemoryCgroupTree::default();
+        normal
+            .insert("system.slice/edge-proxy.service", 10)
+            .unwrap();
+        normal.insert("system.slice/app.service", 20).unwrap();
+
+        let mut crowded = crate::cgroup::MemoryCgroupTree::default();
+        for i in 0..1_100 {
+            crowded
+                .insert(&format!("n{i:04}"), u64::try_from(i).unwrap() + 100)
+                .unwrap();
+        }
+        crowded
+            .insert("system.slice/edge-proxy.service", 10)
+            .unwrap();
+
+        // 1. Seed a stale `degraded` collect-health.json on disk, then transition to `ok`
+        //    while persistence fails (simulating a transient write error such as ENOSPC).
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Degraded,
+            "primary interface changed",
+            "2026-12-04T00:00:00Z",
+        ));
+        assert!(health.persist(&dir));
+        assert!(!health.pending_persist);
+        assert_eq!(read_health(&dir).unwrap().bpf, BpfHealth::Degraded);
+
+        assert!(!health.update_and_persist(
+            &blocker,
+            CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:00:30Z"),
+        ));
+        assert!(health.pending_persist);
+        assert_eq!(read_health(&dir).unwrap().bpf, BpfHealth::Degraded);
+
+        // Next flush has no new transition and the stale file still exists, yet sticky
+        // `pending_persist` retries and self-heals collect-health.json to `ok`.
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        flush_best_effort_with(
+            &env,
+            &normal,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        assert!(!health.pending_persist);
+        let healed = read_health(&dir).unwrap();
+        assert_eq!(healed.bpf, BpfHealth::Ok);
+        assert!(healed.reason.is_empty());
+        assert_eq!(healed.updated_at, "2026-12-04T00:01:00Z");
+
+        // 2. Persist a search-limited reason, then clear it during a tick whose health write fails.
+        clock.set("2026-12-04T00:02:00Z", 1_120);
+        flush_best_effort_with(
+            &env,
+            &crowded,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        assert!(!health.pending_persist);
+        assert!(read_health(&dir).unwrap().reason.contains("app.service"));
+
+        clock.set("2026-12-04T00:03:00Z", 1_180);
+        flush_best_effort_with(
+            &failing_env,
+            &normal,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        assert!(health.current.reason.is_empty());
+        assert!(health.pending_persist);
+        assert!(read_health(&dir).unwrap().reason.contains("app.service"));
+
+        // Following unchanged tick with writable data_dir heals the stale reason on disk.
+        clock.set("2026-12-04T00:04:00Z", 1_240);
+        flush_best_effort_with(
+            &env,
+            &normal,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        assert!(!health.pending_persist);
+        let healed_reason = read_health(&dir).unwrap();
+        assert_eq!(healed_reason.bpf, BpfHealth::Ok);
+        assert!(healed_reason.reason.is_empty());
+        assert_eq!(healed_reason.updated_at, "2026-12-04T00:04:00Z");
+
+        // Once healed, subsequent unchanged flushes skip rewriting again.
+        let path = health_path(&dir);
+        let meta_healed = fs::metadata(&path).unwrap();
+        clock.set("2026-12-04T00:05:00Z", 1_300);
+        flush_best_effort_with(
+            &env,
+            &normal,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+        )
+        .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().ino(), meta_healed.ino());
+        assert_eq!(
+            read_health(&dir).unwrap().updated_at,
+            "2026-12-04T00:04:00Z"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&blocker_root);
     }
 
     struct TestClock {

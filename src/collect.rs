@@ -30,8 +30,8 @@ use driver::{
     CgroupWatch, FsCgroupTree, Link, Opened, SignalFd, open_enabled, read_ifindex, sync_watches,
 };
 use flush::{
-    FlushEnv, RollupInput, SlotOps, flush_best_effort, flush_with, fresh_health,
-    load_service_rollup, log_attached_rollup_error, persist_health, search_limited_reason,
+    FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort, flush_with, fresh_health,
+    load_service_rollup, log_attached_rollup_error, search_limited_reason,
 };
 
 pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), CollectError> {
@@ -69,7 +69,7 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
     if let Some(watch) = watches.as_mut() {
         sync_watches(watch, &startup);
     }
-    let mut health = if config.services.enabled {
+    let mut health = HealthState::new(if config.services.enabled {
         match open_enabled(config, &startup) {
             Opened::Ready {
                 link: opened,
@@ -87,8 +87,8 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
         }
     } else {
         fresh_health(clock, BpfHealth::Off, "services disabled")?
-    };
-    persist_health(&config.general.data_dir, &health);
+    });
+    health.persist(&config.general.data_dir);
     if baseline {
         log_attached_rollup_error(&link, &startup);
         flush_with(
@@ -151,8 +151,8 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
                 link.shutdown();
                 tracked.clear();
                 pending_zero_slots.clear();
-                health = fresh_health(clock, BpfHealth::Degraded, "primary interface changed")?;
-                persist_health(&config.general.data_dir, &health);
+                let next = fresh_health(clock, BpfHealth::Degraded, "primary interface changed")?;
+                health.update_and_persist(&config.general.data_dir, next);
             }
         }
 
@@ -170,14 +170,15 @@ pub fn run(config: &Config, clock: &dyn Clock, quiet: bool) -> Result<(), Collec
                     if !reason.is_empty() {
                         let _ = writeln!(io::stderr(), "warning: {reason}");
                     }
-                    health = fresh_health(clock, BpfHealth::Ok, &reason)?;
-                    persist_health(&config.general.data_dir, &health);
+                    let next = fresh_health(clock, BpfHealth::Ok, &reason)?;
+                    health.update_and_persist(&config.general.data_dir, next);
                 }
                 Opened::Degraded(reason) => {
                     baseline = false;
-                    if health.bpf != BpfHealth::Degraded || health.reason != reason {
-                        health = fresh_health(clock, BpfHealth::Degraded, &reason)?;
-                        persist_health(&config.general.data_dir, &health);
+                    if health.current.bpf != BpfHealth::Degraded || health.current.reason != reason
+                    {
+                        let next = fresh_health(clock, BpfHealth::Degraded, &reason)?;
+                        health.update_and_persist(&config.general.data_dir, next);
                     }
                 }
             }
