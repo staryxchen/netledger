@@ -389,6 +389,95 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
     }
 }
 
+const CAP_NET_ADMIN_BIT: u32 = 12;
+const CAP_PERFMON_BIT: u32 = 38;
+const CAP_BPF_BIT: u32 = 39;
+
+const REQUIRED_CAPABILITIES: [(&str, u32); 3] = [
+    ("CAP_BPF", CAP_BPF_BIT),
+    ("CAP_PERFMON", CAP_PERFMON_BIT),
+    ("CAP_NET_ADMIN", CAP_NET_ADMIN_BIT),
+];
+
+/// Decodes a 64-bit hexadecimal Linux capability mask from `/proc/self/status`
+/// into presence booleans for the capabilities required by `netledger.service`.
+pub fn decode_required_capabilities(mask_hex: &str) -> Option<[(&'static str, bool); 3]> {
+    let bits = u64::from_str_radix(mask_hex.trim(), 16).ok()?;
+    Some(REQUIRED_CAPABILITIES.map(|(name, bit)| (name, (bits & (1u64 << bit)) != 0)))
+}
+
+fn format_required_capabilities(mask_hex: &str) -> String {
+    match decode_required_capabilities(mask_hex) {
+        Some(caps) => {
+            let decoded: Vec<String> = caps
+                .into_iter()
+                .map(|(name, present)| {
+                    let state = if present { "present" } else { "missing" };
+                    format!("{name}={state}")
+                })
+                .collect();
+            format!("{} (CapEff={})", decoded.join(", "), mask_hex.trim())
+        }
+        None => {
+            "unreadable (CAP_BPF=unknown, CAP_PERFMON=unknown, CAP_NET_ADMIN=unknown)".to_string()
+        }
+    }
+}
+
+fn explain_unprivileged_bpf_disabled(value: Option<&str>) -> String {
+    match value {
+        Some("0") => {
+            "unprivileged_bpf_disabled=0 (unprivileged BPF allowed; netledger.service uses CAP_BPF)"
+                .to_string()
+        }
+        Some("1") => {
+            "unprivileged_bpf_disabled=1 (unprivileged BPF disabled until reboot; OK for netledger.service with CAP_BPF)"
+                .to_string()
+        }
+        Some("2") => {
+            "unprivileged_bpf_disabled=2 (unprivileged BPF disabled; OK for netledger.service with CAP_BPF)"
+                .to_string()
+        }
+        Some(other) => format!(
+            "unprivileged_bpf_disabled={other} (unrecognized sysctl value; netledger.service uses CAP_BPF)"
+        ),
+        None => {
+            "unprivileged_bpf_disabled=unreadable (could not read /proc/sys/kernel/unprivileged_bpf_disabled)"
+                .to_string()
+        }
+    }
+}
+
+fn explain_bpf_jit_enable(value: Option<&str>) -> String {
+    match value {
+        Some("0") => {
+            "bpf_jit_enable=0 (BPF JIT disabled; programs run in the kernel interpreter with higher overhead)"
+                .to_string()
+        }
+        Some("1") => {
+            "bpf_jit_enable=1 (BPF JIT enabled; recommended for low packet-accounting overhead)"
+                .to_string()
+        }
+        Some("2") => {
+            "bpf_jit_enable=2 (BPF JIT enabled with kernel debug output)".to_string()
+        }
+        Some(other) => format!("bpf_jit_enable={other} (unrecognized sysctl value)"),
+        None => {
+            "bpf_jit_enable=unreadable (could not read /proc/sys/net/core/bpf_jit_enable)"
+                .to_string()
+        }
+    }
+}
+
+fn explain_btf(present: bool) -> String {
+    if present {
+        "btf=present (kernel exposes /sys/kernel/btf/vmlinux)".to_string()
+    } else {
+        "btf=absent (/sys/kernel/btf/vmlinux not found; not required by netledger's fixed-ABI eBPF programs)"
+            .to_string()
+    }
+}
+
 const EBPF_BINARY_WARNING: &str = "services.enabled is true, but this binary was built without the ebpf feature; collect will enter degraded and keep sampling configured interfaces";
 
 fn attribution_check(
@@ -414,29 +503,13 @@ fn attribution_check(
     }
     if facts.ifindex.is_none() {
         warnings.push(format!(
-            "primary interface '{primary}' ifindex is not readable"
+            "primary interface '{primary}' was not found or has no valid interface index; check the configured interface name and link state"
         ));
     }
     let notes = vec![
-        format!(
-            "unprivileged_bpf_disabled={}",
-            facts
-                .unprivileged_bpf_disabled
-                .as_deref()
-                .unwrap_or("unreadable")
-        ),
-        format!(
-            "bpf_jit_enable={}",
-            facts.bpf_jit_enable.as_deref().unwrap_or("unreadable")
-        ),
-        format!(
-            "btf={}",
-            if facts.btf_present {
-                "present"
-            } else {
-                "absent"
-            }
-        ),
+        explain_unprivileged_bpf_disabled(facts.unprivileged_bpf_disabled.as_deref()),
+        explain_bpf_jit_enable(facts.bpf_jit_enable.as_deref()),
+        explain_btf(facts.btf_present),
     ];
     let attribution = AttributionCheck {
         kernel_release: facts.kernel_release,
@@ -506,10 +579,13 @@ impl CheckReport {
             }
             let _ = writeln!(
                 out,
-                "  capabilities: CapInh={} CapPrm={} CapEff={} CapAmb={}",
-                attr.cap_inh, attr.cap_prm, attr.cap_eff, attr.cap_amb
+                "  capabilities: {}",
+                format_required_capabilities(&attr.cap_eff)
             );
-            let _ = writeln!(out, "  capability hint: this command does not call bpf(2)");
+            let _ = writeln!(
+                out,
+                "  capability hint: this command does not call bpf(2) and runs unprivileged; netledger.service requires CAP_BPF, CAP_PERFMON, and CAP_NET_ADMIN"
+            );
         }
         if !self.notes.is_empty() {
             let _ = writeln!(out, "notes:");
@@ -825,16 +901,38 @@ CapAmb:\t0000000000000000\n";
         assert!(text.contains("kernel: 6.8.0 (>= 5.10)"));
         assert!(text.contains("cgroup: unified v2"));
         assert!(text.contains("primary ifindex: eth0=2"));
+        assert!(text.contains("CAP_BPF=missing, CAP_PERFMON=missing, CAP_NET_ADMIN=missing"));
         assert!(text.contains("CapEff=0000000000000000"));
         assert!(text.contains("capability hint: this command does not call bpf(2)"));
-        assert!(text.contains("unprivileged_bpf_disabled=2"));
-        assert!(text.contains("bpf_jit_enable=1"));
-        assert!(text.contains("btf=present"));
+        assert!(text.contains("runs unprivileged"));
+        assert!(text.contains("unprivileged_bpf_disabled=2 (unprivileged BPF disabled"));
+        assert!(text.contains("bpf_jit_enable=1 (BPF JIT enabled"));
+        assert!(text.contains("btf=present (kernel exposes /sys/kernel/btf/vmlinux)"));
         let parsed: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
         assert_eq!(parsed["attribution"]["kernel_ok"], true);
         assert_eq!(parsed["attribution"]["ifindex"], 2);
-        assert_eq!(parsed["notes"][0], "unprivileged_bpf_disabled=2");
-        assert_eq!(parsed["notes"][2], "btf=present");
+        assert_eq!(parsed["attribution"]["cap_inh"], "0000000000000000");
+        assert_eq!(parsed["attribution"]["cap_prm"], "0000000000000000");
+        assert_eq!(parsed["attribution"]["cap_eff"], "0000000000000000");
+        assert_eq!(parsed["attribution"]["cap_amb"], "0000000000000000");
+        assert!(
+            parsed["notes"][0]
+                .as_str()
+                .unwrap()
+                .starts_with("unprivileged_bpf_disabled=2 (")
+        );
+        assert!(
+            parsed["notes"][1]
+                .as_str()
+                .unwrap()
+                .starts_with("bpf_jit_enable=1 (")
+        );
+        assert!(
+            parsed["notes"][2]
+                .as_str()
+                .unwrap()
+                .starts_with("btf=present (")
+        );
         if cfg!(feature = "ebpf") {
             assert!(parsed["warnings"].as_array().unwrap().is_empty());
         } else {
@@ -868,7 +966,7 @@ CapAmb:\t0000000000000000\n";
         let mut expected = vec![
             "kernel 4.19.0 is below 5.10".to_string(),
             "cgroup v2 unified hierarchy is not mounted".to_string(),
-            "primary interface 'eth0' ifindex is not readable".to_string(),
+            "primary interface 'eth0' was not found or has no valid interface index; check the configured interface name and link state".to_string(),
         ];
         if !cfg!(feature = "ebpf") {
             expected.insert(0, EBPF_BINARY_WARNING.to_string());
@@ -877,10 +975,13 @@ CapAmb:\t0000000000000000\n";
         let text = report.render_text();
         assert!(text.contains("kernel 4.19.0 is below 5.10"));
         assert!(text.contains("cgroup v2 unified hierarchy is not mounted"));
-        assert!(text.contains("primary interface 'eth0' ifindex is not readable"));
+        assert!(text.contains("primary interface 'eth0' was not found or has no valid interface index; check the configured interface name and link state"));
+        assert!(text.contains(
+            "capabilities: unreadable (CAP_BPF=unknown, CAP_PERFMON=unknown, CAP_NET_ADMIN=unknown)"
+        ));
         assert!(text.contains("status: OK (with warnings)"));
-        assert!(text.contains("unprivileged_bpf_disabled=unreadable"));
-        assert!(text.contains("btf=absent"));
+        assert!(text.contains("unprivileged_bpf_disabled=unreadable ("));
+        assert!(text.contains("btf=absent ("));
         assert!(text.contains("primary ifindex: eth0 unreadable"));
         assert!(text.contains("kernel: 4.19.0 (below 5.10)"));
     }
@@ -915,6 +1016,72 @@ CapAmb:\t0000000000000000\n";
         assert!(notes.contains("bpf_jit_enable="));
         assert!(notes.contains("btf="));
         assert!(report.render_text().contains("does not call bpf(2)"));
+    }
+
+    #[test]
+    fn decodes_required_capability_masks_and_explains_sysctl_values() {
+        assert_eq!(
+            decode_required_capabilities("0000000000000000"),
+            Some([
+                ("CAP_BPF", false),
+                ("CAP_PERFMON", false),
+                ("CAP_NET_ADMIN", false),
+            ])
+        );
+        // CAP_NET_ADMIN (12) only: 1 << 12 = 0x1000
+        assert_eq!(
+            decode_required_capabilities("0000000000001000"),
+            Some([
+                ("CAP_BPF", false),
+                ("CAP_PERFMON", false),
+                ("CAP_NET_ADMIN", true),
+            ])
+        );
+        // CAP_BPF (39) | CAP_PERFMON (38) | CAP_NET_ADMIN (12) = 0x000000c000001000
+        assert_eq!(
+            decode_required_capabilities("000000c000001000"),
+            Some([
+                ("CAP_BPF", true),
+                ("CAP_PERFMON", true),
+                ("CAP_NET_ADMIN", true),
+            ])
+        );
+        assert!(decode_required_capabilities("unreadable").is_none());
+        assert!(decode_required_capabilities("").is_none());
+
+        assert_eq!(
+            format_required_capabilities("000000c000001000"),
+            "CAP_BPF=present, CAP_PERFMON=present, CAP_NET_ADMIN=present (CapEff=000000c000001000)"
+        );
+        assert_eq!(
+            format_required_capabilities("0000008000000000"),
+            "CAP_BPF=present, CAP_PERFMON=missing, CAP_NET_ADMIN=missing (CapEff=0000008000000000)"
+        );
+        assert_eq!(
+            format_required_capabilities("unreadable"),
+            "unreadable (CAP_BPF=unknown, CAP_PERFMON=unknown, CAP_NET_ADMIN=unknown)"
+        );
+
+        assert!(explain_unprivileged_bpf_disabled(Some("0")).contains("unprivileged BPF allowed"));
+        assert!(
+            explain_unprivileged_bpf_disabled(Some("1"))
+                .contains("unprivileged BPF disabled until reboot")
+        );
+        assert!(explain_unprivileged_bpf_disabled(Some("2")).contains("unprivileged BPF disabled"));
+        assert!(explain_unprivileged_bpf_disabled(Some("9")).contains("unrecognized sysctl value"));
+        assert!(
+            explain_unprivileged_bpf_disabled(None)
+                .starts_with("unprivileged_bpf_disabled=unreadable (")
+        );
+
+        assert!(explain_bpf_jit_enable(Some("0")).contains("BPF JIT disabled"));
+        assert!(explain_bpf_jit_enable(Some("1")).contains("BPF JIT enabled"));
+        assert!(explain_bpf_jit_enable(Some("2")).contains("kernel debug output"));
+        assert!(explain_bpf_jit_enable(Some("7")).contains("unrecognized sysctl value"));
+        assert!(explain_bpf_jit_enable(None).starts_with("bpf_jit_enable=unreadable ("));
+
+        assert!(explain_btf(true).starts_with("btf=present ("));
+        assert!(explain_btf(false).starts_with("btf=absent ("));
     }
 
     #[test]

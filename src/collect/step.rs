@@ -151,15 +151,18 @@ pub fn select_egress(prefer_tcx: bool, release: &str) -> EgressHook {
     }
 }
 
+pub const EBPF_UNAVAILABLE_REASON: &str = "this netledger binary was built without eBPF support; install an eBPF-enabled build to enable service attribution";
+
 pub fn decide_attach(
     ebpf_compiled: bool,
     kernel_release: &str,
     layout: CgroupLayout,
+    primary_interface: &str,
     ifindex: u32,
 ) -> AttachDecision {
     if !ebpf_compiled {
         return AttachDecision::Degrade {
-            reason: "ebpf feature not compiled".to_string(),
+            reason: EBPF_UNAVAILABLE_REASON.to_string(),
         };
     }
     if !kernel_at_least(kernel_release, 5, 10) {
@@ -174,10 +177,103 @@ pub fn decide_attach(
     }
     if ifindex == 0 {
         return AttachDecision::Degrade {
-            reason: "primary interface ifindex is unreadable".to_string(),
+            reason: format!(
+                "primary interface '{primary_interface}' was not found or has no valid interface index; check the configured interface name and link state"
+            ),
         };
     }
     AttachDecision::Attach { ifindex }
+}
+
+/// Stage labels for `bpf_attach::attach` error diagnostics.
+#[cfg(any(test, feature = "ebpf"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttachStage {
+    ElfLoad,
+    MapInit,
+    CgroupIngressAttach,
+    ClsactQdiscSetup,
+    ClsactEgressAttach,
+    TcxEgressAttach,
+}
+
+#[cfg(any(test, feature = "ebpf"))]
+impl AttachStage {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::ElfLoad => "ELF load",
+            Self::MapInit => "map initialization",
+            Self::CgroupIngressAttach => "cgroup ingress attach",
+            Self::ClsactQdiscSetup => "clsact qdisc setup",
+            Self::ClsactEgressAttach => "clsact egress attach",
+            Self::TcxEgressAttach => "TCX egress attach",
+        }
+    }
+}
+
+#[cfg(any(test, feature = "ebpf"))]
+const ERRNO_EPERM: i32 = 1;
+#[cfg(any(test, feature = "ebpf"))]
+const ERRNO_ENOMEM: i32 = 12;
+#[cfg(any(test, feature = "ebpf"))]
+const ERRNO_ENODEV: i32 = 19;
+
+#[cfg(any(test, feature = "ebpf"))]
+fn errno_hint_from_code(errno: i32) -> Option<&'static str> {
+    match errno {
+        ERRNO_EPERM => Some("check CAP_BPF, CAP_PERFMON, and CAP_NET_ADMIN capabilities"),
+        ERRNO_ENOMEM => Some("check LimitMEMLOCK=8M in the service unit"),
+        ERRNO_ENODEV => Some("check that the primary interface exists and is up"),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, feature = "ebpf"))]
+fn find_errno_in_chain(err: &(dyn std::error::Error + 'static)) -> Option<i32> {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(node) = current {
+        if let Some(io_err) = node.downcast_ref::<std::io::Error>()
+            && let Some(code) = io_err.raw_os_error()
+        {
+            return Some(code);
+        }
+        current = node.source();
+    }
+    None
+}
+
+#[cfg(any(test, feature = "ebpf"))]
+fn find_errno_in_text(text: &str) -> Option<i32> {
+    for (needle, code) in [
+        ("(os error 1)", ERRNO_EPERM),
+        ("(os error 12)", ERRNO_ENOMEM),
+        ("(os error 19)", ERRNO_ENODEV),
+    ] {
+        if text.contains(needle) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+#[cfg(any(test, feature = "ebpf"))]
+pub(crate) fn format_attach_message(stage: AttachStage, detail: &str) -> String {
+    format!("{}: {detail}", stage.label())
+}
+
+#[cfg(any(test, feature = "ebpf"))]
+pub(crate) fn format_attach_error(
+    stage: AttachStage,
+    err: &(dyn std::error::Error + 'static),
+) -> String {
+    let chain = format_error_chain(err);
+    let hint = find_errno_in_chain(err)
+        .or_else(|| find_errno_in_text(&chain))
+        .and_then(errno_hint_from_code);
+    match hint {
+        Some(hint) => format!("{}: {chain} (hint: {hint})", stage.label()),
+        None => format!("{}: {chain}", stage.label()),
+    }
 }
 
 /// Join `err` with each [`std::error::Error::source`] using `": "`.
@@ -503,24 +599,101 @@ mod tests {
         assert_eq!(select_egress(true, "6.8.0"), EgressHook::Tcx);
         assert_eq!(select_egress(true, "5.15.0"), EgressHook::Clsact);
 
+        let no_ebpf = decide_attach(false, "6.8.0", CgroupLayout::UnifiedV2, "eth0", 2);
         assert_eq!(
-            decide_attach(false, "6.8.0", CgroupLayout::UnifiedV2, 2),
+            no_ebpf,
             AttachDecision::Degrade {
-                reason: "ebpf feature not compiled".to_string(),
+                reason: EBPF_UNAVAILABLE_REASON.to_string(),
             }
         );
+        if let AttachDecision::Degrade { reason } = no_ebpf {
+            assert!(!reason.contains("ebpf feature not compiled"));
+            assert!(reason.contains("eBPF"));
+        }
+
         assert!(matches!(
-            decide_attach(true, "5.4.0", CgroupLayout::UnifiedV2, 2),
+            decide_attach(true, "5.4.0", CgroupLayout::UnifiedV2, "eth0", 2),
             AttachDecision::Degrade { .. }
         ));
         assert!(matches!(
-            decide_attach(true, "6.8.0", CgroupLayout::NotUnified, 2),
+            decide_attach(true, "6.8.0", CgroupLayout::NotUnified, "eth0", 2),
             AttachDecision::Degrade { .. }
         ));
+        match decide_attach(true, "6.8.0", CgroupLayout::UnifiedV2, "eth99", 0) {
+            AttachDecision::Degrade { reason } => {
+                assert!(reason.contains("eth99"));
+                assert!(!reason.contains("ifindex is unreadable"));
+                assert!(reason.contains("interface name"));
+            }
+            AttachDecision::Attach { .. } => panic!("ifindex 0 must degrade"),
+        }
         assert_eq!(
-            decide_attach(true, "6.8.0", CgroupLayout::UnifiedV2, 2),
+            decide_attach(true, "6.8.0", CgroupLayout::UnifiedV2, "eth0", 2),
             AttachDecision::Attach { ifindex: 2 }
         );
+    }
+
+    #[test]
+    fn attach_errors_include_stage_labels_and_errno_hints() {
+        #[derive(Debug)]
+        struct Wrapped {
+            text: &'static str,
+            source: Option<Box<dyn std::error::Error + 'static>>,
+        }
+
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.text)
+            }
+        }
+
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source.as_deref()
+            }
+        }
+
+        let eperm = Wrapped {
+            text: "`bpf_prog_load` failed",
+            source: Some(Box::new(std::io::Error::from_raw_os_error(ERRNO_EPERM))),
+        };
+        let msg = format_attach_error(AttachStage::ElfLoad, &eperm);
+        assert!(msg.starts_with("ELF load: "));
+        assert!(msg.contains("CAP_BPF"));
+        assert!(msg.contains("CAP_PERFMON"));
+        assert!(msg.contains("CAP_NET_ADMIN"));
+
+        let enomem = Wrapped {
+            text: "map create failed",
+            source: Some(Box::new(std::io::Error::from_raw_os_error(ERRNO_ENOMEM))),
+        };
+        let msg = format_attach_error(AttachStage::MapInit, &enomem);
+        assert!(msg.starts_with("map initialization: "));
+        assert!(msg.contains("LimitMEMLOCK=8M"));
+
+        let enodev = Wrapped {
+            text: "netlink error",
+            source: Some(Box::new(std::io::Error::from_raw_os_error(ERRNO_ENODEV))),
+        };
+        let msg = format_attach_error(AttachStage::ClsactQdiscSetup, &enodev);
+        assert!(msg.starts_with("clsact qdisc setup: "));
+        assert!(msg.contains("primary interface"));
+
+        let einval = std::io::Error::from_raw_os_error(22);
+        let msg = format_attach_error(AttachStage::CgroupIngressAttach, &einval);
+        assert!(msg.starts_with("cgroup ingress attach: "));
+        assert!(!msg.contains("(hint:"));
+
+        let text_only = Wrapped {
+            text: "syscall failed: Operation not permitted (os error 1)",
+            source: None,
+        };
+        let msg = format_attach_error(AttachStage::ClsactEgressAttach, &text_only);
+        assert!(msg.starts_with("clsact egress attach: "));
+        assert!(msg.contains("CAP_BPF"));
+
+        let tcx_msg = format_attach_message(AttachStage::TcxEgressAttach, "missing program");
+        assert_eq!(tcx_msg, "TCX egress attach: missing program");
     }
 
     #[test]

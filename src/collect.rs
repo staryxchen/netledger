@@ -8,13 +8,15 @@ mod driver;
 mod flush;
 mod step;
 
-#[cfg(feature = "ebpf")]
-pub(crate) use step::format_error_chain;
 pub use step::{
     AttachDecision, BpfHealth, CgroupLayout, CollectError, CollectHealth, CollectWake, EgressHook,
     FLUSH_INTERVAL, HEALTH_FILE_NAME, HEALTH_SCHEMA_VERSION, INOTIFY_RESCAN_DEBOUNCE,
     RESCAN_INTERVAL, Step, Tracked, classify_cgroup, decide_attach, health_path, kernel_at_least,
     plan, read_health, select_egress, write_health,
+};
+#[cfg(feature = "ebpf")]
+pub(crate) use step::{
+    AttachStage, format_attach_error, format_attach_message, format_error_chain,
 };
 
 use std::collections::BTreeSet;
