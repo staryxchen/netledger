@@ -1,23 +1,29 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::Path;
 
 use super::driver::{FsCgroupTree, Link};
 use super::step::{
-    BpfHealth, CollectError, CollectHealth, CollectWake, Tracked, admit_ids, apply_slot_totals,
-    health_path, plan, should_flush, write_health,
+    AdmitOverflow, BpfHealth, CollectError, CollectHealth, CollectWake, Tracked, admit_ids,
+    apply_slot_totals, health_path, plan, should_flush, write_health,
 };
-use crate::cgroup::{CgroupRollup, CgroupTree, UnitSlot, rollup_units};
+use crate::cgroup::{CgroupRollup, CgroupTree, Truncation, UnitSlot, rollup_units};
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::ledger::LedgerStore;
 use crate::sampler::{SamplePurpose, sample_once_with};
 use crate::source::{CounterSource, RawCounterSample};
 
+const MAX_REASON_UNITS: usize = 3;
+const MAX_HEALTH_REASON_LEN: usize = 240;
+
 pub(super) struct ObservedSnapshot {
     pub(super) observed: Vec<Tracked>,
     admitted_ids: Vec<(u64, u32)>,
     search_limited: Vec<String>,
+    truncated: BTreeMap<String, Truncation>,
+    admit_overflow: AdmitOverflow,
     preserved_slots: Vec<u32>,
     pending_candidates: Vec<(u32, String, u64)>,
 }
@@ -28,17 +34,126 @@ impl ObservedSnapshot {
             observed: Vec::new(),
             admitted_ids: Vec::new(),
             search_limited: Vec::new(),
+            truncated: BTreeMap::new(),
+            admit_overflow: AdmitOverflow::default(),
             preserved_slots: Vec::new(),
             pending_candidates: Vec::new(),
         }
     }
 }
 
-pub(super) fn search_limited_reason(units: &[String]) -> String {
-    if units.is_empty() {
-        String::new()
+fn normalize_single_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn bound_reason_len(reason: String) -> String {
+    if reason.chars().count() <= MAX_HEALTH_REASON_LEN {
+        return reason;
+    }
+    let keep = MAX_HEALTH_REASON_LEN.saturating_sub(3);
+    let mut out: String = reason.chars().take(keep).collect();
+    while out.ends_with(' ') || out.ends_with(';') || out.ends_with(',') {
+        out.pop();
+    }
+    out.push_str("...");
+    out
+}
+
+pub(super) fn compose_health_reason(
+    runtime_error: Option<&str>,
+    search_limited: &[String],
+    truncated: &BTreeMap<String, Truncation>,
+    admit_overflow: &AdmitOverflow,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(err) = runtime_error {
+        let normalized = normalize_single_line(err);
+        if !normalized.is_empty() {
+            parts.push(normalized);
+        }
+    }
+    if !search_limited.is_empty() {
+        let shown = search_limited.len().min(MAX_REASON_UNITS);
+        let mut text = format!(
+            "cgroup search limit reached for: {}",
+            search_limited[..shown].join(", ")
+        );
+        if search_limited.len() > shown {
+            let _ = write!(text, ", +{} more", search_limited.len() - shown);
+        }
+        parts.push(text);
+    }
+    if !truncated.is_empty() {
+        let total_dropped = truncated
+            .values()
+            .fold(0u64, |acc, item| acc.saturating_add(item.dropped));
+        let entries: Vec<String> = truncated
+            .iter()
+            .take(MAX_REASON_UNITS)
+            .map(|(unit, item)| format!("{unit} ({})", item.dropped))
+            .collect();
+        let mut text = format!(
+            "cgroup ids truncated ({total_dropped} dropped): {}",
+            entries.join(", ")
+        );
+        if truncated.len() > MAX_REASON_UNITS {
+            let _ = write!(text, ", +{} more", truncated.len() - MAX_REASON_UNITS);
+        }
+        parts.push(text);
+    }
+    if !admit_overflow.is_empty() {
+        let shown = admit_overflow.units.len().min(MAX_REASON_UNITS);
+        let extra = (admit_overflow.units.len() - shown) + admit_overflow.more_units;
+        let mut text = format!(
+            "cgroup map cap ({}) exceeded ({} dropped): {}",
+            netledger_bpf_abi::CGROUP_MAP_CAP,
+            admit_overflow.dropped,
+            admit_overflow.units[..shown].join(", ")
+        );
+        if extra > 0 {
+            let _ = write!(text, ", +{extra} more");
+        }
+        parts.push(text);
+    }
+    bound_reason_len(parts.join("; "))
+}
+
+pub(super) fn format_degraded_log(reason: &str) -> String {
+    if reason.is_empty() {
+        "warning: service attribution degraded".to_string()
     } else {
-        format!("cgroup search limit reached for: {}", units.join(", "))
+        format!("warning: service attribution degraded: {reason}")
+    }
+}
+
+pub(super) fn format_health_transition(
+    prev_bpf: BpfHealth,
+    prev_reason: &str,
+    next_bpf: BpfHealth,
+    next_reason: &str,
+) -> Option<String> {
+    if prev_bpf == next_bpf && prev_reason == next_reason {
+        return None;
+    }
+    match (prev_bpf, next_bpf) {
+        (_, BpfHealth::Degraded) => Some(format_degraded_log(next_reason)),
+        (BpfHealth::Degraded, BpfHealth::Ok) => {
+            if next_reason.is_empty() {
+                Some("info: service attribution recovered".to_string())
+            } else {
+                Some(format!(
+                    "info: service attribution recovered (warning: {next_reason})"
+                ))
+            }
+        }
+        (_, BpfHealth::Ok) => {
+            if next_reason.is_empty() {
+                Some("info: cgroup attribution limits cleared".to_string())
+            } else {
+                Some(format!("warning: {next_reason}"))
+            }
+        }
+        (_, BpfHealth::Off) => None,
     }
 }
 
@@ -129,14 +244,6 @@ fn service_rollup(config: &Config, tree: &dyn CgroupTree) -> Result<CgroupRollup
     Ok(rollup_units(tree, &units)?)
 }
 
-pub(super) fn log_attached_rollup_error(link: &impl SlotOps, rollup: &ServiceRollup) {
-    if let ServiceRollup::Failed(err) = rollup {
-        if link.is_live() {
-            let _ = writeln!(io::stderr(), "error: {err}");
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn flush_with(
     env: &FlushEnv<'_>,
@@ -148,30 +255,59 @@ pub(super) fn flush_with(
     wake: CollectWake,
     rollup: RollupInput<'_>,
 ) -> Result<(), CollectError> {
-    let (mut snapshot, nic_only) = match rollup {
+    let mut stderr = io::stderr();
+    flush_with_stderr(
+        env,
+        tree,
+        link,
+        tracked,
+        pending_zero_slots,
+        health,
+        wake,
+        rollup,
+        &mut stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_with_stderr(
+    env: &FlushEnv<'_>,
+    tree: &dyn CgroupTree,
+    link: &mut dyn SlotOps,
+    tracked: &mut Vec<Tracked>,
+    pending_zero_slots: &mut BTreeSet<u32>,
+    health: &mut HealthState,
+    wake: CollectWake,
+    rollup: RollupInput<'_>,
+    stderr: &mut dyn Write,
+) -> Result<(), CollectError> {
+    let (mut snapshot, nic_only, rollup_error) = match rollup {
         RollupInput::Resolve => {
             match observe_with(env.config, tree, link, tracked, pending_zero_slots) {
-                Ok(snapshot) => (snapshot, false),
-                Err(err) => {
-                    let _ = writeln!(io::stderr(), "error: {err}");
-                    (ObservedSnapshot::empty(), true)
-                }
+                Ok(snapshot) => (snapshot, false, None),
+                Err(err) => (
+                    ObservedSnapshot::empty(),
+                    true,
+                    Some(format!("cgroup rollup failed: {err}")),
+                ),
             }
         }
-        RollupInput::Prepared(ServiceRollup::Off) => (ObservedSnapshot::empty(), false),
+        RollupInput::Prepared(ServiceRollup::Off) => (ObservedSnapshot::empty(), false, None),
         RollupInput::Prepared(ServiceRollup::Ready(rollup)) => {
             if !link.is_live() {
-                (ObservedSnapshot::empty(), false)
+                (ObservedSnapshot::empty(), false, None)
             } else {
                 (
                     snapshot_from_rollup(rollup, tracked, pending_zero_slots),
                     false,
+                    None,
                 )
             }
         }
-        RollupInput::Prepared(ServiceRollup::Failed(_)) => {
+        RollupInput::Prepared(ServiceRollup::Failed(err)) => {
             let nic_only = env.config.services.enabled && link.is_live();
-            (ObservedSnapshot::empty(), nic_only)
+            let rollup_error = nic_only.then(|| format!("cgroup rollup failed: {err}"));
+            (ObservedSnapshot::empty(), nic_only, rollup_error)
         }
     };
     finish_flush(
@@ -183,6 +319,8 @@ pub(super) fn flush_with(
         wake,
         &mut snapshot,
         nic_only,
+        rollup_error,
+        stderr,
     )
 }
 
@@ -254,6 +392,79 @@ impl CounterSource for LiveSource<'_> {
     }
 }
 
+fn apply_live_health_transition(
+    health: &mut HealthState,
+    next_bpf: BpfHealth,
+    next_reason: String,
+    stderr: &mut dyn Write,
+) {
+    if let Some(line) = format_health_transition(
+        health.current.bpf,
+        &health.current.reason,
+        next_bpf,
+        &next_reason,
+    ) {
+        let _ = writeln!(stderr, "{line}");
+        health.current.bpf = next_bpf;
+        health.current.reason = next_reason;
+        health.pending_persist = true;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LiveHealthMode {
+    DegradeOnly,
+    RefreshOk,
+    AllowRecover,
+}
+
+fn update_live_health(
+    link: &dyn SlotOps,
+    health: &mut HealthState,
+    snapshot: &ObservedSnapshot,
+    runtime_errors: &[String],
+    mode: LiveHealthMode,
+    stderr: &mut dyn Write,
+) {
+    if !link.is_live() {
+        return;
+    }
+    if !runtime_errors.is_empty() {
+        let err_summary = runtime_errors.join("; ");
+        let next_reason = compose_health_reason(
+            Some(&err_summary),
+            &snapshot.search_limited,
+            &snapshot.truncated,
+            &snapshot.admit_overflow,
+        );
+        apply_live_health_transition(health, BpfHealth::Degraded, next_reason, stderr);
+        return;
+    }
+    let update_ok = match mode {
+        LiveHealthMode::DegradeOnly => false,
+        LiveHealthMode::RefreshOk => health.current.bpf == BpfHealth::Ok,
+        LiveHealthMode::AllowRecover => true,
+    };
+    if update_ok {
+        let next_reason = compose_health_reason(
+            None,
+            &snapshot.search_limited,
+            &snapshot.truncated,
+            &snapshot.admit_overflow,
+        );
+        apply_live_health_transition(health, BpfHealth::Ok, next_reason, stderr);
+    }
+}
+
+fn persist_pending_health(env: &FlushEnv<'_>, health: &mut HealthState) {
+    if health.pending_persist {
+        if let Ok(snap) = env.clock.now() {
+            health.current.updated_at = snap.wall_time.to_string();
+        }
+        health.persist(&env.config.general.data_dir);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish_flush(
     env: &FlushEnv<'_>,
@@ -264,45 +475,55 @@ fn finish_flush(
     wake: CollectWake,
     snapshot: &mut ObservedSnapshot,
     nic_only: bool,
+    rollup_error: Option<String>,
+    stderr: &mut dyn Write,
 ) -> Result<(), CollectError> {
     let mut attached = link.is_live() && !nic_only;
-    if attached && health.current.bpf == BpfHealth::Ok {
-        let next_reason = search_limited_reason(&snapshot.search_limited);
-        if health.current.reason != next_reason {
-            if !next_reason.is_empty() {
-                let _ = writeln!(io::stderr(), "warning: {next_reason}");
-            }
-            health.current.reason = next_reason;
-            health.pending_persist = true;
-        }
+    let mut runtime_errors = Vec::new();
+    if let Some(err) = rollup_error {
+        runtime_errors.push(err);
     }
+
     if !should_flush(attached, tracked, wake, &snapshot.observed) {
         if attached && !pending_zero_slots.is_empty() {
             let before_pending = pending_zero_slots.clone();
             let reset_slots: Vec<u32> = pending_zero_slots.iter().copied().collect();
-            if quiesce_reset_slots(
+            match quiesce_reset_slots(
                 link,
                 &snapshot.admitted_ids,
                 &reset_slots,
                 &snapshot.preserved_slots,
             ) {
-                zero_and_insert_slots(
-                    link,
-                    &snapshot.admitted_ids,
-                    &reset_slots,
-                    pending_zero_slots,
-                );
-                admit_recovered_tracked(
-                    tracked,
-                    &before_pending,
-                    pending_zero_slots,
-                    &snapshot.pending_candidates,
-                );
+                Ok(()) => {
+                    if let Some(err) = zero_and_insert_slots(
+                        link,
+                        &snapshot.admitted_ids,
+                        &reset_slots,
+                        pending_zero_slots,
+                    ) {
+                        runtime_errors.push(err);
+                    }
+                    admit_recovered_tracked(
+                        tracked,
+                        &before_pending,
+                        pending_zero_slots,
+                        &snapshot.pending_candidates,
+                    );
+                }
+                Err(err) => {
+                    runtime_errors.push(err);
+                }
             }
         }
-        if health.pending_persist {
-            health.persist(&env.config.general.data_dir);
-        }
+        update_live_health(
+            link,
+            health,
+            snapshot,
+            &runtime_errors,
+            LiveHealthMode::RefreshOk,
+            stderr,
+        );
+        persist_pending_health(env, health);
         return Ok(());
     }
 
@@ -316,7 +537,7 @@ fn finish_flush(
                 attached = false;
             }
             Err(err) => {
-                let _ = writeln!(io::stderr(), "error: {err}");
+                runtime_errors.push(format!("bpf sums failed: {err}"));
                 attached = false;
             }
         }
@@ -325,14 +546,29 @@ fn finish_flush(
     let step = match plan(attached, tracked, wake, &snapshot.observed) {
         Ok(step) => step,
         Err(err) => {
-            let _ = writeln!(io::stderr(), "error: {err}");
+            let _ = writeln!(stderr, "error: {err}");
+            update_live_health(
+                link,
+                health,
+                snapshot,
+                &runtime_errors,
+                LiveHealthMode::DegradeOnly,
+                stderr,
+            );
+            persist_pending_health(env, health);
             return Ok(());
         }
     };
     if !step.flush {
-        if health.pending_persist {
-            health.persist(&env.config.general.data_dir);
-        }
+        update_live_health(
+            link,
+            health,
+            snapshot,
+            &runtime_errors,
+            LiveHealthMode::RefreshOk,
+            stderr,
+        );
+        persist_pending_health(env, health);
         return Ok(());
     }
 
@@ -348,29 +584,33 @@ fn finish_flush(
     let mut pre_quiesced = false;
     let mut quiesce_failed = false;
     if attached && !step.zero_slots.is_empty() {
-        if quiesce_reset_slots(
+        match quiesce_reset_slots(
             link,
             &snapshot.admitted_ids,
             &reset_slots,
             &snapshot.preserved_slots,
         ) {
-            pre_quiesced = true;
-            match link.sums() {
-                Ok(Some(final_totals)) => {
-                    refresh_reset_samples(
-                        &mut step_samples,
-                        tracked,
-                        &step.zero_slots,
-                        &final_totals,
-                    );
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    let _ = writeln!(io::stderr(), "error: {err}");
+            Ok(()) => {
+                pre_quiesced = true;
+                match link.sums() {
+                    Ok(Some(final_totals)) => {
+                        refresh_reset_samples(
+                            &mut step_samples,
+                            tracked,
+                            &step.zero_slots,
+                            &final_totals,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        runtime_errors.push(format!("bpf sums failed: {err}"));
+                    }
                 }
             }
-        } else {
-            quiesce_failed = true;
+            Err(err) => {
+                runtime_errors.push(err);
+                quiesce_failed = true;
+            }
         }
     }
 
@@ -390,22 +630,37 @@ fn finish_flush(
             if attached {
                 if quiesce_failed {
                     pending_zero_slots.extend(&reset_slots);
-                } else if pre_quiesced
-                    || quiesce_reset_slots(
-                        link,
-                        &snapshot.admitted_ids,
-                        &reset_slots,
-                        &snapshot.preserved_slots,
-                    )
-                {
-                    zero_and_insert_slots(
+                } else if pre_quiesced {
+                    if let Some(err) = zero_and_insert_slots(
                         link,
                         &snapshot.admitted_ids,
                         &reset_slots,
                         pending_zero_slots,
-                    );
+                    ) {
+                        runtime_errors.push(err);
+                    }
                 } else {
-                    pending_zero_slots.extend(&reset_slots);
+                    match quiesce_reset_slots(
+                        link,
+                        &snapshot.admitted_ids,
+                        &reset_slots,
+                        &snapshot.preserved_slots,
+                    ) {
+                        Ok(()) => {
+                            if let Some(err) = zero_and_insert_slots(
+                                link,
+                                &snapshot.admitted_ids,
+                                &reset_slots,
+                                pending_zero_slots,
+                            ) {
+                                runtime_errors.push(err);
+                            }
+                        }
+                        Err(err) => {
+                            runtime_errors.push(err);
+                            pending_zero_slots.extend(&reset_slots);
+                        }
+                    }
                 }
             }
             *tracked = step
@@ -419,6 +674,12 @@ fn finish_flush(
                 pending_zero_slots,
                 &snapshot.pending_candidates,
             );
+            let mode = if attached && pending_zero_slots.is_empty() {
+                LiveHealthMode::AllowRecover
+            } else {
+                LiveHealthMode::RefreshOk
+            };
+            update_live_health(link, health, snapshot, &runtime_errors, mode, stderr);
             let snap = outcome.sampled_at.to_string();
             if health.pending_persist || !health_path(&env.config.general.data_dir).exists() {
                 health.current.updated_at = snap.clone();
@@ -429,10 +690,16 @@ fn finish_flush(
             }
         }
         Err(err) => {
-            let _ = writeln!(io::stderr(), "error: {err}");
-            if health.pending_persist {
-                health.persist(&env.config.general.data_dir);
-            }
+            let _ = writeln!(stderr, "error: {err}");
+            update_live_health(
+                link,
+                health,
+                snapshot,
+                &runtime_errors,
+                LiveHealthMode::DegradeOnly,
+                stderr,
+            );
+            persist_pending_health(env, health);
         }
     }
     Ok(())
@@ -445,18 +712,16 @@ fn quiesce_reset_slots(
     admitted_ids: &[(u64, u32)],
     reset_slots: &[u32],
     preserve_slots: &[u32],
-) -> bool {
+) -> Result<(), String> {
     if let Err(err) = link.remove_stale_ids(admitted_ids, reset_slots, preserve_slots) {
-        let _ = writeln!(io::stderr(), "error: {err}");
-        return false;
+        return Err(format!("bpf map remove failed: {err}"));
     }
     if !reset_slots.is_empty() {
         if let Err(err) = link.wait_rcu_grace_period() {
-            let _ = writeln!(io::stderr(), "error: {err}");
-            return false;
+            return Err(format!("bpf rcu wait failed: {err}"));
         }
     }
-    true
+    Ok(())
 }
 
 /// Zero all quiesced reset slots, track any failed resets in `pending_zero_slots`, and admit
@@ -466,14 +731,15 @@ fn zero_and_insert_slots(
     admitted_ids: &[(u64, u32)],
     reset_slots: &[u32],
     pending_zero_slots: &mut BTreeSet<u32>,
-) {
+) -> Option<String> {
+    let mut errors = Vec::new();
     for &slot in reset_slots {
         match link.zero_slot(slot) {
             Ok(()) => {
                 pending_zero_slots.remove(&slot);
             }
             Err(err) => {
-                let _ = writeln!(io::stderr(), "error: {err}");
+                errors.push(format!("bpf zero slot {slot} failed: {err}"));
                 pending_zero_slots.insert(slot);
             }
         }
@@ -484,7 +750,12 @@ fn zero_and_insert_slots(
         .filter(|(_, slot)| !pending_zero_slots.contains(slot))
         .collect();
     if let Err(err) = link.insert_ids(&safe_ids) {
-        let _ = writeln!(io::stderr(), "error: {err}");
+        errors.push(format!("bpf map insert failed: {err}"));
+    }
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
     }
 }
 
@@ -568,8 +839,9 @@ pub(super) fn snapshot_from_rollup(
     tracked: &[Tracked],
     pending_zero_slots: &BTreeSet<u32>,
 ) -> ObservedSnapshot {
-    let admitted_ids = admit_ids(rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
+    let admitted = admit_ids(rollup, netledger_bpf_abi::CGROUP_MAP_CAP as usize);
     let search_limited = rollup.search_limited.clone();
+    let truncated = rollup.truncated.clone();
     let mut observed = Vec::new();
     let mut preserved_slots = Vec::new();
     let mut pending_candidates = Vec::new();
@@ -612,8 +884,10 @@ pub(super) fn snapshot_from_rollup(
     }
     ObservedSnapshot {
         observed,
-        admitted_ids,
+        admitted_ids: admitted.ids,
         search_limited,
+        truncated,
+        admit_overflow: admitted.overflow,
         preserved_slots,
         pending_candidates,
     }
@@ -938,7 +1212,9 @@ mod tests {
         ops: RefCell<Vec<SlotOpRecord>>,
         fail_sums: bool,
         fail_remove: bool,
+        fail_rcu: bool,
         fail_zero: bool,
+        fail_insert: bool,
         inflight_on_rcu: Option<(usize, u64, u64)>,
     }
 
@@ -949,7 +1225,9 @@ mod tests {
                 ops: RefCell::new(Vec::new()),
                 fail_sums: false,
                 fail_remove: false,
+                fail_rcu: false,
                 fail_zero: false,
+                fail_insert: false,
                 inflight_on_rcu: None,
             }
         }
@@ -991,6 +1269,9 @@ mod tests {
 
         fn wait_rcu_grace_period(&mut self) -> Result<(), String> {
             self.ops.borrow_mut().push(SlotOpRecord::WaitRcu);
+            if self.fail_rcu {
+                return Err("injected rcu wait failure".to_string());
+            }
             // Simulate an in-flight eBPF execution finishing before the grace period ends.
             if let Some((slot, rx, tx)) = self.inflight_on_rcu.take() {
                 self.totals[slot].rx = self.totals[slot].rx.wrapping_add(rx);
@@ -1012,6 +1293,9 @@ mod tests {
             self.ops
                 .borrow_mut()
                 .push(SlotOpRecord::InsertIds(active_ids.to_vec()));
+            if self.fail_insert {
+                return Err("injected insert failure".to_string());
+            }
             Ok(())
         }
     }
@@ -2069,6 +2353,492 @@ mod tests {
             dir.display()
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn truncation_and_map_cap_overflow_populate_reason_persist_once_and_clear_on_recovery() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = temp_dir("trunc-and-cap-overflow");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [services]
+            enabled = true
+            units = ["s0.service", "s1.service", "s2.service", "s3.service", "s4.service"]
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-12-04T00:00:00Z",
+        ));
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut ops = MockSlotOps::new();
+
+        // Build a tree where s0 exceeds MAX_IDS_PER_UNIT (64 -> 5 dropped by truncation) and
+        // total admitted ids across s0..=s4 exceed CGROUP_MAP_CAP (5 * 60 + 4 = 304 > 256).
+        let mut crowded = crate::cgroup::MemoryCgroupTree::default();
+        for u in 0..5u64 {
+            let unit = format!("s{u}.service");
+            let base = (u + 1) * 10_000;
+            crowded
+                .insert(&format!("system.slice/{unit}"), base)
+                .unwrap();
+            let children = if u == 0 { 68 } else { 59 };
+            for c in 1..=children {
+                crowded
+                    .insert(&format!("system.slice/{unit}/c{c:03}"), base + c)
+                    .unwrap();
+            }
+        }
+
+        // Tick 1: both truncation and CGROUP_MAP_CAP overflow enter CollectHealth.reason and emit
+        // exactly one edge-triggered stderr warning line.
+        let mut log = Vec::new();
+        flush_with_stderr(
+            &env,
+            &crowded,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log,
+        )
+        .unwrap();
+        let path = health_path(&dir);
+        let saved = read_health(&dir).unwrap();
+        assert_eq!(saved.schema_version, 1);
+        assert_eq!(saved.bpf, BpfHealth::Ok);
+        assert!(
+            saved
+                .reason
+                .contains("cgroup ids truncated (5 dropped): s0.service (5)")
+        );
+        assert!(
+            saved
+                .reason
+                .contains("cgroup map cap (256) exceeded (48 dropped): s4.service")
+        );
+        assert!(!saved.reason.contains('\n'));
+        assert!(saved.reason.chars().count() <= MAX_HEALTH_REASON_LEN);
+        let log_text = String::from_utf8(log).unwrap();
+        assert_eq!(log_text.lines().count(), 1);
+        assert!(log_text.starts_with("warning: "));
+
+        // Tick 2 (unchanged): advances ledger seq, emits zero stderr lines, and does NOT rewrite
+        // collect-health.json.
+        let meta_first = fs::metadata(&path).unwrap();
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        let mut log2 = Vec::new();
+        flush_with_stderr(
+            &env,
+            &crowded,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log2,
+        )
+        .unwrap();
+        let meta_second = fs::metadata(&path).unwrap();
+        assert_eq!(meta_second.ino(), meta_first.ino());
+        assert_eq!(
+            meta_second.modified().unwrap(),
+            meta_first.modified().unwrap()
+        );
+        assert!(log2.is_empty());
+        assert_eq!(store.read_current().unwrap().unwrap().seq, 2);
+
+        // Tick 3 (recovered): normal tree clears reason, rewrites collect-health.json once, and
+        // emits one edge-triggered clear line.
+        let mut normal = crate::cgroup::MemoryCgroupTree::default();
+        for u in 0..5u64 {
+            normal
+                .insert(&format!("system.slice/s{u}.service"), (u + 1) * 10_000)
+                .unwrap();
+        }
+        clock.set("2026-12-04T00:02:00Z", 1_120);
+        let mut log3 = Vec::new();
+        flush_with_stderr(
+            &env,
+            &normal,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log3,
+        )
+        .unwrap();
+        let cleared = read_health(&dir).unwrap();
+        assert_eq!(cleared.bpf, BpfHealth::Ok);
+        assert!(cleared.reason.is_empty());
+        let log3_text = String::from_utf8(log3).unwrap();
+        assert_eq!(log3_text.trim(), "info: cgroup attribution limits cleared");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_rollup_sums_quiesce_and_insert_errors_degrade_and_recover_on_clean_tick() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = temp_dir("runtime-degrade-recover");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-12-04T00:00:00Z",
+        ));
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut ops = MockSlotOps::new();
+
+        let mut tree = crate::cgroup::MemoryCgroupTree::default();
+        tree.insert("system.slice/edge-proxy.service", 10).unwrap();
+
+        // Baseline clean tick.
+        let mut log = Vec::new();
+        flush_with_stderr(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(read_health(&dir).unwrap().bpf, BpfHealth::Ok);
+        assert!(log.is_empty());
+
+        // 1. ServiceRollup::Failed degrades bpf, steady repeat writes nothing, clean tick recovers.
+        let failed_rollup = ServiceRollup::Failed(CollectError::new("cgroup walk failed"));
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        log.clear();
+        flush_with_stderr(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&failed_rollup),
+            &mut log,
+        )
+        .unwrap();
+        let degraded = read_health(&dir).unwrap();
+        assert_eq!(degraded.bpf, BpfHealth::Degraded);
+        assert!(
+            degraded
+                .reason
+                .contains("cgroup rollup failed: cgroup walk failed")
+        );
+        assert_eq!(String::from_utf8_lossy(&log).lines().count(), 1);
+
+        let meta_degraded = fs::metadata(health_path(&dir)).unwrap();
+        clock.set("2026-12-04T00:02:00Z", 1_120);
+        log.clear();
+        flush_with_stderr(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&failed_rollup),
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::metadata(health_path(&dir)).unwrap().ino(),
+            meta_degraded.ino()
+        );
+        assert!(log.is_empty());
+
+        clock.set("2026-12-04T00:03:00Z", 1_180);
+        log.clear();
+        flush_with_stderr(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log,
+        )
+        .unwrap();
+        let recovered = read_health(&dir).unwrap();
+        assert_eq!(recovered.bpf, BpfHealth::Ok);
+        assert!(recovered.reason.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&log).trim(),
+            "info: service attribution recovered"
+        );
+
+        // 2. link.sums() error degrades bpf and recovers on the next clean tick.
+        ops.fail_sums = true;
+        clock.set("2026-12-04T00:04:00Z", 1_240);
+        log.clear();
+        flush_with_stderr(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log,
+        )
+        .unwrap();
+        let sums_err = read_health(&dir).unwrap();
+        assert_eq!(sums_err.bpf, BpfHealth::Degraded);
+        assert!(
+            sums_err
+                .reason
+                .contains("bpf sums failed: injected sums failure")
+        );
+        assert_eq!(String::from_utf8_lossy(&log).lines().count(), 1);
+
+        ops.fail_sums = false;
+        clock.set("2026-12-04T00:05:00Z", 1_300);
+        log.clear();
+        flush_with_stderr(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(read_health(&dir).unwrap().bpf, BpfHealth::Ok);
+        assert!(read_health(&dir).unwrap().reason.is_empty());
+
+        // 3. quiesce_reset_slots (remove_stale_ids + wait_rcu_grace_period) errors degrade & recover.
+        ops.fail_remove = true;
+        clock.set("2026-12-04T00:06:00Z", 1_360);
+        flush_with_stderr(
+            &env,
+            &tree,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(read_health(&dir).unwrap().bpf, BpfHealth::Degraded);
+        assert!(
+            read_health(&dir)
+                .unwrap()
+                .reason
+                .contains("bpf map remove failed")
+        );
+
+        ops.fail_remove = false;
+        ops.fail_rcu = true;
+        let mut restarted = crate::cgroup::MemoryCgroupTree::default();
+        restarted
+            .insert("system.slice/edge-proxy.service", 11)
+            .unwrap();
+        clock.set("2026-12-04T00:07:00Z", 1_420);
+        flush_with_stderr(
+            &env,
+            &restarted,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(read_health(&dir).unwrap().bpf, BpfHealth::Degraded);
+        assert!(
+            read_health(&dir)
+                .unwrap()
+                .reason
+                .contains("bpf rcu wait failed")
+        );
+
+        // 4. zero_and_insert_slots (zero_slot + insert_ids) errors degrade & recover on clean tick.
+        ops.fail_rcu = false;
+        ops.fail_zero = true;
+        clock.set("2026-12-04T00:08:00Z", 1_480);
+        flush_with_stderr(
+            &env,
+            &restarted,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(read_health(&dir).unwrap().bpf, BpfHealth::Degraded);
+        assert!(
+            read_health(&dir)
+                .unwrap()
+                .reason
+                .contains("bpf zero slot 0 failed")
+        );
+
+        ops.fail_zero = false;
+        ops.fail_insert = true;
+        clock.set("2026-12-04T00:09:00Z", 1_540);
+        flush_with_stderr(
+            &env,
+            &restarted,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(read_health(&dir).unwrap().bpf, BpfHealth::Degraded);
+        assert!(
+            read_health(&dir)
+                .unwrap()
+                .reason
+                .contains("bpf map insert failed")
+        );
+
+        ops.fail_insert = false;
+        clock.set("2026-12-04T00:10:00Z", 1_600);
+        log.clear();
+        flush_with_stderr(
+            &env,
+            &restarted,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Resolve,
+            &mut log,
+        )
+        .unwrap();
+        let final_health = read_health(&dir).unwrap();
+        assert_eq!(final_health.bpf, BpfHealth::Ok);
+        assert!(final_health.reason.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&log).trim(),
+            "info: service attribution recovered"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compose_health_reason_is_deterministic_single_line_and_bounded() {
+        let mut truncated = BTreeMap::new();
+        for i in 0..5 {
+            truncated.insert(
+                format!("very-long-service-unit-name-{i}.service"),
+                Truncation {
+                    dropped: u64::try_from(i + 1).unwrap(),
+                    sample: vec![],
+                },
+            );
+        }
+        let overflow = AdmitOverflow {
+            dropped: 42,
+            units: vec![
+                "alpha.service".to_string(),
+                "beta.service".to_string(),
+                "gamma.service".to_string(),
+                "delta.service".to_string(),
+            ],
+            more_units: 2,
+        };
+        let search_limited = vec![
+            "s1.service".to_string(),
+            "s2.service".to_string(),
+            "s3.service".to_string(),
+            "s4.service".to_string(),
+        ];
+        let reason = compose_health_reason(
+            Some("bpf sums failed:\n\tpermission denied"),
+            &search_limited,
+            &truncated,
+            &overflow,
+        );
+        assert!(!reason.contains('\n'));
+        assert!(!reason.contains('\t'));
+        assert!(reason.chars().count() <= MAX_HEALTH_REASON_LEN);
+        assert!(reason.starts_with("bpf sums failed: permission denied; cgroup search limit"));
+        assert!(reason.ends_with("..."));
+    }
+
+    #[test]
+    fn format_health_transition_handles_empty_degraded_reason_without_trailing_colon() {
+        assert_eq!(
+            format_health_transition(BpfHealth::Ok, "", BpfHealth::Degraded, ""),
+            Some("warning: service attribution degraded".to_string())
+        );
+        assert_eq!(
+            format_health_transition(BpfHealth::Ok, "", BpfHealth::Degraded, "bpf sums failed"),
+            Some("warning: service attribution degraded: bpf sums failed".to_string())
+        );
+        assert_eq!(
+            format_health_transition(BpfHealth::Degraded, "", BpfHealth::Degraded, ""),
+            None
+        );
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
