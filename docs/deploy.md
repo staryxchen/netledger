@@ -40,6 +40,14 @@ TMP_DIR="$(mktemp -d)"
 ) && cd "${TMP_DIR}/netledger-${VERSION#v}" || { rm -rf "${TMP_DIR}"; exit 1; }
 ```
 
+如果本机安装了 GitHub CLI（`gh`），也可以在 `SHA256SUMS` 校验之后、执行或 `install` 之前额外验证构建来源证明（可选）；如果已经安装，也可以直接对 `/usr/local/bin/netledger` 验证：
+
+```sh
+gh attestation verify "${TMP_DIR}/${BIN}" --repo staryxchen/netledger
+# 已安装时也可验证：
+# gh attestation verify /usr/local/bin/netledger --repo staryxchen/netledger
+```
+
 做完第 2 节和第 3 节之后，再清理临时目录。
 
 ```sh
