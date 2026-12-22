@@ -1,6 +1,6 @@
 # AGENTS.md
 
-这份文件写给参与 `netledger` 开发的 AI 编程助手和维护者。它规定不能破坏的架构边界，以及 Issue、分支和 PR 怎么做。架构决策的全文在 [docs/design.md](docs/design.md)。本地开发可先运行 `./scripts/install-hooks.sh` 启用提交前钩子（`.githooks/pre-commit`），每次提交自动运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `./scripts/verify-repo.sh`。完整的 CI 检查（包括 `cargo test --locked`）以 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 为准。其他流水线在 [`.github/workflows/`](.github/workflows/)。
+这份文件写给参与 `netledger` 开发的 AI 编程助手和维护者。它规定不能破坏的架构边界，以及 Issue、分支和 PR 怎么做。架构决策的全文在 [docs/design.md](docs/design.md)。本地开发可先运行 `./scripts/install-hooks.sh` 启用提交前钩子（`.githooks/pre-commit`），每次提交自动运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `./scripts/verify-repo.sh`。完整的 CI 检查（包括 `cargo test --locked` 和本地可用 `cargo +1.85.0 check --workspace --all-targets --locked` 复现的 MSRV 检查）以 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 为准。其他流水线在 [`.github/workflows/`](.github/workflows/)。
 
 ## 项目是做什么的
 
@@ -12,7 +12,7 @@
 
 ## 不能破坏的约束
 
-1. 不依赖外部数据库或消息队列。依赖树保持纯 Rust，避免 C 库挡住 `musl` 静态交叉编译。新增 crate 要有明确理由。Cargo feature `ebpf` 默认关闭。默认的 `cargo test`、`cargo clippy` 和 CI 的 `test` job 不安装 LLVM，不编译 BPF，也不链接 `aya`。打开这个 feature 时，用 `aya` 加载，用 `aya-ebpf` 编译，不链接 `libbpf`、`libelf`、`zlib` 或 `libbpf-rs`。
+1. 不依赖外部数据库或消息队列。依赖树保持纯 Rust，避免 C 库挡住 `musl` 静态交叉编译。新增 crate 要有明确理由。Cargo feature `ebpf` 默认关闭。默认的 `cargo test`、`cargo clippy` 以及 CI 的 `test`、`msrv` job 不安装 LLVM，不编译 BPF，也不链接 `aya`。打开这个 feature 时，用 `aya` 加载，用 `aya-ebpf` 编译，不链接 `libbpf`、`libelf`、`zlib` 或 `libbpf-rs`。
 
 2. 禁止 `libpcap`，也禁止在用户态逐包拷贝。周期采样只由一个 `netledger.service` 执行。`services.enabled = false` 时，进程一启动就丢掉全部 capabilities，之后只读 `/proc/net/dev`，不加载 eBPF。`services.enabled = true` 时，字节在内核里用 eBPF 累加，用户态不逐包读取。
 

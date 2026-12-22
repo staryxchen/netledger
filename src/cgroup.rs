@@ -794,11 +794,10 @@ fn collect_subtree(
         if sample.len() >= MAX_TRUNCATION_SAMPLES {
             break;
         }
-        if let Some(id) = tree.cgroup_id(&child)
-            && !kept_ids.contains(&id)
-            && !sample.contains(&id)
-        {
-            sample.push(id);
+        if let Some(id) = tree.cgroup_id(&child) {
+            if !kept_ids.contains(&id) && !sample.contains(&id) {
+                sample.push(id);
+            }
         }
     }
     SubtreeWalk {
