@@ -28,10 +28,38 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup component add rustfmt clippy
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      - name: Install shellcheck
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: shellcheck
+          fallback: none
+      - name: Install actionlint
+        env:
+          ACTIONLINT_VERSION: 1.7.12
+          ACTIONLINT_URL: https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+        run: |
+          set -euo pipefail
+          dest="${RUNNER_TEMP}/actionlint-${ACTIONLINT_VERSION}"
+          archive="${RUNNER_TEMP}/actionlint-${ACTIONLINT_VERSION}.tar.gz"
+          curl -fsSL -o "$archive" "$ACTIONLINT_URL"
+          printf '%s  %s\n' "$ACTIONLINT_SHA256" "$archive" | sha256sum -c -
+          rm -rf "$dest"
+          mkdir -p "$dest"
+          tar -xzf "$archive" -C "$dest" actionlint
+          rm -f "$archive"
+          chmod 0755 "${dest}/actionlint"
+          printf '%s\n' "$dest" >> "$GITHUB_PATH"
       - name: Verify repository
+        env:
+          NETLEDGER_REQUIRE_LINTERS: '1'
         run: ./scripts/verify-repo.sh
 
   msrv:
@@ -41,7 +69,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup Rust MSRV
-        id: msrv
         run: |
           set -euo pipefail
           msrv="$(awk '
@@ -64,11 +91,13 @@ jobs:
             exit 1
           fi
           rustup toolchain install "${msrv}" --profile minimal --no-self-update
-          printf 'toolchain=%s\n' "$msrv" >> "$GITHUB_OUTPUT"
+          rustup default "${msrv}"
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: msrv
       - name: Check workspace on MSRV
-        env:
-          MSRV_TOOLCHAIN: ${{ steps.msrv.outputs.toolchain }}
-        run: cargo +"${MSRV_TOOLCHAIN}" check --workspace --all-targets --locked
+        run: cargo check --workspace --all-targets --locked
 
   publish-dry-run:
     name: publish-dry-run
@@ -108,6 +137,10 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: build
       - env:
           NETLEDGER_VERSION: dev
           NETLEDGER_COMMIT: ${{ github.sha }}
@@ -134,6 +167,23 @@ jobs:
           rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           sudo apt-get update
           sudo apt-get install -y zstd binutils
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ebpf
+          workspaces: |
+            . -> target
+            netledger-ebpf -> ../target
+      - name: Cache bpf-linker
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/toolchains
+          key: bpf-linker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
+      - name: Cache eBPF nightly toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/nightly-*
+          key: ebpf-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
       - name: Check BPF crate formatting
         run: cargo fmt --check --manifest-path netledger-ebpf/Cargo.toml
       - name: Build feature-on musl binaries
@@ -230,6 +280,10 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup component add llvm-tools-preview
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: coverage
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
@@ -246,6 +300,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
+          clean: false
+      - name: Clean untracked PR files
+        run: git clean -ffd -e target
       - name: Measure base coverage
         run: |
           set -euo pipefail
@@ -281,12 +338,12 @@ jobs:
             printf '%s\n' ''
             printf '%s\n' '| Commit | Lines |'
             printf '%s\n' '| --- | --- |'
-            printf '| main `%s` | %s |\n' "${BASE_SHA:0:7}" "$base_pct"
-            printf '| head `%s` | %s |\n' "${HEAD_SHA:0:7}" "$head_pct"
+            printf "| main \`%s\` | %s |\n" "${BASE_SHA:0:7}" "$base_pct"
+            printf "| head \`%s\` | %s |\n" "${HEAD_SHA:0:7}" "$head_pct"
             printf '| Difference | %s |\n' "$delta"
             printf '%s\n' ''
             printf '%s\n' '<details>'
-            printf '%s\n' '<summary>Per-file line coverage (`src/**/*.rs`)</summary>'
+            printf '%s\n' "<summary>Per-file line coverage (\`src/**/*.rs\`)</summary>"
             printf '%s\n' ''
             cat "${out}/table.md"
             printf '%s\n' ''
@@ -331,18 +388,18 @@ jobs:
             printf '%s\n' ''
             printf '%s\n' '| Commit | Lines |'
             printf '%s\n' '| --- | --- |'
-            printf '| main `%s` | %s |\n' "${BASE_SHA:0:7}" "$BASE"
-            printf '| head `%s` | %s |\n' "${HEAD_SHA:0:7}" "$HEAD"
+            printf "| main \`%s\` | %s |\n" "${BASE_SHA:0:7}" "$BASE"
+            printf "| head \`%s\` | %s |\n" "${HEAD_SHA:0:7}" "$HEAD"
             printf '| Difference | %s |\n' "$delta"
             printf '%s\n' ''
             printf '%s\n' '<details>'
-            printf '%s\n' '<summary>Per-file line coverage (`src/**/*.rs`)</summary>'
+            printf '%s\n' "<summary>Per-file line coverage (\`src/**/*.rs\`)</summary>"
             printf '%s\n' ''
             printf '%s\n' "$FILES"
             printf '%s\n' ''
             printf '%s\n' '</details>'
             printf '%s\n' ''
-            printf '%s\n' 'Measured with `cargo llvm-cov --locked --summary-only --json`. A new push reruns the workflow and updates this comment.'
+            printf '%s\n' "Measured with \`cargo llvm-cov --locked --summary-only --json\`. A new push reruns the workflow and updates this comment."
           } > "$body_file"
           id="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments?per_page=100" --jq '[.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- netledger-coverage -->")))][0].id // empty')"
           if [ -n "$id" ]; then

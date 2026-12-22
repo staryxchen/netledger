@@ -6,7 +6,7 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 installer="${repo_root}/scripts/install-hooks.sh"
 hook="${repo_root}/.githooks/pre-commit"
 
-# shellcheck disable=SC1091
+# shellcheck source=SCRIPTDIR/common.sh
 source "${repo_root}/scripts/tests/common.sh"
 
 if [[ ! -x "$installer" ]]; then
@@ -22,7 +22,7 @@ fi
 assert_usage_rejects "$installer" --help
 assert_usage_rejects "$installer" extra
 
-tmp="$(mktemp -d "${TMPDIR:-/tmp}/netledger-install-hooks.XXXXXX")"
+tmp="$(mktemp -d)"
 cleanup() {
   rm -rf "$tmp"
 }

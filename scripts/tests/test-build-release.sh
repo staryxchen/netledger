@@ -5,25 +5,22 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 prod="${repo_root}/scripts/build-release.sh"
 
-# shellcheck disable=SC1091
+# shellcheck source=SCRIPTDIR/common.sh
 source "${repo_root}/scripts/tests/common.sh"
 
 assert_source_quiet "$prod"
-# shellcheck disable=SC1090
+# shellcheck source=SCRIPTDIR/../build-release.sh
 source "$prod"
 cleanup
 
 self_test_install_bpf_linker_tmpdir() {
-  local parent original_stage fakebin archive rc leftovers trap_cmd
+  local parent original_stage
   original_stage="${stage_dir:-}"
   parent="$(mktemp -d)"
-  if [[ -n "$original_stage" ]]; then
-    printf -v trap_cmd 'rm -rf %q %q' "$parent" "$original_stage"
-  else
-    printf -v trap_cmd 'rm -rf %q' "$parent"
-  fi
-  trap "$trap_cmd" EXIT
-  fakebin="${parent}/bin"
+  (
+    trap 'rm -rf "$parent"; if [[ -n "$original_stage" ]]; then rm -rf "$original_stage"; fi' EXIT
+    local fakebin archive rc leftovers
+    fakebin="${parent}/bin"
   mkdir -p "$fakebin" "${parent}/stage" "${parent}/repo"
   stage_dir="${parent}/stage"
   repo_root="${parent}/repo"
@@ -101,6 +98,7 @@ EOF
     echo "error: self-test stage directory survived cleanup" >&2
     exit 1
   fi
+  )
 }
 
 self_test_smoke_bin_name() {
@@ -147,7 +145,7 @@ self_test_stage_file_removes_partial() {
     pending_tmp=""
     trap cleanup EXIT
     install() {
-      local target="${@: -1}"
+      local target="${!#}"
       printf partial >"$target"
       return 1
     }
@@ -176,7 +174,7 @@ self_test_stage_file_removes_partial() {
     pending_tmp=""
     trap cleanup EXIT
     install() {
-      local target="${@: -1}"
+      local target="${!#}"
       printf partial >"$target"
     }
     mv() {
@@ -210,7 +208,7 @@ self_test_stage_file_removes_partial() {
     pending_tmp=""
     trap cleanup EXIT
     install() {
-      local target="${@: -1}"
+      local target="${!#}"
       printf ok >"$target"
     }
     mv() {

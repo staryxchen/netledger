@@ -1,6 +1,6 @@
 # AGENTS.md
 
-这份文件写给参与 `netledger` 开发的 AI 编程助手和维护者。它规定不能破坏的架构边界，以及 Issue、分支和 PR 怎么做。架构决策的全文在 [docs/design.md](docs/design.md)。本地开发可先运行 `./scripts/install-hooks.sh` 启用提交前钩子（`.githooks/pre-commit`），每次提交自动运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `./scripts/verify-repo.sh`。完整的 CI 检查（包括 `cargo test --locked` 和本地可用 `cargo +1.85.0 check --workspace --all-targets --locked` 复现的 MSRV 检查）以 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 为准。其他流水线在 [`.github/workflows/`](.github/workflows/)。
+这份文件写给参与 `netledger` 开发的 AI 编程助手和维护者。它规定不能破坏的架构边界，以及 Issue、分支和 PR 怎么做。架构决策的全文在 [docs/design.md](docs/design.md)。本地开发可先运行 `./scripts/install-hooks.sh` 启用提交前钩子（`.githooks/pre-commit`），每次提交自动运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `./scripts/verify-repo.sh`。改脚本或流水线后，可在本地运行 `shellcheck -x scripts/*.sh scripts/tests/*.sh .githooks/pre-commit`、`actionlint .github/workflows/*.yml`，或用 `NETLEDGER_REQUIRE_LINTERS=1 ./scripts/verify-repo.sh` 强制执行两项检查。完整的 CI 检查（包括 `cargo test --locked` 和按 `Cargo.toml` 中 `rust-version` 执行的 `cargo +<rust-version> check --workspace --all-targets --locked` MSRV 检查）以 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 为准。其他流水线在 [`.github/workflows/`](.github/workflows/)。
 
 ## 项目是做什么的
 
