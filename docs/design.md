@@ -104,7 +104,7 @@ Phase 1 的采样和查询以非 root 运行，只读 `/proc/net/dev`、网卡 `
 
 `netledger.service` 把 `LimitMEMLOCK` 限在 8 MiB。不用 `infinity`，也不提高整机默认的 memlock。
 
-`status`、`history`、`check-config`、`sample`、`live` 不持有这些权限，也不调用 `bpf(2)`。
+`init`、`status`、`history`、`check-config`、`sample`、`live` 不持有这些权限，也不调用 `bpf(2)`。
 
 ### 为什么
 
