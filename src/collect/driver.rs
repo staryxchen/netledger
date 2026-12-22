@@ -9,6 +9,9 @@ use super::step::{
 };
 use crate::cgroup::{self, CGROUP_MOUNT, CgroupRollup, CgroupTree, ChildNames};
 use crate::config::Config;
+use crate::signal_fd::{
+    POLLIN, PollFd, SIGHUP, SIGINT, SIGNALFD_SIGINFO_SIZE, SIGTERM, SignalFdHandle, poll_fds,
+};
 
 const IN_NONBLOCK: i32 = 0x800;
 const IN_CLOEXEC: i32 = 0x80000;
@@ -21,15 +24,7 @@ const IN_Q_OVERFLOW: u32 = 0x0000_4000;
 const IN_IGNORED: u32 = 0x0000_8000;
 const WATCH_MASK: u32 = IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVED_FROM | IN_MOVED_TO;
 
-const POLLIN: i16 = 0x1;
-const SIGHUP: i32 = 1;
-const SIGINT: i32 = 2;
-const SIGTERM: i32 = 15;
 const HANDLED_SIGNALS: [i32; 3] = [SIGTERM, SIGINT, SIGHUP];
-const SIGNALFD_SIGINFO_SIZE: usize = 128;
-const SIG_BLOCK: i32 = 0;
-const SFD_CLOEXEC: i32 = 0x80000;
-const SFD_NONBLOCK: i32 = 0x800;
 const AT_FDCWD: i32 = -100;
 #[cfg(all(
     any(test, feature = "ebpf"),
@@ -409,35 +404,6 @@ fn load_attached(
     }
 }
 
-#[repr(C)]
-struct SigSet([std::ffi::c_ulong; 16]);
-
-const _: () = assert!(std::mem::size_of::<SigSet>() == 128);
-const _: () = assert!(std::mem::align_of::<SigSet>() >= std::mem::align_of::<std::ffi::c_ulong>());
-
-fn build_signal_sigset() -> Result<SigSet, CollectError> {
-    let mut mask = SigSet([0; 16]);
-    // SAFETY: `mask` is properly aligned and sized for Linux `sigset_t`.
-    let rc = unsafe { sigemptyset(&mut mask) };
-    if rc != 0 {
-        return Err(CollectError::new(format!(
-            "sigemptyset failed: {}",
-            io::Error::last_os_error()
-        )));
-    }
-    for sig in HANDLED_SIGNALS {
-        // SAFETY: `mask` was initialized by `sigemptyset` above.
-        let rc = unsafe { sigaddset(&mut mask, sig) };
-        if rc != 0 {
-            return Err(CollectError::new(format!(
-                "sigaddset({sig}) failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-    }
-    Ok(mask)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SignalKind {
     Shutdown,
@@ -476,44 +442,21 @@ fn parse_signalfd_signals(buf: &[u8]) -> Option<SignalKind> {
 }
 
 pub(super) struct SignalFd {
-    fd: i32,
+    handle: SignalFdHandle,
 }
 
 impl SignalFd {
     pub(super) fn install() -> Result<Self, CollectError> {
-        let mask = build_signal_sigset()?;
-        // SAFETY: `mask` is an initialized, aligned `sigset_t`.
-        let rc = unsafe { sigprocmask(SIG_BLOCK, &mask, std::ptr::null_mut()) };
-        if rc != 0 {
-            return Err(CollectError::new(format!(
-                "sigprocmask failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        // SAFETY: `mask` is an initialized, aligned `sigset_t`.
-        let fd = unsafe { signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK) };
-        if fd < 0 {
-            return Err(CollectError::new(format!(
-                "signalfd failed: {}",
-                io::Error::last_os_error()
-            )));
-        }
-        Ok(Self { fd })
+        let handle =
+            SignalFdHandle::install_permanent(&HANDLED_SIGNALS).map_err(CollectError::new)?;
+        Ok(Self { handle })
     }
 
     fn drain_signals(&self) -> Option<SignalKind> {
         let mut kind = None;
-        let mut buf = [0u8; SIGNALFD_SIGINFO_SIZE * 8];
-        loop {
-            let n = unsafe { c_read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-            let Ok(len) = usize::try_from(n) else {
-                break;
-            };
-            kind = merge_signal_kind(kind, parse_signalfd_signals(&buf[..len]));
-        }
+        self.handle.drain_chunks(|chunk| {
+            kind = merge_signal_kind(kind, parse_signalfd_signals(chunk));
+        });
         kind
     }
 
@@ -532,7 +475,7 @@ impl SignalFd {
         };
         let mut polls = [
             PollFd {
-                fd: self.fd,
+                fd: self.handle.raw_fd(),
                 events: POLLIN,
                 revents: 0,
             },
@@ -543,17 +486,7 @@ impl SignalFd {
             },
         ];
         let count = if watches.is_some() { 2 } else { 1 };
-        loop {
-            let rc = unsafe { poll(polls.as_mut_ptr(), count, timeout_ms) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(CollectError::new(format!("poll failed: {err}")));
-            }
-            break;
-        }
+        poll_fds(&mut polls[..count], timeout_ms).map_err(CollectError::new)?;
         let mut event = WaitEvent {
             signal: if polls[0].revents & POLLIN != 0 {
                 self.drain_signals()
@@ -574,12 +507,6 @@ impl SignalFd {
             event.overflow |= pending_overflow;
         }
         Ok(event)
-    }
-}
-
-impl Drop for SignalFd {
-    fn drop(&mut self) {
-        unsafe { c_close(self.fd) };
     }
 }
 
@@ -736,13 +663,6 @@ impl Drop for CgroupWatch {
     }
 }
 
-#[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
 unsafe extern "C" {
     fn name_to_handle_at(
         dirfd: i32,
@@ -751,13 +671,6 @@ unsafe extern "C" {
         mount_id: *mut i32,
         flags: i32,
     ) -> i32;
-    fn sigemptyset(set: *mut SigSet) -> i32;
-    fn sigaddset(set: *mut SigSet, signum: i32) -> i32;
-    #[cfg(test)]
-    fn sigismember(set: *const SigSet, signum: i32) -> i32;
-    fn sigprocmask(how: i32, set: *const SigSet, oldset: *mut SigSet) -> i32;
-    fn signalfd(fd: i32, mask: *const SigSet, flags: i32) -> i32;
-    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
     fn inotify_init1(flags: i32) -> i32;
     fn inotify_add_watch(fd: i32, pathname: *const std::ffi::c_char, mask: u32) -> i32;
     fn inotify_rm_watch(fd: i32, wd: i32) -> i32;
@@ -915,13 +828,10 @@ mod tests {
 
     #[test]
     fn signal_sigset_includes_sigterm_sigint_and_sighup() {
-        let mask = build_signal_sigset().unwrap();
-        // SAFETY: `mask` was initialized by `build_signal_sigset`.
-        unsafe {
-            assert_eq!(sigismember(&mask, SIGTERM), 1);
-            assert_eq!(sigismember(&mask, SIGINT), 1);
-            assert_eq!(sigismember(&mask, SIGHUP), 1);
-        }
+        let mask = crate::signal_fd::build_sigset(&HANDLED_SIGNALS).unwrap();
+        assert!(crate::signal_fd::sigset_contains(&mask, SIGTERM));
+        assert!(crate::signal_fd::sigset_contains(&mask, SIGINT));
+        assert!(crate::signal_fd::sigset_contains(&mask, SIGHUP));
     }
 
     fn encode_siginfo(signos: &[i32]) -> Vec<u8> {

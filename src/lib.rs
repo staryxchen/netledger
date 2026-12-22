@@ -27,6 +27,7 @@ pub mod ledger;
 pub mod live;
 pub mod report;
 pub mod sampler;
+pub(crate) mod signal_fd;
 pub mod source;
 #[cfg(test)]
 pub(crate) mod test_support;

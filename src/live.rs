@@ -12,6 +12,9 @@ use serde::Serialize;
 
 use crate::clock::{Clock, ClockSnapshot};
 use crate::sampler::{CounterDelta, compute_u64_delta};
+use crate::signal_fd::{
+    POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, SIGINT, SIGTERM, SignalFdHandle, poll_fds,
+};
 use crate::source::{CounterSource, EntityKey, RawCounterSample};
 use crate::units::{format_bytes, format_rate_per_sec};
 
@@ -22,17 +25,7 @@ pub const MAX_LIVE_DURATION_SECS: u32 = 86_400;
 
 const MIN_RATE_COL_WIDTH: usize = 12;
 
-const POLLIN: i16 = 0x1;
-const POLLERR: i16 = 0x8;
-const POLLHUP: i16 = 0x10;
-const POLLNVAL: i16 = 0x20;
-const SIGINT: i32 = 2;
-const SIGTERM: i32 = 15;
 const SHUTDOWN_SIGNALS: [i32; 2] = [SIGTERM, SIGINT];
-const SIG_BLOCK: i32 = 0;
-const SIG_SETMASK: i32 = 2;
-const SFD_CLOEXEC: i32 = 0x80000;
-const SFD_NONBLOCK: i32 = 0x800;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveOptions {
@@ -75,94 +68,15 @@ pub trait LiveSleeper {
     fn sleep_or_signal(&mut self, duration: Duration) -> Result<bool, String>;
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SigSet([std::ffi::c_ulong; 16]);
-
-const _: () = assert!(std::mem::size_of::<SigSet>() == 128);
-const _: () = assert!(std::mem::align_of::<SigSet>() >= std::mem::align_of::<std::ffi::c_ulong>());
-
-#[repr(C)]
-struct PollFd {
-    fd: i32,
-    events: i16,
-    revents: i16,
-}
-
-unsafe extern "C" {
-    fn sigemptyset(set: *mut SigSet) -> i32;
-    fn sigaddset(set: *mut SigSet, signum: i32) -> i32;
-    fn sigprocmask(how: i32, set: *const SigSet, oldset: *mut SigSet) -> i32;
-    fn signalfd(fd: i32, mask: *const SigSet, flags: i32) -> i32;
-    fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
-    #[link_name = "read"]
-    fn c_read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
-    #[link_name = "close"]
-    fn c_close(fd: i32) -> i32;
-}
-
 /// Pure-Rust Linux `signalfd` sleeper handling `SIGINT` and `SIGTERM` cleanly.
 pub struct LinuxLiveSleeper {
-    fd: i32,
-    prev_mask: SigSet,
+    handle: SignalFdHandle,
 }
 
 impl LinuxLiveSleeper {
     pub fn install() -> Result<Self, String> {
-        let mut mask = SigSet([0; 16]);
-        // SAFETY: `mask` is properly aligned and sized for Linux `sigset_t`.
-        let rc = unsafe { sigemptyset(&mut mask) };
-        if rc != 0 {
-            return Err(format!(
-                "sigemptyset failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        for sig in SHUTDOWN_SIGNALS {
-            // SAFETY: `mask` was initialized by `sigemptyset` above.
-            let rc = unsafe { sigaddset(&mut mask, sig) };
-            if rc != 0 {
-                return Err(format!(
-                    "sigaddset({sig}) failed: {}",
-                    io::Error::last_os_error()
-                ));
-            }
-        }
-        let mut prev_mask = SigSet([0; 16]);
-        // SAFETY: `mask` and `prev_mask` are valid aligned `sigset_t` buffers.
-        let rc = unsafe { sigprocmask(SIG_BLOCK, &mask, &mut prev_mask) };
-        if rc != 0 {
-            return Err(format!(
-                "sigprocmask failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
-        // SAFETY: `mask` is an initialized, aligned `sigset_t`.
-        let fd = unsafe { signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK) };
-        if fd < 0 {
-            let err = io::Error::last_os_error();
-            // Restore previous signal mask before returning error.
-            let _ = unsafe { sigprocmask(SIG_SETMASK, &prev_mask, std::ptr::null_mut()) };
-            return Err(format!("signalfd failed: {err}"));
-        }
-        Ok(Self { fd, prev_mask })
-    }
-
-    fn drain_signals(&self) {
-        let mut info = [0u64; 16];
-        loop {
-            // SAFETY: `info` is a 128-byte aligned buffer matching `struct signalfd_siginfo`.
-            let n = unsafe {
-                c_read(
-                    self.fd,
-                    info.as_mut_ptr().cast(),
-                    std::mem::size_of_val(&info),
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-        }
+        let handle = SignalFdHandle::install_restoring(&SHUTDOWN_SIGNALS)?;
+        Ok(Self { handle })
     }
 }
 
@@ -183,43 +97,26 @@ impl LiveSleeper for LinuxLiveSleeper {
                 }
             };
 
-            let mut pollfd = PollFd {
-                fd: self.fd,
+            let mut pollfd = [PollFd {
+                fd: self.handle.raw_fd(),
                 events: POLLIN,
                 revents: 0,
-            };
-            // SAFETY: `pollfd` points to a valid single `PollFd`.
-            let rc = unsafe { poll(&mut pollfd, 1, timeout_ms) };
-            if rc < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(format!("poll failed: {err}"));
-            }
-            if pollfd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+            }];
+            poll_fds(&mut pollfd, timeout_ms)?;
+            if pollfd[0].revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
                 return Err(format!(
                     "poll returned error revents on signalfd: {:#x}",
-                    pollfd.revents
+                    pollfd[0].revents
                 ));
             }
-            if pollfd.revents & POLLIN != 0 {
-                self.drain_signals();
+            if pollfd[0].revents & POLLIN != 0 {
+                self.handle.drain();
                 return Ok(true);
             }
             if Instant::now() >= deadline {
                 return Ok(false);
             }
         }
-    }
-}
-
-impl Drop for LinuxLiveSleeper {
-    fn drop(&mut self) {
-        // SAFETY: `self.fd` is an open signalfd owned exclusively by this struct.
-        unsafe { c_close(self.fd) };
-        // SAFETY: `self.prev_mask` was populated by `sigprocmask` in `install`.
-        let _ = unsafe { sigprocmask(SIG_SETMASK, &self.prev_mask, std::ptr::null_mut()) };
     }
 }
 
