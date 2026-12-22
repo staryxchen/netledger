@@ -22,9 +22,11 @@ const IN_IGNORED: u32 = 0x0000_8000;
 const WATCH_MASK: u32 = IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVED_FROM | IN_MOVED_TO;
 
 const POLLIN: i16 = 0x1;
+const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
-const SHUTDOWN_SIGNALS: [i32; 2] = [SIGTERM, SIGINT];
+const HANDLED_SIGNALS: [i32; 3] = [SIGTERM, SIGINT, SIGHUP];
+const SIGNALFD_SIGINFO_SIZE: usize = 128;
 const SIG_BLOCK: i32 = 0;
 const SFD_CLOEXEC: i32 = 0x80000;
 const SFD_NONBLOCK: i32 = 0x800;
@@ -276,6 +278,16 @@ impl Link {
         }
     }
 
+    pub(super) fn set_slot_count(&mut self, slot_count: usize) {
+        match self {
+            #[cfg(feature = "ebpf")]
+            Self::Live(handle) => handle.set_slot_count(slot_count),
+            Self::Idle => {
+                let _ = slot_count;
+            }
+        }
+    }
+
     pub(super) fn shutdown(&mut self) {
         *self = Self::Idle;
     }
@@ -403,7 +415,7 @@ struct SigSet([std::ffi::c_ulong; 16]);
 const _: () = assert!(std::mem::size_of::<SigSet>() == 128);
 const _: () = assert!(std::mem::align_of::<SigSet>() >= std::mem::align_of::<std::ffi::c_ulong>());
 
-fn build_shutdown_sigset() -> Result<SigSet, CollectError> {
+fn build_signal_sigset() -> Result<SigSet, CollectError> {
     let mut mask = SigSet([0; 16]);
     // SAFETY: `mask` is properly aligned and sized for Linux `sigset_t`.
     let rc = unsafe { sigemptyset(&mut mask) };
@@ -413,7 +425,7 @@ fn build_shutdown_sigset() -> Result<SigSet, CollectError> {
             io::Error::last_os_error()
         )));
     }
-    for sig in SHUTDOWN_SIGNALS {
+    for sig in HANDLED_SIGNALS {
         // SAFETY: `mask` was initialized by `sigemptyset` above.
         let rc = unsafe { sigaddset(&mut mask, sig) };
         if rc != 0 {
@@ -426,13 +438,50 @@ fn build_shutdown_sigset() -> Result<SigSet, CollectError> {
     Ok(mask)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SignalKind {
+    Shutdown,
+    Reload,
+}
+
+fn merge_signal_kind(current: Option<SignalKind>, next: Option<SignalKind>) -> Option<SignalKind> {
+    match (current, next) {
+        (Some(SignalKind::Shutdown), _) | (_, Some(SignalKind::Shutdown)) => {
+            Some(SignalKind::Shutdown)
+        }
+        (Some(SignalKind::Reload), _) | (_, Some(SignalKind::Reload)) => Some(SignalKind::Reload),
+        (None, None) => None,
+    }
+}
+
+/// Parses one or more `struct signalfd_siginfo` records (128 bytes each, `ssi_signo` at offset 0).
+/// Shutdown signals (`SIGTERM`, `SIGINT`) take precedence over `SIGHUP` when both arrive together.
+fn parse_signalfd_signals(buf: &[u8]) -> Option<SignalKind> {
+    let mut kind = None;
+    let mut offset = 0usize;
+    while offset + SIGNALFD_SIGINFO_SIZE <= buf.len() {
+        let Some(signo_bytes) = read_ne4(buf, offset) else {
+            break;
+        };
+        let signo = i32::try_from(u32::from_ne_bytes(signo_bytes)).ok();
+        let next = match signo {
+            Some(SIGTERM | SIGINT) => Some(SignalKind::Shutdown),
+            Some(SIGHUP) => Some(SignalKind::Reload),
+            _ => None,
+        };
+        kind = merge_signal_kind(kind, next);
+        offset += SIGNALFD_SIGINFO_SIZE;
+    }
+    kind
+}
+
 pub(super) struct SignalFd {
     fd: i32,
 }
 
 impl SignalFd {
     pub(super) fn install() -> Result<Self, CollectError> {
-        let mask = build_shutdown_sigset()?;
+        let mask = build_signal_sigset()?;
         // SAFETY: `mask` is an initialized, aligned `sigset_t`.
         let rc = unsafe { sigprocmask(SIG_BLOCK, &mask, std::ptr::null_mut()) };
         if rc != 0 {
@@ -452,6 +501,22 @@ impl SignalFd {
         Ok(Self { fd })
     }
 
+    fn drain_signals(&self) -> Option<SignalKind> {
+        let mut kind = None;
+        let mut buf = [0u8; SIGNALFD_SIGINFO_SIZE * 8];
+        loop {
+            let n = unsafe { c_read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            let Ok(len) = usize::try_from(n) else {
+                break;
+            };
+            kind = merge_signal_kind(kind, parse_signalfd_signals(&buf[..len]));
+        }
+        kind
+    }
+
     pub(super) fn wait(
         &self,
         watches: Option<&mut CgroupWatch>,
@@ -459,7 +524,7 @@ impl SignalFd {
     ) -> Result<WaitEvent, CollectError> {
         let watch_fd = watches.as_ref().map(|watch| watch.fd).unwrap_or(-1);
         // A rescan or overflow saved while replacing watches must not wait out the
-        // full timeout. `poll` still runs so SIGTERM is observed without blocking.
+        // full timeout. `poll` still runs so signals are observed without blocking.
         let timeout_ms = if watches.as_ref().is_some_and(|watch| watch.has_pending()) {
             0
         } else {
@@ -490,20 +555,14 @@ impl SignalFd {
             break;
         }
         let mut event = WaitEvent {
-            signal: polls[0].revents & POLLIN != 0,
+            signal: if polls[0].revents & POLLIN != 0 {
+                self.drain_signals()
+            } else {
+                None
+            },
             inotify: false,
             overflow: false,
         };
-        if event.signal {
-            let mut info = [0u64; 16];
-            let _ = unsafe {
-                c_read(
-                    self.fd,
-                    info.as_mut_ptr().cast(),
-                    std::mem::size_of_val(&info),
-                )
-            };
-        }
         if let Some(watch) = watches {
             if polls[1].revents & POLLIN != 0 {
                 let (inotify, overflow) = watch.drain();
@@ -525,7 +584,7 @@ impl Drop for SignalFd {
 }
 
 pub(super) struct WaitEvent {
-    pub(super) signal: bool,
+    pub(super) signal: Option<SignalKind>,
     pub(super) inotify: bool,
     pub(super) overflow: bool,
 }
@@ -857,13 +916,73 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_sigset_includes_sigterm_and_sigint() {
-        let mask = build_shutdown_sigset().unwrap();
-        // SAFETY: `mask` was initialized by `build_shutdown_sigset`.
+    fn signal_sigset_includes_sigterm_sigint_and_sighup() {
+        let mask = build_signal_sigset().unwrap();
+        // SAFETY: `mask` was initialized by `build_signal_sigset`.
         unsafe {
             assert_eq!(sigismember(&mask, SIGTERM), 1);
             assert_eq!(sigismember(&mask, SIGINT), 1);
+            assert_eq!(sigismember(&mask, SIGHUP), 1);
         }
+    }
+
+    fn encode_siginfo(signos: &[i32]) -> Vec<u8> {
+        let mut buf = vec![0u8; signos.len() * SIGNALFD_SIGINFO_SIZE];
+        for (idx, &sig) in signos.iter().enumerate() {
+            let sig_u32 = u32::try_from(sig).unwrap();
+            let start = idx * SIGNALFD_SIGINFO_SIZE;
+            buf[start..start + 4].copy_from_slice(&sig_u32.to_ne_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn parse_signalfd_signals_distinguishes_reload_and_shutdown() {
+        assert_eq!(parse_signalfd_signals(&[]), None);
+        assert_eq!(
+            parse_signalfd_signals(&[0u8; SIGNALFD_SIGINFO_SIZE - 1]),
+            None
+        );
+        assert_eq!(
+            parse_signalfd_signals(&encode_siginfo(&[SIGHUP])),
+            Some(SignalKind::Reload)
+        );
+        assert_eq!(
+            parse_signalfd_signals(&encode_siginfo(&[SIGTERM])),
+            Some(SignalKind::Shutdown)
+        );
+        assert_eq!(
+            parse_signalfd_signals(&encode_siginfo(&[SIGINT])),
+            Some(SignalKind::Shutdown)
+        );
+        assert_eq!(
+            parse_signalfd_signals(&encode_siginfo(&[SIGHUP, SIGHUP])),
+            Some(SignalKind::Reload)
+        );
+    }
+
+    #[test]
+    fn parse_signalfd_signals_prioritizes_shutdown_over_concurrent_sighup() {
+        assert_eq!(
+            parse_signalfd_signals(&encode_siginfo(&[SIGHUP, SIGTERM])),
+            Some(SignalKind::Shutdown)
+        );
+        assert_eq!(
+            parse_signalfd_signals(&encode_siginfo(&[SIGTERM, SIGHUP])),
+            Some(SignalKind::Shutdown)
+        );
+        assert_eq!(
+            parse_signalfd_signals(&encode_siginfo(&[SIGHUP, SIGINT])),
+            Some(SignalKind::Shutdown)
+        );
+        assert_eq!(
+            merge_signal_kind(Some(SignalKind::Reload), Some(SignalKind::Shutdown)),
+            Some(SignalKind::Shutdown)
+        );
+        assert_eq!(
+            merge_signal_kind(Some(SignalKind::Shutdown), Some(SignalKind::Reload)),
+            Some(SignalKind::Shutdown)
+        );
     }
 
     #[test]
