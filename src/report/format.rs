@@ -10,6 +10,8 @@ use super::aggregate::{
 use crate::ledger::AnomalyCounts;
 use crate::units::{format_bytes, format_rate_per_day, format_signed_bytes};
 
+const MIN_NUMERIC_COL_WIDTH: usize = 12;
+
 impl StatusReport {
     pub fn render_table(&self, tz: &TimeZone) -> String {
         let updated_label = match &self.updated_at {
@@ -25,6 +27,24 @@ impl StatusReport {
             None => "no samples yet".to_string(),
         };
 
+        let today_cells = [
+            format_bytes(self.today.rx_bytes),
+            format_bytes(self.today.tx_bytes),
+            format_bytes(self.today.total_bytes),
+            format_optional_bytes(self.today.estimated_bytes),
+        ];
+        let month_cells = [
+            format_bytes(self.month.rx_bytes),
+            format_bytes(self.month.tx_bytes),
+            format_bytes(self.month.total_bytes),
+            format_optional_bytes(self.month.estimated_bytes),
+        ];
+        let col_width = today_cells
+            .iter()
+            .chain(month_cells.iter())
+            .map(String::len)
+            .fold(MIN_NUMERIC_COL_WIDTH, usize::max);
+
         let mut out = String::new();
         let _ = writeln!(
             out,
@@ -33,26 +53,22 @@ impl StatusReport {
         );
         let _ = writeln!(
             out,
-            "{:<10} {:>11} / {:>11} / {:>11} / {:>11}",
+            "{:<10} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
             "", "rx", "tx", "total", "estimated"
         );
         let _ = writeln!(
             out,
-            "  {:<8} {:>11} / {:>11} / {:>11} / {:>11}",
-            "today:",
-            format_bytes(self.today.rx_bytes),
-            format_bytes(self.today.tx_bytes),
-            format_bytes(self.today.total_bytes),
-            format_optional_bytes(self.today.estimated_bytes),
+            "  {:<8} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
+            "today:", today_cells[0], today_cells[1], today_cells[2], today_cells[3],
         );
         let _ = writeln!(
             out,
-            "  {:<8} {:>11} / {:>11} / {:>11} / {:>11}",
+            "  {:<8} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
             format!("{}:", self.month.month),
-            format_bytes(self.month.rx_bytes),
-            format_bytes(self.month.tx_bytes),
-            format_bytes(self.month.total_bytes),
-            format_optional_bytes(self.month.estimated_bytes),
+            month_cells[0],
+            month_cells[1],
+            month_cells[2],
+            month_cells[3],
         );
 
         self.append_services(&mut out);
@@ -123,18 +139,28 @@ impl StatusReport {
             return;
         }
         let width = service_label_width(rows);
+        let today_period = unattributed
+            .today
+            .map(|signed| format_period_rows("today", &period_rows(rows, true), signed));
+        let month_period = unattributed
+            .month
+            .map(|signed| format_period_rows(&self.month.month, &period_rows(rows, false), signed));
+        let col_width = today_period
+            .iter()
+            .chain(month_period.iter())
+            .flat_map(|period| period.rows.iter())
+            .flat_map(|row| [row.rx.len(), row.tx.len(), row.total.len()])
+            .fold(MIN_NUMERIC_COL_WIDTH, usize::max);
         let _ = writeln!(
             out,
-            "    {:<width$}  {:>11} / {:>11} / {:>11}",
+            "    {:<width$}  {:>col_width$} / {:>col_width$} / {:>col_width$}",
             "", "rx", "tx", "total"
         );
-        if let Some(signed) = unattributed.today {
-            let period_rows = period_rows(rows, true);
-            append_period(out, "today", &period_rows, signed, width);
+        if let Some(period) = &today_period {
+            append_period(out, period, width, col_width);
         }
-        if let Some(signed) = unattributed.month {
-            let period_rows = period_rows(rows, false);
-            append_period(out, &self.month.month, &period_rows, signed, width);
+        if let Some(period) = &month_period {
+            append_period(out, period, width, col_width);
         }
     }
 
@@ -198,45 +224,55 @@ impl HistoryReport {
             let _ = writeln!(out, "(no data)");
             return out;
         }
+        let mut rendered_rows = Vec::with_capacity(self.rows.len());
+        let mut col_width = MIN_NUMERIC_COL_WIDTH;
+        for row in &self.rows {
+            let rx = format_bytes(row.rx_bytes);
+            let tx = format_bytes(row.tx_bytes);
+            let total = format_bytes(row.total_bytes);
+            col_width = col_width.max(rx.len()).max(tx.len()).max(total.len());
+            rendered_rows.push((row.period.as_str(), false, rx, tx, total));
+            if let Some(services) = &row.services {
+                for svc in services {
+                    let rx = format_bytes(svc.rx_bytes);
+                    let tx = format_bytes(svc.tx_bytes);
+                    let total = format_bytes(svc.total_bytes);
+                    col_width = col_width.max(rx.len()).max(tx.len()).max(total.len());
+                    rendered_rows.push((svc.unit.as_str(), true, rx, tx, total));
+                }
+            }
+            if let Some(unattributed) = &row.unattributed {
+                let rx = format_signed_bytes(unattributed.rx_bytes);
+                let tx = format_signed_bytes(unattributed.tx_bytes);
+                let total = format_signed_bytes(unattributed.total_bytes);
+                col_width = col_width.max(rx.len()).max(tx.len()).max(total.len());
+                rendered_rows.push(("unattributed", true, rx, tx, total));
+            }
+        }
         let _ = writeln!(
             out,
-            "{:<width$} {:>11} | {:>11} | {:>11}",
+            "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
             header_col, "rx", "tx", "total"
         );
         let _ = writeln!(
             out,
-            "{}+-------------+-------------+------------",
-            "-".repeat(width + 1)
+            "{}+{}+{}",
+            "-".repeat(width + col_width + 2),
+            "-".repeat(col_width + 2),
+            "-".repeat(col_width + 1),
         );
-        for row in &self.rows {
-            let _ = writeln!(
-                out,
-                "{:<width$} {:>11} | {:>11} | {:>11}",
-                row.period,
-                format_bytes(row.rx_bytes),
-                format_bytes(row.tx_bytes),
-                format_bytes(row.total_bytes),
-            );
-            if let Some(services) = &row.services {
-                for svc in services {
-                    let _ = writeln!(
-                        out,
-                        "  {:<child_width$} {:>11} | {:>11} | {:>11}",
-                        svc.unit,
-                        format_bytes(svc.rx_bytes),
-                        format_bytes(svc.tx_bytes),
-                        format_bytes(svc.total_bytes),
-                    );
-                }
-            }
-            if let Some(unattributed) = &row.unattributed {
+        for (label, indented, rx, tx, total) in rendered_rows {
+            if indented {
                 let _ = writeln!(
                     out,
-                    "  {:<child_width$} {:>11} | {:>11} | {:>11}",
-                    "unattributed",
-                    format_signed_bytes(unattributed.rx_bytes),
-                    format_signed_bytes(unattributed.tx_bytes),
-                    format_signed_bytes(unattributed.total_bytes),
+                    "  {:<child_width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
+                    label, rx, tx, total
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
+                    label, rx, tx, total
                 );
             }
         }
@@ -388,29 +424,51 @@ fn service_label_width(rows: &[ServiceStatusRow]) -> usize {
     width
 }
 
-fn append_period(
-    out: &mut String,
-    label: &str,
-    rows: &[(&str, &ByteCount)],
+struct FormattedServiceRow<'a> {
+    name: &'a str,
+    rx: String,
+    tx: String,
+    total: String,
+}
+
+struct FormattedPeriod<'a> {
+    label: &'a str,
+    rows: Vec<FormattedServiceRow<'a>>,
+}
+
+fn format_period_rows<'a>(
+    label: &'a str,
+    rows: &[(&'a str, &ByteCount)],
     unattributed: SignedByteCount,
-    width: usize,
-) {
-    let _ = writeln!(out, "  {label}:");
-    for (name, bytes) in rows {
+) -> FormattedPeriod<'a> {
+    let mut formatted = Vec::with_capacity(rows.len() + 1);
+    for &(name, bytes) in rows {
+        formatted.push(FormattedServiceRow {
+            name,
+            rx: format_bytes(bytes.rx_bytes),
+            tx: format_bytes(bytes.tx_bytes),
+            total: format_bytes(bytes.total_bytes),
+        });
+    }
+    formatted.push(FormattedServiceRow {
+        name: "unattributed",
+        rx: format_signed_bytes(unattributed.rx_bytes),
+        tx: format_signed_bytes(unattributed.tx_bytes),
+        total: format_signed_bytes(unattributed.total_bytes),
+    });
+    FormattedPeriod {
+        label,
+        rows: formatted,
+    }
+}
+
+fn append_period(out: &mut String, period: &FormattedPeriod<'_>, width: usize, col_width: usize) {
+    let _ = writeln!(out, "  {}:", period.label);
+    for row in &period.rows {
         let _ = writeln!(
             out,
-            "    {name:<width$}  {:>11} / {:>11} / {:>11}",
-            format_bytes(bytes.rx_bytes),
-            format_bytes(bytes.tx_bytes),
-            format_bytes(bytes.total_bytes),
+            "    {:<width$}  {:>col_width$} / {:>col_width$} / {:>col_width$}",
+            row.name, row.rx, row.tx, row.total,
         );
     }
-    let _ = writeln!(
-        out,
-        "    {:<width$}  {:>11} / {:>11} / {:>11}",
-        "unattributed",
-        format_signed_bytes(unattributed.rx_bytes),
-        format_signed_bytes(unattributed.tx_bytes),
-        format_signed_bytes(unattributed.total_bytes),
-    );
 }
