@@ -102,6 +102,7 @@ impl ProcNetDevSource {
         }
     }
 
+    #[cfg(test)]
     pub fn with_paths(
         proc_net_dev: PathBuf,
         sys_class_net: PathBuf,

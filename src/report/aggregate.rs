@@ -568,6 +568,7 @@ fn build_status_from_snapshot(
     })
 }
 
+#[cfg(test)]
 pub fn build_history(
     config: &Config,
     requested_iface: Option<&str>,

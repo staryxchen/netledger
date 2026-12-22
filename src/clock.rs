@@ -67,6 +67,7 @@ impl LinuxClock {
         }
     }
 
+    #[cfg(test)]
     pub fn with_boot_id_path(boot_id_path: PathBuf) -> Self {
         Self { boot_id_path }
     }

@@ -9,7 +9,8 @@
     )
 )]
 
-pub mod bpf_account;
+#[cfg(test)]
+pub(crate) mod bpf_account;
 #[cfg(feature = "ebpf")]
 pub mod bpf_attach;
 pub mod caps;

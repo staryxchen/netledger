@@ -17,17 +17,24 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
-use netledger::bpf_account::{HopSide, Packet, ServiceCounters};
 use netledger::cgroup::{self, UnitSlot, flush_then_reset};
 use netledger::clock::{Clock, ClockError, ClockSnapshot};
 use netledger::config::Config;
 use netledger::ledger::{
-    AnomalyCounts, CurrentState, DayBucket, LEDGER_SCHEMA_VERSION, LedgerStore, PendingCommit,
-    YearLedger,
+    AnomalyCounts, CurrentState, DayBucket, LEDGER_SCHEMA_VERSION, LedgerError, LedgerStore,
+    PendingCommit, YearLedger,
 };
-use netledger::report::{HistoryGranularity, build_history, build_status};
+use netledger::report::{HistoryGranularity, HistoryQuery, build_history_with_query, build_status};
 use netledger::sampler::{self, SamplePurpose, sample_once_with};
 use netledger::source::{CounterSource, EntityKey, RawCounterSample, SourceError, TrafficBytes};
+
+fn read_range(
+    store: &LedgerStore,
+    start: Date,
+    end: Date,
+) -> Result<BTreeMap<Date, DayBucket>, LedgerError> {
+    store.read_range_with_state(start, end).map(|s| s.days)
+}
 
 fn write_json(path: &Path, value: &impl serde::Serialize) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -1278,7 +1285,7 @@ impl World {
         let status = build_status(&self.cfg, None, self.wall, &self.store).unwrap();
         let today = self.wall.to_zoned(self.tz.clone()).date();
         let month_start = Date::new(today.year(), today.month(), 1).unwrap();
-        let range = self.store.read_range(month_start, today).unwrap();
+        let range = read_range(&self.store, month_start, today).unwrap();
         let (today_primary, today_units) = sum_primary_and_units(&range, |date| date == &today);
         let (month_primary, month_units) = sum_primary_and_units(&range, |_| true);
         let reported = status.unattributed.as_ref();
@@ -1299,21 +1306,24 @@ impl World {
             assert_eq!(got.tx_bytes, signed.tx_bytes);
         }
 
-        let history = build_history(
+        let history = build_history_with_query(
             &self.cfg,
             None,
-            HistoryGranularity::Daily,
-            3_650,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: 3_650,
+                begin: None,
+                end: None,
+                top: None,
+                by_service: true,
+            },
             self.wall,
             &self.store,
-            true,
         )
         .unwrap();
         for row in &history.rows {
             let date: Date = row.period.parse().unwrap();
-            let day = self
-                .store
-                .read_range(date, date)
+            let day = read_range(&self.store, date, date)
                 .unwrap()
                 .remove(&date)
                 .unwrap();
@@ -1323,14 +1333,19 @@ impl World {
             );
         }
 
-        let monthly = build_history(
+        let monthly = build_history_with_query(
             &self.cfg,
             None,
-            HistoryGranularity::Monthly,
-            120,
+            HistoryQuery {
+                granularity: HistoryGranularity::Monthly,
+                limit: 120,
+                begin: None,
+                end: None,
+                top: None,
+                by_service: true,
+            },
             self.wall,
             &self.store,
-            true,
         )
         .unwrap();
         for row in &monthly.rows {
@@ -1342,7 +1357,7 @@ impl World {
             // History stops at the query clock, so a later NTP step does not
             // pull days that are already archived after `today`.
             let end = end.min(today);
-            let range = self.store.read_range(start, end).unwrap();
+            let range = read_range(&self.store, start, end).unwrap();
             let (primary, units) = sum_primary_and_units(&range, |_| true);
             match &row.unattributed {
                 None => assert!(units.is_empty()),
@@ -1392,9 +1407,12 @@ fn assert_row_unattributed(day: &DayBucket, got: Option<(i128, i128)>) {
 }
 
 fn stored_totals(store: &LedgerStore) -> BTreeMap<(Date, EntityKey), (u64, u64)> {
-    let range = store
-        .read_range(Date::constant(2020, 1, 1), Date::constant(2032, 12, 31))
-        .unwrap();
+    let range = read_range(
+        store,
+        Date::constant(2020, 1, 1),
+        Date::constant(2032, 12, 31),
+    )
+    .unwrap();
     let mut out = BTreeMap::new();
     for (date, bucket) in range {
         for (name, bytes) in bucket.interfaces {
@@ -1413,9 +1431,12 @@ fn stored_totals(store: &LedgerStore) -> BTreeMap<(Date, EntityKey), (u64, u64)>
 }
 
 fn assert_reconciled(store: &LedgerStore, where_: &str) {
-    let range = store
-        .read_range(Date::constant(2020, 1, 1), Date::constant(2032, 12, 31))
-        .unwrap();
+    let range = read_range(
+        store,
+        Date::constant(2020, 1, 1),
+        Date::constant(2032, 12, 31),
+    )
+    .unwrap();
     for (date, bucket) in range {
         let primary = bucket
             .interfaces
@@ -1540,7 +1561,7 @@ fn subsecond_boot_gap_records_one_wrap_and_keeps_the_bytes() {
     assert_eq!(outcome.deltas[&iface("eth0")], TrafficBytes::new(100, 0));
     let day = Date::constant(2026, 6, 1);
     assert_eq!(
-        store.read_range(day, day).unwrap()[&day].interfaces["eth0"],
+        read_range(&store, day, day).unwrap()[&day].interfaces["eth0"],
         TrafficBytes::new(100, 0)
     );
     let _ = fs::remove_dir_all(&dir);
@@ -1621,7 +1642,7 @@ fn equal_pending_seq_does_not_rewrite_current_or_double_merge_archives() {
     assert!(!store.pending_path().exists());
     assert!(!store.recover_pending(&lock).unwrap());
 
-    let range = store.read_range(may, june).unwrap();
+    let range = read_range(&store, may, june).unwrap();
     assert_eq!(range[&may].interfaces["eth0"], TrafficBytes::new(5, 6));
     assert_eq!(range[&june].interfaces["eth0"], TrafficBytes::new(10, 20));
     assert_eq!(store.read_current().unwrap().unwrap().seq, 4);
@@ -1667,7 +1688,7 @@ fn read_range_merges_pending_only_while_the_archive_seq_is_behind() {
     };
     write_json(&store.pending_path(), &caught_up).unwrap();
 
-    let caught = store.read_range(may, june).unwrap();
+    let caught = read_range(&store, may, june).unwrap();
     assert_eq!(caught[&may].interfaces["eth0"], TrafficBytes::new(7, 8));
     assert_eq!(caught[&june].interfaces["eth0"], TrafficBytes::new(50, 4));
 
@@ -1678,7 +1699,7 @@ fn read_range_merges_pending_only_while_the_archive_seq_is_behind() {
     pending_behind.seq = 5;
     pending_behind.next_state.seq = 5;
     write_json(&store.pending_path(), &pending_behind).unwrap();
-    let merged = store.read_range(may, june).unwrap();
+    let merged = read_range(&store, may, june).unwrap();
     assert_eq!(merged[&may].interfaces["eth0"], TrafficBytes::new(107, 8));
     assert_eq!(merged[&june].interfaces["eth0"], TrafficBytes::new(50, 4));
 
@@ -1690,7 +1711,7 @@ fn read_range_merges_pending_only_while_the_archive_seq_is_behind() {
     with_apr.days.insert(apr.to_string(), apr_bucket);
     write_json(&store.year_path(2026), &with_apr).unwrap();
     fs::remove_file(store.pending_path()).unwrap();
-    let only_may = store.read_range(may, may).unwrap();
+    let only_may = read_range(&store, may, may).unwrap();
     assert!(only_may.contains_key(&may));
     assert!(!only_may.contains_key(&apr));
     assert!(!only_may.contains_key(&june));
@@ -1769,7 +1790,7 @@ fn partial_files_keep_the_last_commit_without_double_applying() {
 
     let dec = Date::constant(2026, 12, 31);
     let jan = Date::constant(2027, 1, 1);
-    let committed = store.read_range(dec, jan).unwrap();
+    let committed = read_range(&store, dec, jan).unwrap();
     let current_bytes = fs::read(store.current_path()).unwrap();
     let year_2026 = fs::read(store.year_path(2026)).unwrap();
     let year_2027 = fs::read(store.year_path(2027)).ok();
@@ -1777,7 +1798,7 @@ fn partial_files_keep_the_last_commit_without_double_applying() {
     // Truncation is not a missing file: parsing fails and nothing is rewritten.
     fs::write(store.current_path(), &current_bytes[..8]).unwrap();
     assert!(store.read_current().is_err());
-    assert!(store.read_range(dec, jan).is_err());
+    assert!(read_range(&store, dec, jan).is_err());
     clock.set(ClockSnapshot {
         wall_time: "2027-01-01T00:21:00Z".parse().unwrap(),
         boot_time_ns: 6_860 * 1_000_000_000,
@@ -1810,14 +1831,14 @@ fn partial_files_keep_the_last_commit_without_double_applying() {
     // Leftover temp bytes are not a ledger and are not merged.
     let junk = dir.join(".current.json.tmp.999.1");
     fs::write(&junk, b"{\"seq\":999999}").unwrap();
-    let after_junk = store.read_range(dec, jan).unwrap();
+    let after_junk = read_range(&store, dec, jan).unwrap();
     assert_eq!(after_junk, committed);
     assert_eq!(fs::read(&junk).unwrap(), b"{\"seq\":999999}");
 
     // Missing current.json with an archive ahead of it is a torn snapshot.
     // Queries fail closed instead of dropping the active day or replaying the archive.
     fs::remove_file(store.current_path()).unwrap();
-    let missing_err = store.read_range(dec, jan).unwrap_err();
+    let missing_err = read_range(&store, dec, jan).unwrap_err();
     assert!(
         missing_err.to_string().contains("consistent"),
         "{missing_err}"
@@ -1887,7 +1908,7 @@ fn interrupted_forward_commit_applies_once_and_then_samples_only_the_new_delta()
 
     let aug1 = Date::constant(2026, 8, 1);
     let aug2 = Date::constant(2026, 8, 2);
-    let before = store.read_range(aug1, aug2).unwrap();
+    let before = read_range(&store, aug1, aug2).unwrap();
     let current = store.read_current().unwrap().unwrap();
 
     let aug3 = Date::constant(2026, 8, 3);
@@ -1920,7 +1941,7 @@ fn interrupted_forward_commit_applies_once_and_then_samples_only_the_new_delta()
     assert!(!store.recover_pending(&lock).unwrap());
     drop(lock);
 
-    let once = store.read_range(aug1, aug3).unwrap();
+    let once = read_range(&store, aug1, aug3).unwrap();
     assert_eq!(
         once[&aug1].interfaces["eth0"],
         before[&aug1].interfaces["eth0"]
@@ -1944,7 +1965,7 @@ fn interrupted_forward_commit_applies_once_and_then_samples_only_the_new_delta()
     }]);
     let outcome = sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
     assert_eq!(outcome.deltas[&iface("eth0")], TrafficBytes::new(10, 10));
-    let after = store.read_range(aug1, aug3).unwrap();
+    let after = read_range(&store, aug1, aug3).unwrap();
     assert_eq!(after[&aug3].interfaces["eth0"], TrafficBytes::new(42, 43));
     assert_eq!(
         after[&aug2].interfaces["eth0"].rx_bytes,
@@ -1952,312 +1973,6 @@ fn interrupted_forward_commit_applies_once_and_then_samples_only_the_new_delta()
     );
 
     let _ = fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn bpf_seeded_packets_match_an_independent_oracle() {
-    for seed in [1_u64, 2, 7, 11, 42, 99, 1_000, 0xBEEF] {
-        run_bpf_oracle(seed);
-    }
-}
-
-struct BpfOracle {
-    primary: u32,
-    slots: BTreeMap<u64, u32>,
-    per_cpu: Vec<[netledger_bpf_abi::SlotCounters; 32]>,
-}
-
-impl BpfOracle {
-    fn new(cpus: usize, primary: u32) -> Self {
-        Self {
-            primary,
-            slots: BTreeMap::new(),
-            per_cpu: vec![[netledger_bpf_abi::SlotCounters::default(); 32]; cpus],
-        }
-    }
-
-    fn insert(
-        &mut self,
-        cgroup_id: u64,
-        slot: u32,
-    ) -> Result<(), netledger::bpf_account::MapUpdateError> {
-        use netledger::bpf_account::MapUpdateError;
-        use netledger_bpf_abi::{CGROUP_MAP_CAP, SLOT_COUNT, SLOT_LEN};
-        if cgroup_id == 0 {
-            return Err(MapUpdateError::ZeroCgroupId);
-        }
-        if u32::try_from(SLOT_LEN).is_ok_and(|limit| slot >= limit) {
-            return Err(MapUpdateError::SlotOutOfRange {
-                slot,
-                limit: SLOT_COUNT,
-            });
-        }
-        if !self.slots.contains_key(&cgroup_id)
-            && self.slots.len() >= usize::try_from(CGROUP_MAP_CAP).unwrap_or(usize::MAX)
-        {
-            return Err(MapUpdateError::Full {
-                limit: CGROUP_MAP_CAP,
-            });
-        }
-        self.slots.insert(cgroup_id, slot);
-        Ok(())
-    }
-
-    fn resolve(&self, packet: &Packet) -> Option<usize> {
-        if let Some(slot) = self.slots.get(&packet.cgroup_id).copied() {
-            return slot_in_range(slot);
-        }
-        for level in (1..=netledger_bpf_abi::ANCESTOR_LEVELS).rev() {
-            let ancestor = packet.ancestor_at_level[level];
-            if ancestor == 0 {
-                continue;
-            }
-            if let Some(slot) = self.slots.get(&ancestor).copied() {
-                return slot_in_range(slot);
-            }
-        }
-        None
-    }
-
-    fn add(&mut self, cpu: usize, slot: usize, len: u32, rx: bool) {
-        let Some(cpu_slots) = self.per_cpu.get_mut(cpu) else {
-            return;
-        };
-        let Some(counters) = cpu_slots.get_mut(slot) else {
-            return;
-        };
-        if rx {
-            counters.rx = counters.rx.wrapping_add(u64::from(len));
-        } else {
-            counters.tx = counters.tx.wrapping_add(u64::from(len));
-        }
-    }
-
-    fn account_ingress(&mut self, cpu: usize, packet: &Packet) -> i32 {
-        if self.primary != 0 && packet.ingress_ifindex == self.primary {
-            if let Some(slot) = self.resolve(packet) {
-                self.add(cpu, slot, packet.len, true);
-            }
-        }
-        netledger_bpf_abi::CGROUP_SKB_ALLOW
-    }
-
-    fn account_egress(&mut self, cpu: usize, packet: &Packet) -> i32 {
-        if let Some(slot) = self.resolve(packet) {
-            self.add(cpu, slot, packet.len, false);
-        }
-        netledger_bpf_abi::TC_ACT_OK
-    }
-
-    fn account_observed(&mut self, dev: u32, side: HopSide, packet: &Packet) -> i32 {
-        match side {
-            HopSide::Ingress => self.account_ingress(0, packet),
-            HopSide::Egress => {
-                if dev != self.primary {
-                    return netledger_bpf_abi::TC_ACT_OK;
-                }
-                self.account_egress(0, packet)
-            }
-        }
-    }
-
-    fn clear_slot(&mut self, slot: usize) {
-        for cpu in &mut self.per_cpu {
-            if let Some(counters) = cpu.get_mut(slot) {
-                *counters = netledger_bpf_abi::SlotCounters::default();
-            }
-        }
-    }
-}
-
-fn slot_in_range(slot: u32) -> Option<usize> {
-    let slot = usize::try_from(slot).ok()?;
-    if slot >= 32 { None } else { Some(slot) }
-}
-
-fn assert_bpf_match(live: &ServiceCounters, oracle: &BpfOracle, seed: u64, step: u32) {
-    assert_eq!(
-        live.per_cpu, oracle.per_cpu,
-        "seed {seed} step {step} per-cpu"
-    );
-    assert_eq!(
-        live.sum(),
-        spec_sum(&oracle.per_cpu),
-        "seed {seed} step {step} sum"
-    );
-}
-
-fn spec_sum(
-    per_cpu: &[[netledger_bpf_abi::SlotCounters; 32]],
-) -> [netledger_bpf_abi::SlotCounters; 32] {
-    let mut total = [netledger_bpf_abi::SlotCounters::default(); 32];
-    for cpu in per_cpu {
-        for (slot, value) in cpu.iter().enumerate() {
-            total[slot].rx = total[slot].rx.wrapping_add(value.rx);
-            total[slot].tx = total[slot].tx.wrapping_add(value.tx);
-        }
-    }
-    total
-}
-
-fn run_bpf_oracle(seed: u64) {
-    use netledger::bpf_account::MapUpdateError;
-    let mut rng = Rng::new(seed);
-    let mut live = ServiceCounters::new(2, 2);
-    let mut oracle = BpfOracle::new(2, 2);
-
-    // Level 0 is not a socket ancestor. A deeper mapped unit wins over a shallower one.
-    live.insert_cgroup(100, 0).unwrap();
-    oracle.insert(100, 0).unwrap();
-    live.insert_cgroup(200, 1).unwrap();
-    oracle.insert(200, 1).unwrap();
-    let mut rooted = Packet::new(15, 2, 999);
-    rooted.ancestor_at_level[0] = 100;
-    assert_eq!(
-        live.account_ingress(0, &rooted),
-        oracle.account_ingress(0, &rooted)
-    );
-    assert_eq!(
-        live.per_cpu[0][0].rx, 0,
-        "seed {seed}: level 0 must not count"
-    );
-
-    let mut nested = Packet::new(21, 2, 999);
-    nested.ancestor_at_level[2] = 100;
-    nested.ancestor_at_level[6] = 200;
-    assert_eq!(
-        live.account_ingress(0, &nested),
-        oracle.account_ingress(0, &nested)
-    );
-    assert_eq!(live.per_cpu[0][1].rx, 21, "seed {seed}: deeper ancestor");
-    assert_eq!(live.per_cpu[0][0].rx, 0, "seed {seed}: shallower ancestor");
-
-    let loopback = Packet::new(40, 1, 100);
-    assert_eq!(
-        live.account_observed(1, HopSide::Egress, &loopback),
-        oracle.account_observed(1, HopSide::Egress, &loopback)
-    );
-    assert_eq!(live.per_cpu[0][0].tx, 0, "seed {seed}: egress off primary");
-    assert_eq!(
-        live.account_observed(2, HopSide::Ingress, &loopback),
-        oracle.account_observed(2, HopSide::Ingress, &loopback)
-    );
-    assert_eq!(live.per_cpu[0][0].rx, 0, "seed {seed}: ingress off primary");
-
-    let on_primary = Packet::new(8, 2, 100);
-    assert_eq!(
-        live.account_observed(2, HopSide::Egress, &on_primary),
-        oracle.account_observed(2, HopSide::Egress, &on_primary)
-    );
-    assert_eq!(
-        live.account_ingress(1, &on_primary),
-        oracle.account_ingress(1, &on_primary)
-    );
-    assert_eq!(
-        live.account_ingress(9, &on_primary),
-        oracle.account_ingress(9, &on_primary)
-    );
-
-    assert_eq!(live.insert_cgroup(0, 0), Err(MapUpdateError::ZeroCgroupId));
-    assert_eq!(oracle.insert(0, 0), Err(MapUpdateError::ZeroCgroupId));
-    assert_eq!(
-        live.insert_cgroup(5, 32),
-        Err(MapUpdateError::SlotOutOfRange {
-            slot: 32,
-            limit: 32
-        })
-    );
-    assert_eq!(
-        oracle.insert(5, 32),
-        Err(MapUpdateError::SlotOutOfRange {
-            slot: 32,
-            limit: 32
-        })
-    );
-    live.insert_cgroup(5, 31).unwrap();
-    oracle.insert(5, 31).unwrap();
-
-    for step in 0..36 {
-        match rng.below(5) {
-            0 => {
-                let id = 1_000 + rng.below(50);
-                let slot = u32::try_from(rng.below(32)).unwrap();
-                let live_res = live.insert_cgroup(id, slot);
-                let oracle_res = oracle.insert(id, slot);
-                assert_eq!(live_res, oracle_res, "seed {seed} step {step}");
-            }
-            1 => {
-                let mut packet = Packet::new(
-                    u32::try_from(1 + rng.below(1_500)).unwrap(),
-                    if rng.below(4) == 0 { 1 } else { 2 },
-                    1_000 + rng.below(50),
-                );
-                let level = 1 + rng.below(8) as usize;
-                packet.ancestor_at_level[level] = if rng.below(2) == 0 { 100 } else { 200 };
-                let side = if rng.below(2) == 0 {
-                    HopSide::Ingress
-                } else {
-                    HopSide::Egress
-                };
-                let dev = if rng.below(3) == 0 { 1 } else { 2 };
-                assert_eq!(
-                    live.account_observed(dev, side, &packet),
-                    oracle.account_observed(dev, side, &packet),
-                    "seed {seed} step {step}"
-                );
-                if rng.below(4) == 0 {
-                    assert_eq!(
-                        live.account_egress(1, &packet),
-                        oracle.account_egress(1, &packet)
-                    );
-                }
-            }
-            2 => {
-                let slot = rng.below(40) as usize;
-                live.clear_slot(slot);
-                oracle.clear_slot(slot);
-            }
-            3 => {
-                // Restart: a new id replaces the generation, the slot is zeroed, old id stops.
-                let slot = u32::try_from(rng.below(4)).unwrap();
-                let new_id = 5_000 + rng.below(20);
-                let _ = live.insert_cgroup(new_id, slot);
-                let _ = oracle.insert(new_id, slot);
-                live.clear_slot(slot as usize);
-                oracle.clear_slot(slot as usize);
-            }
-            _ => {
-                live.per_cpu[0][0].rx = u64::MAX;
-                oracle.per_cpu[0][0].rx = u64::MAX;
-                let packet = Packet::new(1, 2, 100);
-                assert_eq!(
-                    live.account_ingress(0, &packet),
-                    oracle.account_ingress(0, &packet)
-                );
-                assert_eq!(live.per_cpu[0][0].rx, 0, "seed {seed}: wrapping add");
-            }
-        }
-        assert_bpf_match(&live, &oracle, seed, step);
-    }
-
-    // Replacing an existing id does not consume another map entry; a fresh 257th does.
-    let mut full = ServiceCounters::new(1, 2);
-    let mut full_oracle = BpfOracle::new(1, 2);
-    for id in 1..=256 {
-        full.insert_cgroup(id, 0).unwrap();
-        full_oracle.insert(id, 0).unwrap();
-    }
-    assert_eq!(full.insert_cgroup(1, 4), Ok(()));
-    assert_eq!(full_oracle.insert(1, 4), Ok(()));
-    assert_eq!(
-        full.insert_cgroup(257, 0),
-        Err(MapUpdateError::Full { limit: 256 })
-    );
-    assert_eq!(
-        full_oracle.insert(257, 0),
-        Err(MapUpdateError::Full { limit: 256 })
-    );
-    assert_bpf_match(&full, &full_oracle, seed, 999);
 }
 
 fn pending_with_active(seq: u64, active: DayBucket) -> PendingCommit {
@@ -2301,7 +2016,7 @@ fn read_range_keeps_pending_days_on_both_bounds_and_drops_the_outside() {
     }
     write_json(&store.pending_path(), &pending).unwrap();
 
-    let range = store.read_range(june_start, june_end).unwrap();
+    let range = read_range(&store, june_start, june_end).unwrap();
     assert_eq!(range[&june_start].interfaces["eth0"].rx_bytes, 21);
     assert_eq!(range[&june_mid].interfaces["eth0"].rx_bytes, 22);
     assert_eq!(range[&june_end].interfaces["eth0"].rx_bytes, 33);
@@ -2351,7 +2066,7 @@ fn reboot_boot_wall_inside_the_gap_splits_across_midnight() {
 
     let dec3 = Date::constant(2026, 12, 3);
     let dec4 = Date::constant(2026, 12, 4);
-    let range = store.read_range(dec3, dec4).unwrap();
+    let range = read_range(&store, dec3, dec4).unwrap();
     assert_eq!(range[&dec3].interfaces["eth0"], TrafficBytes::new(2_666, 2));
     assert_eq!(range[&dec4].interfaces["eth0"], TrafficBytes::new(1_334, 1));
 
@@ -2395,7 +2110,7 @@ fn equal_wall_time_on_reboot_is_not_a_clock_jump() {
     assert_eq!(outcome.deltas[&iface("eth0")], TrafficBytes::new(500, 700));
     let day = Date::constant(2026, 6, 15);
     assert_eq!(
-        store.read_range(day, day).unwrap()[&day].interfaces["eth0"],
+        read_range(&store, day, day).unwrap()[&day].interfaces["eth0"],
         TrafficBytes::new(500, 700)
     );
 

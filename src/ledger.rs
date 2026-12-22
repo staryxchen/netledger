@@ -19,6 +19,7 @@ const PENDING_FILE_NAME: &str = "pending.json";
 const MAX_READ_SNAPSHOT_ATTEMPTS: usize = 8;
 
 const LOCK_EX: std::ffi::c_int = 2;
+#[cfg(test)]
 const LOCK_NB: std::ffi::c_int = 4;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -258,10 +259,6 @@ impl LedgerStore {
         }
     }
 
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
     pub fn current_path(&self) -> PathBuf {
         self.data_dir.join(CURRENT_FILE_NAME)
     }
@@ -297,6 +294,7 @@ impl LedgerStore {
         }
     }
 
+    #[cfg(test)]
     pub fn try_lock_exclusive(&self) -> Result<Option<FileLock>, LedgerError> {
         let file = self.open_lock_file()?;
         // SAFETY: `file` owns a valid open file descriptor.
@@ -523,6 +521,7 @@ impl LedgerStore {
     /// Lock-free read-only query merging archived yearly ledgers and `current.json` (plus any
     /// in-flight `pending.json`). Brackets archive reads with state checks and retries if a
     /// concurrent writer rotated files mid-read so no day can disappear from the snapshot.
+    #[cfg(test)]
     pub fn read_range(
         &self,
         start: Date,

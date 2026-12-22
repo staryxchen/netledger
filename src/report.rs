@@ -6,13 +6,15 @@
 mod aggregate;
 mod format;
 
+#[cfg(test)]
+pub use aggregate::build_history;
 pub use aggregate::{
     AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport, ByteCount,
     DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface, HistoryGranularity, HistoryQuery,
     HistoryReport, HistoryRow, HistoryServiceRow, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS,
     MonthStatus, REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS, ServiceStatusRow,
     SignedByteCount, StatusReport, UnattributedStatus, build_all_history_with_query,
-    build_all_status, build_history, build_history_with_query, build_status, resolve_interface,
+    build_all_status, build_history_with_query, build_status, resolve_interface,
 };
 pub use format::{format_local_minute, format_stale_age};
 

@@ -22,6 +22,7 @@ const ANCESTOR_BOUND: u32 = 8;
 pub const ANCESTOR_LEVELS: usize = ANCESTOR_BOUND as usize;
 pub const ANCESTOR_WALK_LIMIT: u32 = ANCESTOR_BOUND;
 
+/// BPF helper IDs used by userspace test assertions to verify allowed vs. forbidden cgroup helpers.
 pub const HELPER_SKB_CGROUP_ID: u32 = 79;
 pub const HELPER_GET_CURRENT_CGROUP_ID: u32 = 80;
 pub const HELPER_SKB_ANCESTOR_CGROUP_ID: u32 = 83;

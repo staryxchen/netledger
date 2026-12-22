@@ -42,8 +42,14 @@ pub enum CgroupError {
     InvalidPath(String),
     InvalidUnit(String),
     DuplicateUnit(String),
-    TooManyUnits { found: usize, limit: usize },
-    SearchLimit { limit: usize },
+    TooManyUnits {
+        found: usize,
+        limit: usize,
+    },
+    #[cfg(test)]
+    SearchLimit {
+        limit: usize,
+    },
     InvalidSlot(String),
     Reconcile(String),
 }
@@ -61,6 +67,7 @@ impl fmt::Display for CgroupError {
                     "at most {limit} systemd units are supported, found {found}"
                 )
             }
+            #[cfg(test)]
             Self::SearchLimit { limit } => {
                 write!(f, "cgroup search exceeded {limit} directories")
             }
@@ -174,11 +181,13 @@ pub trait CgroupTree {
 
 /// In-memory cgroup tree. Inserts store an explicit id; parent directories are implied by prefixes
 /// so tests can describe leaves without inventing ids for every ancestor.
+#[cfg(test)]
 #[derive(Debug, Clone, Default)]
 pub struct MemoryCgroupTree {
     nodes: BTreeMap<String, u64>,
 }
 
+#[cfg(test)]
 impl MemoryCgroupTree {
     pub fn insert(&mut self, path: &str, cgroup_id: u64) -> Result<(), CgroupError> {
         if cgroup_id == 0 {
@@ -198,6 +207,7 @@ impl MemoryCgroupTree {
     }
 }
 
+#[cfg(test)]
 impl CgroupTree for MemoryCgroupTree {
     fn cgroup_id(&self, rel_path: &str) -> Option<u64> {
         self.nodes.get(rel_path).copied()
@@ -229,6 +239,7 @@ impl CgroupTree for MemoryCgroupTree {
     }
 }
 
+#[cfg(test)]
 fn suffix_after<'a>(key: &'a str, parent: &str) -> Option<&'a str> {
     if parent.is_empty() {
         return Some(key);
@@ -415,6 +426,7 @@ pub fn system_unit_rel_path(unit: &str) -> Result<String, CgroupError> {
 /// `d`, the search finishes that depth and does not enqueue depth `d + 1`. Child enumeration
 /// stops once `visited + queued` would pass the node budget, so a wide deeper level cannot
 /// discard a shallower match.
+#[cfg(test)]
 pub fn resolve_system_unit(
     tree: &dyn CgroupTree,
     unit: &str,
