@@ -855,6 +855,15 @@ pub fn unattributed(
     primary: TrafficBytes,
     units: &[TrafficBytes],
 ) -> Result<SignedTraffic, CgroupError> {
+    unattributed_iter(primary, units.iter().copied())
+}
+
+/// Iterator-based version of [`unattributed`]: `unattributed = primary - Σ units`, per direction.
+/// The difference keeps its sign.
+pub fn unattributed_iter(
+    primary: TrafficBytes,
+    units: impl IntoIterator<Item = TrafficBytes>,
+) -> Result<SignedTraffic, CgroupError> {
     let mut rx_sum: i128 = 0;
     let mut tx_sum: i128 = 0;
     for unit in units {
@@ -1632,6 +1641,46 @@ mod tests {
         assert!(json.get("unattributed").is_none());
         assert!(json["services"].get("unattributed").is_none());
         assert_eq!(json["services"]["app.service"]["rx_bytes"], 80);
+    }
+
+    #[test]
+    fn unattributed_iter_matches_slice_across_empty_signed_and_u64_max_inputs() {
+        let cases: Vec<(TrafficBytes, Vec<TrafficBytes>)> = vec![
+            (TrafficBytes::new(3, 4), vec![]),
+            (
+                TrafficBytes::new(1_000, 500),
+                vec![TrafficBytes::new(200, 50), TrafficBytes::new(50, 25)],
+            ),
+            (TrafficBytes::new(100, 10), vec![TrafficBytes::new(40, 50)]),
+            (
+                TrafficBytes::new(100, 40),
+                vec![TrafficBytes::new(80, 70), TrafficBytes::new(50, 5)],
+            ),
+            (
+                TrafficBytes::new(u64::MAX, 0),
+                vec![
+                    TrafficBytes::new(u64::MAX, u64::MAX),
+                    TrafficBytes::new(u64::MAX, 1),
+                ],
+            ),
+        ];
+
+        for (primary, units) in cases {
+            let from_slice = unattributed(primary, &units).unwrap();
+            let from_iter = unattributed_iter(primary, units.iter().copied()).unwrap();
+            assert_eq!(from_iter, from_slice);
+        }
+
+        let large = unattributed_iter(
+            TrafficBytes::new(u64::MAX, 0),
+            [
+                TrafficBytes::new(u64::MAX, u64::MAX),
+                TrafficBytes::new(u64::MAX, 1),
+            ],
+        )
+        .unwrap();
+        assert_eq!(large.rx_bytes, -i128::from(u64::MAX));
+        assert_eq!(large.tx_bytes, -i128::from(u64::MAX) - 1);
     }
 
     #[test]

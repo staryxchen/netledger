@@ -882,4 +882,176 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn service_aggregation_deduplicates_configured_units_and_preserves_unconfigured_order() {
+        let dir = temp_dir("dup-configured-order");
+        let mut cfg = enabled_config(&dir);
+        cfg.services.units = vec![
+            "zebra.service".to_string(),
+            "alpha.service".to_string(),
+            "zebra.service".to_string(),
+            "alpha.service".to_string(),
+        ];
+
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let dec1 = Date::constant(2026, 12, 1);
+        let dec4 = Date::constant(2026, 12, 4);
+
+        let mut earlier = DayBucket::new(dec1);
+        earlier.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 500),
+        );
+        earlier.add_traffic(
+            &EntityKey::Service("alpha.service".to_string()),
+            TrafficBytes::new(100, 20),
+        );
+        earlier.add_traffic(
+            &EntityKey::Service("month-only-a.service".to_string()),
+            TrafficBytes::new(300, 40),
+        );
+        earlier.add_traffic(
+            &EntityKey::Service("today-and-month.service".to_string()),
+            TrafficBytes::new(50, 10),
+        );
+
+        let mut active = DayBucket::new(dec4);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(2_000, 1_000),
+        );
+        active.add_traffic(
+            &EntityKey::Service("zebra.service".to_string()),
+            TrafficBytes::new(400, 100),
+        );
+        active.add_traffic(
+            &EntityKey::Service("today-only-z.service".to_string()),
+            TrafficBytes::new(250, 50),
+        );
+        active.add_traffic(
+            &EntityKey::Service("today-and-month.service".to_string()),
+            TrafficBytes::new(150, 25),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.active_day = Some(active);
+        store
+            .commit(&lock, &BTreeMap::from([(dec1, earlier)]), &state)
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+
+        // Status: deduplicated configured units first, then sorted unconfigured today_services,
+        // then sorted unconfigured month_services not present in today_services.
+        let status = build_status(&cfg, None, now, &store).unwrap();
+        let status_units: Vec<&str> = status
+            .services
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|row| row.unit.as_str())
+            .collect();
+        assert_eq!(
+            status_units,
+            vec![
+                "zebra.service",
+                "alpha.service",
+                "today-and-month.service",
+                "today-only-z.service",
+                "month-only-a.service",
+            ]
+        );
+        let status_rows = status.services.as_ref().unwrap();
+        assert_eq!(status_rows[0].today.as_ref().unwrap().rx_bytes, 400);
+        assert_eq!(status_rows[0].month.as_ref().unwrap().rx_bytes, 400);
+        assert_eq!(status_rows[1].today.as_ref().unwrap().rx_bytes, 0);
+        assert_eq!(status_rows[1].month.as_ref().unwrap().rx_bytes, 100);
+        assert_eq!(status_rows[2].today.as_ref().unwrap().rx_bytes, 150);
+        assert_eq!(status_rows[2].month.as_ref().unwrap().rx_bytes, 200);
+        assert_eq!(status_rows[3].today.as_ref().unwrap().rx_bytes, 250);
+        assert_eq!(status_rows[3].month.as_ref().unwrap().rx_bytes, 250);
+        assert!(status_rows[4].today.is_none());
+        assert_eq!(status_rows[4].month.as_ref().unwrap().rx_bytes, 300);
+
+        let unattr = status.unattributed.unwrap();
+        assert_eq!(unattr.today.unwrap().rx_bytes, 1_200);
+        assert_eq!(unattr.today.unwrap().tx_bytes, 825);
+        assert_eq!(unattr.month.unwrap().rx_bytes, 1_750);
+        assert_eq!(unattr.month.unwrap().tx_bytes, 1_255);
+
+        // Daily history: configured order first (deduplicated), then sorted unconfigured per day.
+        let daily =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, true).unwrap();
+        assert_eq!(daily.rows.len(), 2);
+        let dec1_units: Vec<&str> = daily.rows[0]
+            .services
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|row| row.unit.as_str())
+            .collect();
+        assert_eq!(
+            dec1_units,
+            vec![
+                "zebra.service",
+                "alpha.service",
+                "month-only-a.service",
+                "today-and-month.service",
+            ]
+        );
+        let dec4_units: Vec<&str> = daily.rows[1]
+            .services
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|row| row.unit.as_str())
+            .collect();
+        assert_eq!(
+            dec4_units,
+            vec![
+                "zebra.service",
+                "alpha.service",
+                "today-and-month.service",
+                "today-only-z.service",
+            ]
+        );
+
+        // Monthly history: configured order first (deduplicated), then all unconfigured sorted.
+        let monthly = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Monthly,
+            1,
+            now,
+            &store,
+            true,
+        )
+        .unwrap();
+        assert_eq!(monthly.rows.len(), 1);
+        let month_units: Vec<&str> = monthly.rows[0]
+            .services
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|row| row.unit.as_str())
+            .collect();
+        assert_eq!(
+            month_units,
+            vec![
+                "zebra.service",
+                "alpha.service",
+                "month-only-a.service",
+                "today-and-month.service",
+                "today-only-z.service",
+            ]
+        );
+        assert_eq!(monthly.rows[0].unattributed.unwrap().rx_bytes, 1_750);
+        assert_eq!(monthly.rows[0].unattributed.unwrap().tx_bytes, 1_255);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

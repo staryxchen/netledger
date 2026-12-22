@@ -333,7 +333,11 @@ pub fn build_history(
     }
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz).date();
-    let configured = config.services.units.as_slice();
+    let configured = if by_service {
+        ConfiguredUnits::new(&config.services.units)
+    } else {
+        ConfiguredUnits::new(&[])
+    };
 
     let rows = match granularity {
         HistoryGranularity::Daily => {
@@ -352,7 +356,7 @@ pub fn build_history(
                 let iface_bytes = bucket.interfaces.get(&iface).copied();
                 let breakdown = if by_service {
                     history_breakdown(
-                        configured,
+                        &configured,
                         iface_bytes.unwrap_or(TrafficBytes::ZERO),
                         &bucket.services,
                     )?
@@ -396,7 +400,11 @@ pub fn build_history(
                     let bytes = by_month.get(&(year, month)).copied().unwrap_or_default();
                     let services = by_month_services.get(&(year, month));
                     let breakdown = if by_service {
-                        history_breakdown(configured, bytes, services.unwrap_or(&BTreeMap::new()))?
+                        if let Some(services) = services {
+                            history_breakdown(&configured, bytes, services)?
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     };
@@ -439,24 +447,31 @@ fn service_view(config: &Config, iface: &str) -> bool {
 
 fn add_service_map(dst: &mut BTreeMap<String, TrafficBytes>, src: &BTreeMap<String, TrafficBytes>) {
     for (unit, bytes) in src {
-        dst.entry(unit.clone()).or_default().add_assign(*bytes);
+        if let Some(existing) = dst.get_mut(unit.as_str()) {
+            existing.add_assign(*bytes);
+        } else {
+            dst.insert(unit.clone(), *bytes);
+        }
     }
 }
 
-fn ordered_units(configured: &[String], services: &BTreeMap<String, TrafficBytes>) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for unit in configured {
-        if seen.insert(unit.clone()) {
-            out.push(unit.clone());
+struct ConfiguredUnits<'a> {
+    order: Vec<&'a str>,
+    set: BTreeSet<&'a str>,
+}
+
+impl<'a> ConfiguredUnits<'a> {
+    fn new(configured: &'a [String]) -> Self {
+        let mut order = Vec::with_capacity(configured.len());
+        let mut set = BTreeSet::new();
+        for unit in configured {
+            let name = unit.as_str();
+            if set.insert(name) {
+                order.push(name);
+            }
         }
+        Self { order, set }
     }
-    for unit in services.keys() {
-        if seen.insert(unit.clone()) {
-            out.push(unit.clone());
-        }
-    }
-    out
 }
 
 fn signed_bytes(traffic: SignedTraffic) -> Result<SignedByteCount, ReportError> {
@@ -478,9 +493,8 @@ fn reconcile(
     if services.is_empty() {
         return Ok(None);
     }
-    let values: Vec<TrafficBytes> = services.values().copied().collect();
-    let signed =
-        cgroup::unattributed(primary, &values).map_err(|err| ReportError::new(err.to_string()))?;
+    let signed = cgroup::unattributed_iter(primary, services.values().copied())
+        .map_err(|err| ReportError::new(err.to_string()))?;
     Ok(Some(signed_bytes(signed)?))
 }
 
@@ -490,25 +504,33 @@ struct HistoryBreakdown {
 }
 
 fn history_breakdown(
-    configured: &[String],
+    configured: &ConfiguredUnits<'_>,
     primary: TrafficBytes,
     services: &BTreeMap<String, TrafficBytes>,
 ) -> Result<Option<HistoryBreakdown>, ReportError> {
     let Some(unattributed) = reconcile(primary, services)? else {
         return Ok(None);
     };
-    let rows = ordered_units(configured, services)
-        .into_iter()
-        .map(|unit| {
-            let bytes = services.get(&unit).copied().unwrap_or_default();
-            HistoryServiceRow {
-                unit,
+    let mut rows = Vec::with_capacity(configured.order.len().max(services.len()));
+    for &unit in &configured.order {
+        let bytes = services.get(unit).copied().unwrap_or_default();
+        rows.push(HistoryServiceRow {
+            unit: unit.to_string(),
+            rx_bytes: bytes.rx_bytes,
+            tx_bytes: bytes.tx_bytes,
+            total_bytes: bytes.total(),
+        });
+    }
+    for (unit, bytes) in services {
+        if !configured.set.contains(unit.as_str()) {
+            rows.push(HistoryServiceRow {
+                unit: unit.clone(),
                 rx_bytes: bytes.rx_bytes,
                 tx_bytes: bytes.tx_bytes,
                 total_bytes: bytes.total(),
-            }
-        })
-        .collect();
+            });
+        }
+    }
     Ok(Some(HistoryBreakdown { rows, unattributed }))
 }
 
@@ -543,30 +565,41 @@ fn status_service_fields(
     if today.is_none() && month.is_none() {
         return Ok((None, None));
     }
-    let mut names = ordered_units(configured, &BTreeMap::new());
-    let mut seen: BTreeSet<String> = names.iter().cloned().collect();
-    for map in [today_services, month_services] {
-        if map.is_empty() {
-            continue;
-        }
-        for unit in ordered_units(configured, map) {
-            if seen.insert(unit.clone()) {
-                names.push(unit);
-            }
+    let configured_units = ConfiguredUnits::new(configured);
+    let mut rows = Vec::with_capacity(
+        configured_units
+            .order
+            .len()
+            .max(today_services.len())
+            .max(month_services.len()),
+    );
+    for &unit in &configured_units.order {
+        rows.push(ServiceStatusRow {
+            today: period_count(today.is_some(), true, today_services, unit),
+            month: period_count(month.is_some(), true, month_services, unit),
+            unit: unit.to_string(),
+        });
+    }
+    for unit in today_services.keys() {
+        let name = unit.as_str();
+        if !configured_units.set.contains(name) {
+            rows.push(ServiceStatusRow {
+                today: period_count(today.is_some(), false, today_services, name),
+                month: period_count(month.is_some(), false, month_services, name),
+                unit: unit.clone(),
+            });
         }
     }
-    let configured_set: BTreeSet<&str> = configured.iter().map(String::as_str).collect();
-    let rows = names
-        .into_iter()
-        .map(|unit| {
-            let configured_unit = configured_set.contains(unit.as_str());
-            ServiceStatusRow {
-                today: period_count(today.is_some(), configured_unit, today_services, &unit),
-                month: period_count(month.is_some(), configured_unit, month_services, &unit),
-                unit,
-            }
-        })
-        .collect();
+    for unit in month_services.keys() {
+        let name = unit.as_str();
+        if !configured_units.set.contains(name) && !today_services.contains_key(name) {
+            rows.push(ServiceStatusRow {
+                today: period_count(today.is_some(), false, today_services, name),
+                month: period_count(month.is_some(), false, month_services, name),
+                unit: unit.clone(),
+            });
+        }
+    }
     Ok((Some(rows), Some(UnattributedStatus { today, month })))
 }
 
@@ -830,5 +863,28 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&clamp_dir);
+    }
+
+    #[test]
+    fn signed_bytes_rejects_i128_overflow() {
+        let pos_err = signed_bytes(SignedTraffic {
+            rx_bytes: i128::MAX,
+            tx_bytes: 1,
+        })
+        .unwrap_err();
+        assert_eq!(
+            pos_err.to_string(),
+            "signed traffic total does not fit in i128"
+        );
+
+        let neg_err = signed_bytes(SignedTraffic {
+            rx_bytes: i128::MIN,
+            tx_bytes: -1,
+        })
+        .unwrap_err();
+        assert_eq!(
+            neg_err.to_string(),
+            "signed traffic total does not fit in i128"
+        );
     }
 }
