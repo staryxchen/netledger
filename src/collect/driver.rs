@@ -243,7 +243,15 @@ fn read_kernfs_id(path: &Path) -> Option<u64> {
     let mut mount_id = 0i32;
     // SAFETY: `c_path` is NUL-terminated and `handle` matches `struct file_handle` with
     // 4-byte alignment and 8-byte `f_handle` capacity.
-    let rc = unsafe { name_to_handle_at(AT_FDCWD, c_path.as_ptr(), &mut handle, &mut mount_id, 0) };
+    let rc = unsafe {
+        name_to_handle_at(
+            AT_FDCWD,
+            c_path.as_ptr(),
+            &raw mut handle,
+            &raw mut mount_id,
+            0,
+        )
+    };
     if rc != 0 {
         return None;
     }

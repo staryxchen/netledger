@@ -157,7 +157,7 @@ impl CapabilitySyscalls for LinuxCaps {
         ];
         // SAFETY: header and data are valid, aligned, and live for the call.
         // Version 3 takes two data records. Both are zero.
-        let rc = unsafe { capset(&mut header, data.as_mut_ptr()) };
+        let rc = unsafe { capset(&raw mut header, data.as_mut_ptr()) };
         check_capset_zero(rc, io::Error::last_os_error())
     }
 
