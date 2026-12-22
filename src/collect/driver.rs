@@ -381,7 +381,7 @@ fn load_attached(
     let hook = select_egress(false, release);
     #[cfg(feature = "ebpf")]
     {
-        let handle = crate::bpf_attach::attach(ifindex, &pairs, hook)?;
+        let handle = crate::bpf_attach::attach(ifindex, rollup.units.len(), &pairs, hook)?;
         Ok((Link::Live(handle), search_limited))
     }
     #[cfg(not(feature = "ebpf"))]
@@ -1031,11 +1031,11 @@ mod tests {
 
         let mut ops = LiveTotals::new();
         ops.totals[0] = SlotCounters { rx: 4, tx: 1 };
-        let snapshot = snapshot_from_rollup(&rollup, &ops, &[], &BTreeSet::new()).unwrap();
+        let snapshot = snapshot_from_rollup(&rollup, &[], &BTreeSet::new());
         assert_eq!(snapshot.observed.len(), 1);
         assert_eq!(snapshot.observed[0].state.unit, "edge-proxy.service");
         assert_eq!(snapshot.observed[0].state.generation_id, 10);
-        assert_eq!(snapshot.observed[0].state.rx_bytes, 4);
+        assert_eq!(snapshot.observed[0].state.rx_bytes, 0);
         assert_eq!(
             calls.get(),
             walked,
@@ -1107,6 +1107,8 @@ mod tests {
         assert_eq!(calls.get(), walked, "a prepared rollup is not walked again");
         assert_eq!(tracked.len(), 1);
         assert_eq!(tracked[0].state.unit, "edge-proxy.service");
+        assert_eq!(tracked[0].state.rx_bytes, 4);
+        assert_eq!(tracked[0].state.tx_bytes, 1);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(
             cgroup_watch_paths(None),

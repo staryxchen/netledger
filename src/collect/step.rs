@@ -200,18 +200,25 @@ pub(crate) fn format_error_chain(err: &dyn std::error::Error) -> String {
     message
 }
 
+pub(super) fn should_flush(
+    attached: bool,
+    tracked: &[Tracked],
+    wake: CollectWake,
+    observed: &[Tracked],
+) -> bool {
+    match wake {
+        CollectWake::Tick | CollectWake::Sigterm => true,
+        CollectWake::Rescan => attached && generations_changed(tracked, observed),
+    }
+}
+
 pub fn plan(
     attached: bool,
     tracked: &[Tracked],
     wake: CollectWake,
     observed: &[Tracked],
 ) -> Result<Step, CollectError> {
-    let changed = generations_changed(tracked, observed);
-    let flush = match wake {
-        CollectWake::Tick | CollectWake::Sigterm => true,
-        CollectWake::Rescan => attached && changed,
-    };
-    if !flush {
+    if !should_flush(attached, tracked, wake, observed) {
         return Ok(Step {
             flush: false,
             service_samples: Vec::new(),
@@ -588,5 +595,54 @@ mod tests {
         assert_eq!(step.service_samples[0].rx_bytes, 10);
         assert_eq!(step.service_samples[0].tx_bytes, 7);
         assert_eq!(summed[0], SlotCounters { rx: 10, tx: 7 });
+    }
+
+    #[test]
+    fn should_flush_only_triggers_rescan_when_attached_and_generations_change() {
+        let tracked = vec![Tracked {
+            slot: 0,
+            state: UnitSlot {
+                unit: "edge-proxy.service".to_string(),
+                generation_id: 10,
+                rx_bytes: 0,
+                tx_bytes: 0,
+            },
+        }];
+        let unchanged = tracked.clone();
+        let restarted = vec![Tracked {
+            slot: 0,
+            state: UnitSlot {
+                unit: "edge-proxy.service".to_string(),
+                generation_id: 11,
+                rx_bytes: 0,
+                tx_bytes: 0,
+            },
+        }];
+
+        assert!(should_flush(false, &tracked, CollectWake::Tick, &unchanged));
+        assert!(should_flush(
+            false,
+            &tracked,
+            CollectWake::Sigterm,
+            &unchanged
+        ));
+        assert!(!should_flush(
+            false,
+            &tracked,
+            CollectWake::Rescan,
+            &restarted
+        ));
+        assert!(!should_flush(
+            true,
+            &tracked,
+            CollectWake::Rescan,
+            &unchanged
+        ));
+        assert!(should_flush(
+            true,
+            &tracked,
+            CollectWake::Rescan,
+            &restarted
+        ));
     }
 }
