@@ -27,5 +27,6 @@ pub mod ledger;
 pub mod live;
 pub mod report;
 pub mod sampler;
+pub(crate) mod signal_fd;
 pub mod source;
 pub mod units;
