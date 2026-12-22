@@ -2,6 +2,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use jiff::civil::Date;
+use jiff::tz::TimeZone;
 
 use crate::check::{EnvProbe, LinuxEnvProbe, run_check};
 use crate::clock::{Clock, LinuxClock};
@@ -14,9 +15,9 @@ use crate::live::{
     MAX_LIVE_INTERVAL_SECS, run_live,
 };
 use crate::report::{
-    DEFAULT_HISTORY_DAYS, HistoryGranularity, HistoryQuery, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS,
-    build_all_history_with_query, build_all_status, build_history_with_query, build_status,
-    format_local_minute, resolve_interface,
+    AllStatusReport, DEFAULT_HISTORY_DAYS, HistoryGranularity, HistoryQuery, MAX_HISTORY_DAYS,
+    MAX_HISTORY_MONTHS, ReportError, StatusReport, build_all_history_with_query, build_all_status,
+    build_history_with_query, build_status, format_local_minute, resolve_interface,
 };
 use crate::sampler::sample_once;
 use crate::source::{CounterSource, EntityKey, ProcNetDevSource};
@@ -272,6 +273,43 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
     }
 }
 
+const OPT_CONFIG: u32 = 1 << 0;
+const OPT_INTERFACE: u32 = 1 << 1;
+const OPT_TIMEZONE: u32 = 1 << 2;
+const OPT_DATA_DIR: u32 = 1 << 3;
+const OPT_WRITE: u32 = 1 << 4;
+const OPT_FORCE: u32 = 1 << 5;
+const OPT_DAYS: u32 = 1 << 6;
+const OPT_MONTHS: u32 = 1 << 7;
+const OPT_ALL: u32 = 1 << 8;
+const OPT_BEGIN: u32 = 1 << 9;
+const OPT_END: u32 = 1 << 10;
+const OPT_TOP: u32 = 1 << 11;
+const OPT_INTERVAL: u32 = 1 << 12;
+const OPT_DURATION: u32 = 1 << 13;
+const OPT_COMPACT: u32 = 1 << 14;
+const OPT_BY_SERVICE: u32 = 1 << 15;
+const OPT_QUIET: u32 = 1 << 16;
+const OPT_JSON: u32 = 1 << 17;
+
+const ALLOWED_NONE: u32 = 0;
+const ALLOWED_INIT: u32 =
+    OPT_CONFIG | OPT_WRITE | OPT_FORCE | OPT_INTERFACE | OPT_TIMEZONE | OPT_DATA_DIR;
+const ALLOWED_CHECK_CONFIG: u32 = OPT_CONFIG | OPT_JSON;
+const ALLOWED_SAMPLE_OR_COLLECT: u32 = OPT_CONFIG | OPT_QUIET;
+const ALLOWED_STATUS: u32 = OPT_CONFIG | OPT_INTERFACE | OPT_ALL | OPT_COMPACT | OPT_JSON;
+const ALLOWED_HISTORY: u32 = OPT_CONFIG
+    | OPT_INTERFACE
+    | OPT_ALL
+    | OPT_DAYS
+    | OPT_MONTHS
+    | OPT_BEGIN
+    | OPT_END
+    | OPT_TOP
+    | OPT_BY_SERVICE
+    | OPT_JSON;
+const ALLOWED_LIVE: u32 = OPT_CONFIG | OPT_INTERFACE | OPT_INTERVAL | OPT_DURATION | OPT_JSON;
+
 pub fn parse_args<I, S>(args: I) -> Result<Command, String>
 where
     I: IntoIterator<Item = S>,
@@ -304,171 +342,124 @@ where
     let mut by_service = false;
     let mut help = false;
     let mut version = false;
+    let mut seen: u32 = 0;
 
     let mut i = 0;
     while i < items.len() {
         let arg = items[i].as_str();
-        match arg {
-            "-h" | "--help" => {
+        let (flag, inline) = if arg.starts_with("--") {
+            match arg.split_once('=') {
+                Some((f, v)) => (f, Some(v)),
+                None => (arg, None),
+            }
+        } else {
+            (arg, None)
+        };
+        match (flag, inline) {
+            ("-h" | "--help", None) => {
                 help = true;
                 i += 1;
             }
-            "-V" | "--version" => {
+            ("-V" | "--version", None) => {
                 version = true;
                 i += 1;
             }
-            "-c" | "--config" => {
-                let val = take_value(&items, i, arg)?;
+            ("-c" | "--config", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)?;
                 config_path = Some(PathBuf::from(val));
-                i += 2;
+                seen |= OPT_CONFIG;
             }
-            _ if arg.starts_with("--config=") => {
-                let val = take_inline_value(arg, "--config=")?;
-                config_path = Some(PathBuf::from(val));
-                i += 1;
-            }
-            "-i" | "--interface" => {
-                let val = take_value(&items, i, arg)?;
+            ("-i" | "--interface", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)?;
                 interface = Some(val.to_string());
-                i += 2;
+                seen |= OPT_INTERFACE;
             }
-            _ if arg.starts_with("--interface=") => {
-                let val = take_inline_value(arg, "--interface=")?;
-                interface = Some(val.to_string());
-                i += 1;
-            }
-            "--timezone" => {
-                let val = take_value(&items, i, arg)?;
+            ("--timezone", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)?;
                 timezone = Some(val.to_string());
-                i += 2;
+                seen |= OPT_TIMEZONE;
             }
-            _ if arg.starts_with("--timezone=") => {
-                let val = take_inline_value(arg, "--timezone=")?;
-                timezone = Some(val.to_string());
-                i += 1;
-            }
-            "--data-dir" => {
-                let val = take_value(&items, i, arg)?;
+            ("--data-dir", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)?;
                 data_dir = Some(val.to_string());
-                i += 2;
+                seen |= OPT_DATA_DIR;
             }
-            _ if arg.starts_with("--data-dir=") => {
-                let val = take_inline_value(arg, "--data-dir=")?;
-                data_dir = Some(val.to_string());
-                i += 1;
-            }
-            "--write" => {
+            ("--write", None) => {
                 write = true;
+                seen |= OPT_WRITE;
                 i += 1;
             }
-            "--force" => {
+            ("--force", None) => {
                 force = true;
+                seen |= OPT_FORCE;
                 i += 1;
             }
-            "--days" => {
-                let val = take_value(&items, i, arg)?;
+            ("--days", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)?;
                 days = Some(parse_positive_u32(val, "--days", MAX_HISTORY_DAYS)?);
-                i += 2;
+                seen |= OPT_DAYS;
             }
-            _ if arg.starts_with("--days=") => {
-                let val = take_inline_value(arg, "--days=")?;
-                days = Some(parse_positive_u32(val, "--days", MAX_HISTORY_DAYS)?);
-                i += 1;
-            }
-            "--months" => {
-                let val = take_value(&items, i, arg)?;
+            ("--months", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)?;
                 months = Some(parse_positive_u32(val, "--months", MAX_HISTORY_MONTHS)?);
-                i += 2;
+                seen |= OPT_MONTHS;
             }
-            _ if arg.starts_with("--months=") => {
-                let val = take_inline_value(arg, "--months=")?;
-                months = Some(parse_positive_u32(val, "--months", MAX_HISTORY_MONTHS)?);
-                i += 1;
-            }
-            "--all" => {
+            ("--all", None) => {
                 all = true;
+                seen |= OPT_ALL;
                 i += 1;
             }
-            "--begin" => {
-                let val = take_value(&items, i, arg)?;
+            ("--begin", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)?;
                 begin = Some(parse_date(val, "--begin")?);
-                i += 2;
+                seen |= OPT_BEGIN;
             }
-            _ if arg.starts_with("--begin=") => {
-                let val = take_inline_value(arg, "--begin=")?;
-                begin = Some(parse_date(val, "--begin")?);
-                i += 1;
-            }
-            "--end" => {
-                let val = take_value(&items, i, arg)?;
+            ("--end", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)?;
                 end = Some(parse_date(val, "--end")?);
-                i += 2;
+                seen |= OPT_END;
             }
-            _ if arg.starts_with("--end=") => {
-                let val = take_inline_value(arg, "--end=")?;
-                end = Some(parse_date(val, "--end")?);
-                i += 1;
-            }
-            "--top" => {
-                let val = take_value(&items, i, arg)?;
+            ("--top", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)?;
                 top = Some(parse_positive_u32(val, "--top", MAX_HISTORY_DAYS)?);
-                i += 2;
+                seen |= OPT_TOP;
             }
-            _ if arg.starts_with("--top=") => {
-                let val = take_inline_value(arg, "--top=")?;
-                top = Some(parse_positive_u32(val, "--top", MAX_HISTORY_DAYS)?);
-                i += 1;
-            }
-            "--interval" => {
-                let val = take_value(&items, i, arg)?;
+            ("--interval", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)?;
                 interval = Some(parse_positive_u32(
                     val,
                     "--interval",
                     MAX_LIVE_INTERVAL_SECS,
                 )?);
-                i += 2;
+                seen |= OPT_INTERVAL;
             }
-            _ if arg.starts_with("--interval=") => {
-                let val = take_inline_value(arg, "--interval=")?;
-                interval = Some(parse_positive_u32(
-                    val,
-                    "--interval",
-                    MAX_LIVE_INTERVAL_SECS,
-                )?);
-                i += 1;
-            }
-            "--duration" => {
-                let val = take_value(&items, i, arg)?;
+            ("--duration", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)?;
                 duration = Some(parse_positive_u32(
                     val,
                     "--duration",
                     MAX_LIVE_DURATION_SECS,
                 )?);
-                i += 2;
+                seen |= OPT_DURATION;
             }
-            _ if arg.starts_with("--duration=") => {
-                let val = take_inline_value(arg, "--duration=")?;
-                duration = Some(parse_positive_u32(
-                    val,
-                    "--duration",
-                    MAX_LIVE_DURATION_SECS,
-                )?);
-                i += 1;
-            }
-            "--compact" => {
+            ("--compact", None) => {
                 compact = true;
+                seen |= OPT_COMPACT;
                 i += 1;
             }
-            "--by-service" => {
+            ("--by-service", None) => {
                 by_service = true;
+                seen |= OPT_BY_SERVICE;
                 i += 1;
             }
-            "--quiet" => {
+            ("--quiet", None) => {
                 quiet = true;
+                seen |= OPT_QUIET;
                 i += 1;
             }
-            "--json" => {
+            ("--json", None) => {
                 json = true;
+                seen |= OPT_JSON;
                 i += 1;
             }
             _ if arg.starts_with('-') => {
@@ -503,34 +494,18 @@ where
         return Ok(Command::Help(None));
     }
 
-    let has_init_only_opt = write || force || timezone.is_some() || data_dir.is_some();
-    let has_range_or_top = begin.is_some() || end.is_some() || top.is_some();
-    let has_any_opt = config_path.is_some()
-        || interface.is_some()
-        || all
-        || has_init_only_opt
-        || days.is_some()
-        || months.is_some()
-        || has_range_or_top
-        || interval.is_some()
-        || duration.is_some()
-        || compact
-        || quiet
-        || json
-        || by_service;
-
     let cmd = match subcommand.as_deref() {
         None if version => {
-            if has_any_opt {
-                return Err("'--version' does not accept extra options".to_string());
-            }
+            check_allowed_opts(
+                seen,
+                ALLOWED_NONE,
+                "'--version' does not accept extra options",
+            )?;
             return Ok(Command::Version);
         }
         None => return Err("missing command".to_string()),
         Some("help") => {
-            if has_any_opt {
-                return Err("'help' does not accept extra options".to_string());
-            }
+            check_allowed_opts(seen, ALLOWED_NONE, "'help' does not accept extra options")?;
             if let Some(topic) = help_topic {
                 if subcommand_usage_text(&topic).is_none() {
                     return Err(format!("unknown command '{topic}'"));
@@ -541,28 +516,19 @@ where
             }
         }
         Some("version") => {
-            if has_any_opt {
-                return Err("'version' does not accept extra options".to_string());
-            }
+            check_allowed_opts(
+                seen,
+                ALLOWED_NONE,
+                "'version' does not accept extra options",
+            )?;
             Command::Version
         }
         Some("init") => {
-            if all
-                || days.is_some()
-                || months.is_some()
-                || has_range_or_top
-                || interval.is_some()
-                || duration.is_some()
-                || compact
-                || quiet
-                || json
-                || by_service
-            {
-                return Err(
-                    "'init' only accepts '-c/--config', '--write', '--force', '-i/--interface', '--timezone', and '--data-dir'"
-                        .to_string(),
-                );
-            }
+            check_allowed_opts(
+                seen,
+                ALLOWED_INIT,
+                "'init' only accepts '-c/--config', '--write', '--force', '-i/--interface', '--timezone', and '--data-dir'",
+            )?;
             if force && !write {
                 return Err("'--force' requires '--write'".to_string());
             }
@@ -576,80 +542,44 @@ where
             }
         }
         Some("check-config") => {
-            if interface.is_some()
-                || all
-                || has_init_only_opt
-                || days.is_some()
-                || months.is_some()
-                || has_range_or_top
-                || interval.is_some()
-                || duration.is_some()
-                || compact
-                || quiet
-                || by_service
-            {
-                return Err("'check-config' only accepts '-c/--config' and '--json'".to_string());
-            }
+            check_allowed_opts(
+                seen,
+                ALLOWED_CHECK_CONFIG,
+                "'check-config' only accepts '-c/--config' and '--json'",
+            )?;
             Command::CheckConfig {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 json,
             }
         }
         Some("sample") => {
-            if interface.is_some()
-                || all
-                || has_init_only_opt
-                || days.is_some()
-                || months.is_some()
-                || has_range_or_top
-                || interval.is_some()
-                || duration.is_some()
-                || compact
-                || json
-                || by_service
-            {
-                return Err("'sample' only accepts '-c/--config' and '--quiet'".to_string());
-            }
+            check_allowed_opts(
+                seen,
+                ALLOWED_SAMPLE_OR_COLLECT,
+                "'sample' only accepts '-c/--config' and '--quiet'",
+            )?;
             Command::Sample {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 quiet,
             }
         }
         Some("collect") => {
-            if interface.is_some()
-                || all
-                || has_init_only_opt
-                || days.is_some()
-                || months.is_some()
-                || has_range_or_top
-                || interval.is_some()
-                || duration.is_some()
-                || compact
-                || json
-                || by_service
-            {
-                return Err("'collect' only accepts '-c/--config' and '--quiet'".to_string());
-            }
+            check_allowed_opts(
+                seen,
+                ALLOWED_SAMPLE_OR_COLLECT,
+                "'collect' only accepts '-c/--config' and '--quiet'",
+            )?;
             Command::Collect {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 quiet,
             }
         }
         Some("status") => {
-            if has_init_only_opt
-                || days.is_some()
-                || months.is_some()
-                || has_range_or_top
-                || interval.is_some()
-                || duration.is_some()
-                || quiet
-                || by_service
-            {
-                return Err(
-                    "'status' only accepts '-c/--config', '-i/--interface', '--all', '--compact', and '--json'"
-                        .to_string(),
-                );
-            }
+            check_allowed_opts(
+                seen,
+                ALLOWED_STATUS,
+                "'status' only accepts '-c/--config', '-i/--interface', '--all', '--compact', and '--json'",
+            )?;
             if all && interface.is_some() {
                 return Err("'--all' and '-i/--interface' cannot be used together".to_string());
             }
@@ -665,19 +595,20 @@ where
             }
         }
         Some("history") => {
-            if has_init_only_opt || interval.is_some() || duration.is_some() || compact || quiet {
-                return Err(
-                    "'history' only accepts '-c/--config', '-i/--interface', '--all', '--days', '--months', '--begin', '--end', '--top', '--by-service', and '--json'"
-                        .to_string(),
-                );
-            }
+            check_allowed_opts(
+                seen,
+                ALLOWED_HISTORY,
+                "'history' only accepts '-c/--config', '-i/--interface', '--all', '--days', '--months', '--begin', '--end', '--top', '--by-service', and '--json'",
+            )?;
             if all && interface.is_some() {
                 return Err("'--all' and '-i/--interface' cannot be used together".to_string());
             }
             if all && by_service {
                 return Err("'--all' and '--by-service' cannot be used together".to_string());
             }
-            if (days.is_some() || months.is_some()) && has_range_or_top {
+            if (days.is_some() || months.is_some())
+                && (begin.is_some() || end.is_some() || top.is_some())
+            {
                 return Err(
                     "'--days' and '--months' cannot be used together with '--begin', '--end', or '--top'"
                         .to_string(),
@@ -712,20 +643,11 @@ where
             }
         }
         Some("live") => {
-            if all
-                || has_init_only_opt
-                || days.is_some()
-                || months.is_some()
-                || has_range_or_top
-                || compact
-                || quiet
-                || by_service
-            {
-                return Err(
-                    "'live' only accepts '-c/--config', '-i/--interface', '--interval', '--duration', and '--json'"
-                        .to_string(),
-                );
-            }
+            check_allowed_opts(
+                seen,
+                ALLOWED_LIVE,
+                "'live' only accepts '-c/--config', '-i/--interface', '--interval', '--duration', and '--json'",
+            )?;
             Command::Live {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 interface,
@@ -742,6 +664,13 @@ where
     }
 
     Ok(cmd)
+}
+
+fn check_allowed_opts(seen: u32, allowed: u32, err_msg: &str) -> Result<(), String> {
+    if seen & !allowed != 0 {
+        return Err(err_msg.to_string());
+    }
+    Ok(())
 }
 
 fn is_negative_number(token: &str) -> bool {
@@ -765,13 +694,23 @@ fn take_value<'a>(items: &'a [String], idx: usize, flag: &str) -> Result<&'a str
     Ok(next.as_str())
 }
 
-fn take_inline_value<'a>(arg: &'a str, prefix: &str) -> Result<&'a str, String> {
-    let val = &arg[prefix.len()..];
-    if val.is_empty() {
-        let flag = prefix.trim_end_matches('=');
-        return Err(format!("missing value for '{flag}'"));
+fn take_opt_value<'a>(
+    items: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+    inline: Option<&'a str>,
+) -> Result<&'a str, String> {
+    if let Some(val) = inline {
+        if val.is_empty() {
+            return Err(format!("missing value for '{flag}'"));
+        }
+        *idx += 1;
+        Ok(val)
+    } else {
+        let val = take_value(items, *idx, flag)?;
+        *idx += 2;
+        Ok(val)
     }
-    Ok(val)
 }
 
 fn parse_positive_u32(raw: &str, flag: &str, max: u32) -> Result<u32, String> {
@@ -802,6 +741,66 @@ fn parse_date(raw: &str, flag: &str) -> Result<Date, String> {
     }
     raw.parse::<Date>()
         .map_err(|_| format!("invalid value '{raw}' for '{flag}' (expected YYYY-MM-DD)"))
+}
+
+trait StatusOutput {
+    fn render_json(&self) -> String;
+    fn render_compact(&self) -> String;
+    fn render_table(&self, tz: &TimeZone) -> String;
+}
+
+impl StatusOutput for StatusReport {
+    fn render_json(&self) -> String {
+        StatusReport::render_json(self)
+    }
+
+    fn render_compact(&self) -> String {
+        StatusReport::render_compact(self)
+    }
+
+    fn render_table(&self, tz: &TimeZone) -> String {
+        StatusReport::render_table(self, tz)
+    }
+}
+
+impl StatusOutput for AllStatusReport {
+    fn render_json(&self) -> String {
+        AllStatusReport::render_json(self)
+    }
+
+    fn render_compact(&self) -> String {
+        AllStatusReport::render_compact(self)
+    }
+
+    fn render_table(&self, tz: &TimeZone) -> String {
+        AllStatusReport::render_table(self, tz)
+    }
+}
+
+fn write_status_result<R: StatusOutput, W: Write, E: Write>(
+    result: Result<R, ReportError>,
+    tz: &TimeZone,
+    json: bool,
+    compact: bool,
+    out: &mut W,
+    err: &mut E,
+) -> u8 {
+    match result {
+        Ok(report) => {
+            if json {
+                let _ = writeln!(out, "{}", report.render_json());
+            } else if compact {
+                let _ = out.write_all(report.render_compact().as_bytes());
+            } else {
+                let _ = out.write_all(report.render_table(tz).as_bytes());
+            }
+            0
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            1
+        }
+    }
 }
 
 fn write_config_error<E: Write>(err: &mut E, e: &ConfigError) {
@@ -981,40 +980,25 @@ where
                 }
             };
             let store = LedgerStore::new(&cfg.general.data_dir);
+            let tz = cfg.timezone();
             if all {
-                match build_all_status(&cfg, snap.wall_time, &store) {
-                    Ok(report) => {
-                        if json {
-                            let _ = writeln!(out, "{}", report.render_json());
-                        } else if compact {
-                            let _ = out.write_all(report.render_compact().as_bytes());
-                        } else {
-                            let _ = out.write_all(report.render_table(&cfg.timezone()).as_bytes());
-                        }
-                        0
-                    }
-                    Err(e) => {
-                        let _ = writeln!(err, "error: {e}");
-                        1
-                    }
-                }
+                write_status_result(
+                    build_all_status(&cfg, snap.wall_time, &store),
+                    &tz,
+                    json,
+                    compact,
+                    &mut out,
+                    &mut err,
+                )
             } else {
-                match build_status(&cfg, interface.as_deref(), snap.wall_time, &store) {
-                    Ok(report) => {
-                        if json {
-                            let _ = writeln!(out, "{}", report.render_json());
-                        } else if compact {
-                            let _ = out.write_all(report.render_compact().as_bytes());
-                        } else {
-                            let _ = out.write_all(report.render_table(&cfg.timezone()).as_bytes());
-                        }
-                        0
-                    }
-                    Err(e) => {
-                        let _ = writeln!(err, "error: {e}");
-                        1
-                    }
-                }
+                write_status_result(
+                    build_status(&cfg, interface.as_deref(), snap.wall_time, &store),
+                    &tz,
+                    json,
+                    compact,
+                    &mut out,
+                    &mut err,
+                )
             }
         }
         Command::History {
@@ -3202,5 +3186,190 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_inline_equals_on_boolean_short_and_unknown_options_with_original_arg() {
+        for bad in [
+            "--json=true",
+            "--all=1",
+            "--compact=false",
+            "--quiet=true",
+            "--write=true",
+            "--force=true",
+            "--by-service=true",
+            "--help=1",
+            "--version=1",
+            "-c=/tmp/a.toml",
+            "-i=eth0",
+            "--unknown=bar",
+        ] {
+            let err = parse_args(["status", bad]).unwrap_err();
+            assert_eq!(err, format!("unknown option '{bad}'"));
+        }
+
+        for flag in [
+            "--config",
+            "--interface",
+            "--timezone",
+            "--data-dir",
+            "--days",
+            "--months",
+            "--begin",
+            "--end",
+            "--top",
+            "--interval",
+            "--duration",
+        ] {
+            let arg = format!("{flag}=");
+            let err = parse_args(["status", &arg]).unwrap_err();
+            assert_eq!(err, format!("missing value for '{flag}'"));
+        }
+    }
+
+    #[test]
+    fn parses_inline_and_space_separated_valued_options_equivalently() {
+        assert_eq!(
+            parse_args([
+                "init",
+                "--config=/tmp/init.toml",
+                "--interface=eth0",
+                "--timezone=UTC",
+                "--data-dir=/tmp/data",
+                "--write",
+                "--force",
+            ])
+            .unwrap(),
+            parse_args([
+                "init",
+                "-c",
+                "/tmp/init.toml",
+                "-i",
+                "eth0",
+                "--timezone",
+                "UTC",
+                "--data-dir",
+                "/tmp/data",
+                "--write",
+                "--force",
+            ])
+            .unwrap()
+        );
+        assert_eq!(
+            parse_args(["history", "--days=5"]).unwrap(),
+            parse_args(["history", "--days", "5"]).unwrap()
+        );
+        assert_eq!(
+            parse_args(["history", "--months=3"]).unwrap(),
+            parse_args(["history", "--months", "3"]).unwrap()
+        );
+        assert_eq!(
+            parse_args([
+                "history",
+                "--begin=2026-01-01",
+                "--end=2026-01-31",
+                "--top=5",
+            ])
+            .unwrap(),
+            parse_args([
+                "history",
+                "--begin",
+                "2026-01-01",
+                "--end",
+                "2026-01-31",
+                "--top",
+                "5",
+            ])
+            .unwrap()
+        );
+        assert_eq!(
+            parse_args(["live", "--interval=5", "--duration=10"]).unwrap(),
+            parse_args(["live", "--interval", "5", "--duration", "10"]).unwrap()
+        );
+    }
+
+    #[test]
+    fn subcommand_allowlists_reject_every_disallowed_option_with_exact_error() {
+        let all_opts: &[(u32, &[&str])] = &[
+            (OPT_CONFIG, &["-c", "/tmp/a.toml"]),
+            (OPT_INTERFACE, &["-i", "eth0"]),
+            (OPT_TIMEZONE, &["--timezone", "UTC"]),
+            (OPT_DATA_DIR, &["--data-dir", "/tmp/data"]),
+            (OPT_WRITE, &["--write"]),
+            (OPT_FORCE, &["--force"]),
+            (OPT_DAYS, &["--days", "7"]),
+            (OPT_MONTHS, &["--months", "2"]),
+            (OPT_ALL, &["--all"]),
+            (OPT_BEGIN, &["--begin", "2026-01-01"]),
+            (OPT_END, &["--end", "2026-01-31"]),
+            (OPT_TOP, &["--top", "5"]),
+            (OPT_INTERVAL, &["--interval", "2"]),
+            (OPT_DURATION, &["--duration", "10"]),
+            (OPT_COMPACT, &["--compact"]),
+            (OPT_BY_SERVICE, &["--by-service"]),
+            (OPT_QUIET, &["--quiet"]),
+            (OPT_JSON, &["--json"]),
+        ];
+
+        let cases: &[(&str, u32, &str)] = &[
+            (
+                "--version",
+                ALLOWED_NONE,
+                "'--version' does not accept extra options",
+            ),
+            ("help", ALLOWED_NONE, "'help' does not accept extra options"),
+            (
+                "version",
+                ALLOWED_NONE,
+                "'version' does not accept extra options",
+            ),
+            (
+                "init",
+                ALLOWED_INIT,
+                "'init' only accepts '-c/--config', '--write', '--force', '-i/--interface', '--timezone', and '--data-dir'",
+            ),
+            (
+                "check-config",
+                ALLOWED_CHECK_CONFIG,
+                "'check-config' only accepts '-c/--config' and '--json'",
+            ),
+            (
+                "sample",
+                ALLOWED_SAMPLE_OR_COLLECT,
+                "'sample' only accepts '-c/--config' and '--quiet'",
+            ),
+            (
+                "collect",
+                ALLOWED_SAMPLE_OR_COLLECT,
+                "'collect' only accepts '-c/--config' and '--quiet'",
+            ),
+            (
+                "status",
+                ALLOWED_STATUS,
+                "'status' only accepts '-c/--config', '-i/--interface', '--all', '--compact', and '--json'",
+            ),
+            (
+                "history",
+                ALLOWED_HISTORY,
+                "'history' only accepts '-c/--config', '-i/--interface', '--all', '--days', '--months', '--begin', '--end', '--top', '--by-service', and '--json'",
+            ),
+            (
+                "live",
+                ALLOWED_LIVE,
+                "'live' only accepts '-c/--config', '-i/--interface', '--interval', '--duration', and '--json'",
+            ),
+        ];
+
+        for &(cmd, allowed, expected_err) in cases {
+            for &(bit, opt_args) in all_opts {
+                if allowed & bit != 0 {
+                    continue;
+                }
+                let mut args = vec![cmd];
+                args.extend_from_slice(opt_args);
+                let err = parse_args(args.clone()).unwrap_err();
+                assert_eq!(err, expected_err, "unexpected error for {args:?}");
+            }
+        }
     }
 }
