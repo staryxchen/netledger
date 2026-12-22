@@ -1,6 +1,6 @@
 # AGENTS.md
 
-这份文件写给参与 `netledger` 开发的 AI 编程助手和维护者。它规定不能破坏的架构边界，以及 Issue、分支和 PR 怎么做。架构决策的全文在 [docs/design.md](docs/design.md)。本地要跑哪些检查，以及 CI 检查什么，以 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 为准。其他流水线在 [`.github/workflows/`](.github/workflows/)。
+这份文件写给参与 `netledger` 开发的 AI 编程助手和维护者。它规定不能破坏的架构边界，以及 Issue、分支和 PR 怎么做。架构决策的全文在 [docs/design.md](docs/design.md)。本地开发可先运行 `./scripts/install-hooks.sh` 启用提交前钩子（`.githooks/pre-commit`），每次提交自动运行 `cargo fmt --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 `./scripts/verify-repo.sh`。完整的 CI 检查（包括 `cargo test --locked`）以 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 为准。其他流水线在 [`.github/workflows/`](.github/workflows/)。
 
 ## 项目是做什么的
 
@@ -8,7 +8,7 @@
 
 ## 仓库里有什么
 
-`src/` 放 Rust 源码和离线单元测试。`tests/` 放计数逻辑的确定性不变量测试。`netledger-bpf-abi/` 是工作区成员，放用户态和 eBPF 程序共用的边界常量。`netledger-ebpf/` 不在工作区成员里，放用 `aya-ebpf` 编译、只放行的服务计数程序。`deploy/` 放 systemd 单元和示例配置。`scripts/` 放构建、发布和离线检查。`docs/` 放架构决策，以及使用、部署文档。`.github/` 放 PR 模板和 GitHub Actions 流水线。
+`src/` 放 Rust 源码和离线单元测试。`tests/` 放计数逻辑的确定性不变量测试。`netledger-bpf-abi/` 是工作区成员，放用户态和 eBPF 程序共用的边界常量。`netledger-ebpf/` 不在工作区成员里，放用 `aya-ebpf` 编译、只放行的服务计数程序。`deploy/` 放 systemd 单元和示例配置。`scripts/` 放构建、发布、钩子安装和离线检查。`.githooks/` 放受版本控制的 Git 钩子。`docs/` 放架构决策，以及使用、部署文档。`.github/` 放 PR 模板和 GitHub Actions 流水线。
 
 ## 不能破坏的约束
 
