@@ -669,11 +669,7 @@ mod tests {
 
     #[test]
     fn loads_a_config_file_and_reports_io_errors() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("netledger-config-{nanos}"));
+        let dir = crate::test_support::temp_dir("config");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         fs::write(&path, "[[interfaces]]\nname = \"eth0\"\n").unwrap();

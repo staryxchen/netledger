@@ -908,14 +908,7 @@ mod tests {
             primary = true
             "#,
         );
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "netledger-reload-test-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = crate::test_support::temp_dir("reload-test");
         std::fs::create_dir_all(&dir).unwrap();
 
         let missing = dir.join("missing.toml");
@@ -1004,5 +997,81 @@ mod tests {
         reconcile_tracked_slots_for_reload(&mut tracked, &mut pending, &["b.service".to_string()]);
         assert!(tracked.is_empty());
         assert_eq!(pending, BTreeSet::from([0, 1]));
+    }
+}
+
+#[cfg(test)]
+pub(super) mod test_util {
+    use crate::clock::{Clock, ClockError, ClockSnapshot};
+    use crate::config::Config;
+    use crate::source::{CounterSource, EntityKey, RawCounterSample, SourceError};
+    use std::cell::RefCell;
+    use std::path::Path;
+
+    pub(super) struct SliceSource(pub(super) Vec<RawCounterSample>);
+
+    impl CounterSource for SliceSource {
+        fn read_counters(&self) -> Result<Vec<RawCounterSample>, SourceError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    pub(super) struct TestClock {
+        snap: RefCell<ClockSnapshot>,
+    }
+
+    impl TestClock {
+        pub(super) fn new(wall: &str, boot_secs: u64) -> Self {
+            Self {
+                snap: RefCell::new(ClockSnapshot {
+                    wall_time: wall.parse().unwrap(),
+                    boot_time_ns: boot_secs * 1_000_000_000,
+                    boot_id: "boot".to_string(),
+                }),
+            }
+        }
+
+        pub(super) fn set(&self, wall: &str, boot_secs: u64) {
+            *self.snap.borrow_mut() = ClockSnapshot {
+                wall_time: wall.parse().unwrap(),
+                boot_time_ns: boot_secs * 1_000_000_000,
+                boot_id: "boot".to_string(),
+            };
+        }
+    }
+
+    impl Clock for TestClock {
+        fn now(&self) -> Result<ClockSnapshot, ClockError> {
+            Ok(self.snap.borrow().clone())
+        }
+    }
+
+    pub(super) fn nic(name: &str, rx: u64, tx: u64) -> RawCounterSample {
+        RawCounterSample {
+            entity: EntityKey::Interface(name.to_string()),
+            rx_bytes: rx,
+            tx_bytes: tx,
+            generation_id: 2,
+        }
+    }
+
+    pub(super) fn enabled_config(dir: &Path) -> Config {
+        Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [services]
+            enabled = true
+            units = ["edge-proxy.service", "app.service"]
+            "#,
+            dir.display()
+        ))
+        .unwrap()
     }
 }

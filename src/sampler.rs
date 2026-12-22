@@ -490,10 +490,10 @@ fn compute_entity_delta(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::temp_dir;
     use std::cell::RefCell;
     use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use std::path::Path;
 
     struct MockClock {
         snap: RefCell<ClockSnapshot>,
@@ -574,17 +574,6 @@ mod tests {
             dir.display()
         ))
         .unwrap()
-    }
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "netledger-sampler-{tag}-{}-{nanos}",
-            std::process::id()
-        ))
     }
 
     #[test]

@@ -779,15 +779,13 @@ mod tests {
         snapshot_from_rollup,
     };
     use super::super::step::{BpfHealth, CollectError, CollectHealth, CollectWake};
+    use super::super::test_util::{SliceSource, TestClock, enabled_config, nic};
     use super::*;
     use crate::cgroup::rollup_units;
-    use crate::clock::{Clock, ClockSnapshot};
     use crate::ledger::LedgerStore;
-    use crate::source::{CounterSource, EntityKey, RawCounterSample};
+    use crate::test_support::temp_dir;
     use netledger_bpf_abi::SlotCounters;
-    use std::cell::RefCell;
     use std::collections::BTreeSet;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn ignored_inotify_events_do_not_request_a_rescan() {
@@ -1056,73 +1054,6 @@ mod tests {
         }
     }
 
-    struct SliceSource(Vec<RawCounterSample>);
-
-    impl CounterSource for SliceSource {
-        fn read_counters(&self) -> Result<Vec<RawCounterSample>, crate::source::SourceError> {
-            Ok(self.0.clone())
-        }
-    }
-
-    struct TestClock {
-        snap: RefCell<ClockSnapshot>,
-    }
-
-    impl TestClock {
-        fn new(wall: &str, boot_secs: u64) -> Self {
-            Self {
-                snap: RefCell::new(ClockSnapshot {
-                    wall_time: wall.parse().unwrap(),
-                    boot_time_ns: boot_secs * 1_000_000_000,
-                    boot_id: "boot".to_string(),
-                }),
-            }
-        }
-
-        fn set(&self, wall: &str, boot_secs: u64) {
-            *self.snap.borrow_mut() = ClockSnapshot {
-                wall_time: wall.parse().unwrap(),
-                boot_time_ns: boot_secs * 1_000_000_000,
-                boot_id: "boot".to_string(),
-            };
-        }
-    }
-
-    impl Clock for TestClock {
-        fn now(&self) -> Result<ClockSnapshot, crate::clock::ClockError> {
-            Ok(self.snap.borrow().clone())
-        }
-    }
-
-    fn nic(name: &str, rx: u64, tx: u64) -> RawCounterSample {
-        RawCounterSample {
-            entity: EntityKey::Interface(name.to_string()),
-            rx_bytes: rx,
-            tx_bytes: tx,
-            generation_id: 2,
-        }
-    }
-
-    fn enabled_config(dir: &Path) -> Config {
-        Config::from_toml_str(&format!(
-            r#"
-            [general]
-            data_dir = "{}"
-            timezone = "UTC"
-
-            [[interfaces]]
-            name = "eth0"
-            primary = true
-
-            [services]
-            enabled = true
-            units = ["edge-proxy.service", "app.service"]
-            "#,
-            dir.display()
-        ))
-        .unwrap()
-    }
-
     #[test]
     fn one_rollup_updates_watches_and_the_snapshot_without_a_second_walk() {
         let dir = temp_dir("rollup-once");
@@ -1378,16 +1309,5 @@ mod tests {
         assert!(zero_empty.names.is_empty());
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "netledger-collect-{tag}-{}-{nanos}",
-            std::process::id()
-        ))
     }
 }

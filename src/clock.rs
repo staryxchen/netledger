@@ -133,7 +133,7 @@ fn parse_boot_id(raw: &str) -> Result<String, ClockError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
+    use crate::test_support::temp_dir;
 
     #[test]
     fn parses_valid_boot_id_and_rejects_empty() {
@@ -150,12 +150,7 @@ mod tests {
         assert!(!snap.boot_id.is_empty());
         assert!(snap.boot_time_ns > 0);
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("netledger-bootid-{}-{nanos}", std::process::id()));
+        let path = temp_dir("bootid");
         fs::write(&path, "11111111-2222-3333-4444-555555555555\n").unwrap();
         let custom = LinuxClock::with_boot_id_path(path.clone()).now().unwrap();
         let _ = fs::remove_file(&path);

@@ -27,4 +27,6 @@ pub mod live;
 pub mod report;
 pub mod sampler;
 pub mod source;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod units;

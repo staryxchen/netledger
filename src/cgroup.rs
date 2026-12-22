@@ -919,9 +919,9 @@ pub fn unattributed(
 mod tests {
     use super::*;
     use crate::ledger::{DayBucket, LEDGER_SCHEMA_VERSION, LedgerStore};
+    use crate::test_support::temp_dir;
     use jiff::civil::Date;
     use std::fs;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn handle_bytes(id: u64) -> [u8; 16] {
         let mut bytes = [0u8; 16];
@@ -1980,14 +1980,7 @@ mod tests {
         let again: DayBucket = serde_json::from_str(&encoded).unwrap();
         assert_eq!(again, day);
 
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "netledger-cgroup-schema-{}-{nanos}",
-            std::process::id()
-        ));
+        let dir = temp_dir("cgroup-schema");
         let store = LedgerStore::new(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(

@@ -17,33 +17,9 @@ pub use aggregate::{
 pub use format::{format_local_minute, format_stale_age};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::Config;
-    use crate::ledger::{CurrentState, DayBucket, EntityCursor, LedgerStore};
-    use crate::source::{EntityKey, TrafficBytes};
-    use crate::units::format_signed_bytes;
-    use jiff::Timestamp;
-    use jiff::civil::Date;
-    use std::collections::BTreeMap;
-    use std::fs;
-    use std::path::{Path, PathBuf};
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "netledger-report-{tag}-{}-{nanos}",
-            std::process::id()
-        ))
-    }
-
-    fn test_config(dir: &Path, tz: &str) -> Config {
-        Config::from_toml_str(&format!(
-            r#"
+pub(super) fn test_config(dir: &std::path::Path, tz: &str) -> crate::config::Config {
+    crate::config::Config::from_toml_str(&format!(
+        r#"
             [general]
             data_dir = "{}"
             timezone = "{tz}"
@@ -56,10 +32,24 @@ mod tests {
             name = "wg0"
             primary = false
             "#,
-            dir.display()
-        ))
-        .unwrap()
-    }
+        dir.display()
+    ))
+    .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::ledger::{CurrentState, DayBucket, EntityCursor, LedgerStore};
+    use crate::source::{EntityKey, TrafficBytes};
+    use crate::test_support::temp_dir;
+    use crate::units::format_signed_bytes;
+    use jiff::Timestamp;
+    use jiff::civil::Date;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
 
     #[test]
     fn computes_status_projections_and_renders_vnstat_table_compact_json() {
