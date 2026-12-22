@@ -53,6 +53,10 @@ jobs:
         env:
           NETLEDGER_BPF_ELF: target/bpfel-unknown-none/release/netledger-ebpf
         run: cargo clippy --all-targets --locked --features ebpf -- -D warnings
+      - name: Test with ebpf feature
+        env:
+          NETLEDGER_BPF_ELF: target/bpfel-unknown-none/release/netledger-ebpf
+        run: cargo test --locked --features ebpf
       - name: Verify embedded eBPF
         run: ./scripts/verify-ebpf-embed.sh dist target/bpfel-unknown-none/release/netledger-ebpf
       - run: ./scripts/verify-e2e.sh dist/netledger-linux-amd64
