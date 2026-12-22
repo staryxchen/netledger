@@ -548,10 +548,18 @@ impl LedgerStore {
             let current_before = self.read_current()?;
             let pending_before = self.read_pending()?;
 
-            let mut year_ledgers: BTreeMap<i16, YearLedger> = BTreeMap::new();
+            let mut year_flush_seqs: BTreeMap<i16, u64> = BTreeMap::new();
+            let mut days: BTreeMap<Date, DayBucket> = BTreeMap::new();
             for year in start.year()..=end.year() {
-                if let Some(ledger) = self.read_year(year)? {
-                    year_ledgers.insert(year, ledger);
+                let Some(ledger) = self.read_year(year)? else {
+                    continue;
+                };
+                year_flush_seqs.insert(year, ledger.last_flush_seq);
+                for (key, bucket) in ledger.days {
+                    let date = validate_bucket_key(&key, &bucket)?;
+                    if date >= start && date <= end {
+                        days.insert(date, bucket);
+                    }
                 }
             }
 
@@ -567,20 +575,18 @@ impl LedgerStore {
 
             if pending_after.is_none() {
                 let current_seq = current_after.as_ref().map(|c| c.seq).unwrap_or(0);
-                if year_ledgers
-                    .values()
-                    .any(|y| y.last_flush_seq > current_seq)
-                {
+                if year_flush_seqs.values().any(|&seq| seq > current_seq) {
                     continue;
                 }
             }
 
-            let days = merge_snapshot(
+            merge_live_state(
                 start,
                 end,
-                &year_ledgers,
+                &year_flush_seqs,
                 current_after.as_ref(),
                 pending_after.as_ref(),
+                &mut days,
             )?;
             let state = pending_after.map(|p| p.next_state).or(current_after);
             return Ok(RangeSnapshot { days, state });
@@ -592,27 +598,14 @@ impl LedgerStore {
     }
 }
 
-fn merge_snapshot(
+fn merge_live_state(
     start: Date,
     end: Date,
-    year_ledgers: &BTreeMap<i16, YearLedger>,
+    year_flush_seqs: &BTreeMap<i16, u64>,
     current: Option<&CurrentState>,
     pending: Option<&PendingCommit>,
-) -> Result<BTreeMap<Date, DayBucket>, LedgerError> {
-    let mut merged: BTreeMap<Date, DayBucket> = BTreeMap::new();
-
-    for ledger in year_ledgers.values() {
-        for (key, bucket) in &ledger.days {
-            let date = validate_bucket_key(key, bucket)?;
-            if date >= start && date <= end {
-                merged
-                    .entry(date)
-                    .or_insert_with(|| DayBucket::new(date))
-                    .merge_from(bucket);
-            }
-        }
-    }
-
+    merged: &mut BTreeMap<Date, DayBucket>,
+) -> Result<(), LedgerError> {
     if let Some(pending) = pending {
         // Apply any pending flushed days for years that have not yet committed `pending.seq`.
         for (key, bucket) in &pending.flushed_days {
@@ -620,10 +613,7 @@ fn merge_snapshot(
             if date < start || date > end {
                 continue;
             }
-            let year_seq = year_ledgers
-                .get(&date.year())
-                .map(|y| y.last_flush_seq)
-                .unwrap_or(0);
+            let year_seq = year_flush_seqs.get(&date.year()).copied().unwrap_or(0);
             if year_seq < pending.seq {
                 merged
                     .entry(date)
@@ -653,7 +643,7 @@ fn merge_snapshot(
         }
     }
 
-    Ok(merged)
+    Ok(())
 }
 
 fn validate_bucket_key(key: &str, bucket: &DayBucket) -> Result<Date, LedgerError> {
@@ -1379,6 +1369,121 @@ mod tests {
         assert!(err.to_string().contains("failed to remove"), "{err}");
         assert!(store.pending_path().is_dir());
         drop(lock);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_merge_applies_lagging_pending_flushed_days_and_active_day() {
+        let dir = temp_dir("streaming-pending");
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let d1 = Date::constant(2025, 12, 31);
+        let d2 = Date::constant(2026, 1, 1);
+        let d3 = Date::constant(2026, 1, 2);
+
+        // 2025 archive is behind pending.seq (seq=4 < 5), while 2026 archive already caught up (seq=5).
+        let mut y2025 = YearLedger::empty(2025);
+        y2025.last_flush_seq = 4;
+        let mut d1_arch = iface_bucket(d1, 100, 10);
+        d1_arch.add_traffic(
+            &EntityKey::Service("svc-a.service".to_string()),
+            TrafficBytes::new(50, 5),
+        );
+        y2025.days.insert(d1.to_string(), d1_arch);
+        write_json(&store.year_path(2025), &y2025);
+
+        let mut y2026 = YearLedger::empty(2026);
+        y2026.last_flush_seq = 5;
+        let mut d2_arch = iface_bucket(d2, 200, 20);
+        d2_arch.add_traffic(
+            &EntityKey::Service("svc-b.service".to_string()),
+            TrafficBytes::new(80, 8),
+        );
+        y2026.days.insert(d2.to_string(), d2_arch);
+        write_json(&store.year_path(2026), &y2026);
+
+        let mut current = CurrentState::empty();
+        current.seq = 4;
+        current.active_day = Some(iface_bucket(d2, 999, 999));
+        write_json(&store.current_path(), &current);
+
+        let mut d1_pending = iface_bucket(d1, 25, 5);
+        d1_pending.add_traffic(
+            &EntityKey::Service("svc-a.service".to_string()),
+            TrafficBytes::new(15, 2),
+        );
+        let mut d2_pending = iface_bucket(d2, 999, 999);
+        d2_pending.add_traffic(
+            &EntityKey::Service("svc-b.service".to_string()),
+            TrafficBytes::new(999, 999),
+        );
+        let mut d3_active = iface_bucket(d3, 300, 30);
+        d3_active.add_traffic(
+            &EntityKey::Service("svc-c.service".to_string()),
+            TrafficBytes::new(60, 6),
+        );
+
+        let mut next = CurrentState::empty();
+        next.seq = 5;
+        next.active_day = Some(d3_active);
+
+        let pending = PendingCommit {
+            schema_version: LEDGER_SCHEMA_VERSION,
+            seq: 5,
+            flushed_days: BTreeMap::from([
+                (d1.to_string(), d1_pending),
+                (d2.to_string(), d2_pending),
+            ]),
+            next_state: next,
+        };
+        write_json(&store.pending_path(), &pending);
+
+        let full = store.read_range(d1, d3).unwrap();
+        // 2025 lagged -> pending d1 merged onto archived d1.
+        assert_eq!(full[&d1].interfaces["eth0"], TrafficBytes::new(125, 15));
+        assert_eq!(
+            full[&d1].services["svc-a.service"],
+            TrafficBytes::new(65, 7)
+        );
+        // 2026 already at seq 5 -> pending d2 NOT double-counted.
+        assert_eq!(full[&d2].interfaces["eth0"], TrafficBytes::new(200, 20));
+        assert_eq!(
+            full[&d2].services["svc-b.service"],
+            TrafficBytes::new(80, 8)
+        );
+        // Active day comes from pending.next_state.
+        assert_eq!(full[&d3].interfaces["eth0"], TrafficBytes::new(300, 30));
+        assert_eq!(
+            full[&d3].services["svc-c.service"],
+            TrafficBytes::new(60, 6)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_range_fails_closed_on_semantically_corrupt_services() {
+        let dir = temp_dir("corrupt-services");
+        let store = LedgerStore::new(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let d1 = Date::constant(2026, 1, 1);
+        let corrupt_payloads = [
+            // Wrong type for services value
+            r#"{"schema_version":1,"year":2026,"last_flush_seq":1,"days":{"2026-01-01":{"date":"2026-01-01","interfaces":{"eth0":{"rx_bytes":10,"tx_bytes":20}},"services":{"nginx.service":"not-an-object"}}}}"#,
+            // Negative byte count
+            r#"{"schema_version":1,"year":2026,"last_flush_seq":1,"days":{"2026-01-01":{"date":"2026-01-01","interfaces":{"eth0":{"rx_bytes":10,"tx_bytes":20}},"services":{"nginx.service":{"rx_bytes":-1,"tx_bytes":20}}}}}"#,
+            // Missing required tx_bytes field
+            r#"{"schema_version":1,"year":2026,"last_flush_seq":1,"days":{"2026-01-01":{"date":"2026-01-01","interfaces":{"eth0":{"rx_bytes":10,"tx_bytes":20}},"services":{"nginx.service":{"rx_bytes":10}}}}}"#,
+        ];
+
+        for payload in corrupt_payloads {
+            fs::write(store.year_path(2026), payload).unwrap();
+            let err = store.read_range(d1, d1).unwrap_err();
+            assert!(err.to_string().contains("failed to parse"), "{err}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
