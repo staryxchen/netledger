@@ -8,6 +8,7 @@ mod driver;
 mod flush;
 mod step;
 
+pub(crate) use driver::FsCgroupTree;
 #[cfg(feature = "ebpf")]
 pub(crate) use step::format_error_chain;
 pub use step::{
@@ -26,9 +27,7 @@ use crate::clock::Clock;
 use crate::config::Config;
 use crate::ledger::LedgerStore;
 use crate::source::ProcNetDevSource;
-use driver::{
-    CgroupWatch, FsCgroupTree, Link, Opened, SignalFd, open_enabled, read_ifindex, sync_watches,
-};
+use driver::{CgroupWatch, Link, Opened, SignalFd, open_enabled, read_ifindex, sync_watches};
 use flush::{
     FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort, flush_with, fresh_health,
     load_service_rollup, log_attached_rollup_error, search_limited_reason,
