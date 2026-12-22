@@ -130,10 +130,10 @@ fn service_rollup(config: &Config, tree: &dyn CgroupTree) -> Result<CgroupRollup
 }
 
 pub(super) fn log_attached_rollup_error(link: &impl SlotOps, rollup: &ServiceRollup) {
-    if let ServiceRollup::Failed(err) = rollup
-        && link.is_live()
-    {
-        let _ = writeln!(io::stderr(), "error: {err}");
+    if let ServiceRollup::Failed(err) = rollup {
+        if link.is_live() {
+            let _ = writeln!(io::stderr(), "error: {err}");
+        }
     }
 }
 
@@ -450,11 +450,11 @@ fn quiesce_reset_slots(
         let _ = writeln!(io::stderr(), "error: {err}");
         return false;
     }
-    if !reset_slots.is_empty()
-        && let Err(err) = link.wait_rcu_grace_period()
-    {
-        let _ = writeln!(io::stderr(), "error: {err}");
-        return false;
+    if !reset_slots.is_empty() {
+        if let Err(err) = link.wait_rcu_grace_period() {
+            let _ = writeln!(io::stderr(), "error: {err}");
+            return false;
+        }
     }
     true
 }
@@ -595,19 +595,19 @@ pub(super) fn snapshot_from_rollup(
         }
         // When fallback search hit the node budget, the unit may still be running. Keep any
         // already-tracked generation and its CGROUP_SLOTS intact so counters are not reset.
-        if search_limited.iter().any(|limited| limited == &unit.unit)
-            && let Some(prev) = tracked.iter().find(|item| item.state.unit == unit.unit)
-        {
-            preserved_slots.push(slot);
-            observed.push(Tracked {
-                slot,
-                state: UnitSlot {
-                    unit: unit.unit.clone(),
-                    generation_id: prev.state.generation_id,
-                    rx_bytes: 0,
-                    tx_bytes: 0,
-                },
-            });
+        if search_limited.iter().any(|limited| limited == &unit.unit) {
+            if let Some(prev) = tracked.iter().find(|item| item.state.unit == unit.unit) {
+                preserved_slots.push(slot);
+                observed.push(Tracked {
+                    slot,
+                    state: UnitSlot {
+                        unit: unit.unit.clone(),
+                        generation_id: prev.state.generation_id,
+                        rx_bytes: 0,
+                        tx_bytes: 0,
+                    },
+                });
+            }
         }
     }
     ObservedSnapshot {

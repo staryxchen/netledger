@@ -179,7 +179,7 @@ pub(super) fn read_ifindex(name: &str) -> u32 {
         .unwrap_or(0)
 }
 
-pub(super) struct FsCgroupTree;
+pub(crate) struct FsCgroupTree;
 
 impl CgroupTree for FsCgroupTree {
     fn cgroup_id(&self, rel_path: &str) -> Option<u64> {

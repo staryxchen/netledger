@@ -19,14 +19,8 @@ fn format_magnitude(bytes: u128) -> String {
         return format!("{bytes} B");
     }
 
-    let mut value = bytes as f64 / 1024.0;
-    let mut unit_idx = 0;
-    while value >= 1024.0 && unit_idx + 1 < IEC_UNITS.len() {
-        value /= 1024.0;
-        unit_idx += 1;
-    }
-
-    format!("{value:.2} {}", IEC_UNITS[unit_idx])
+    let (formatted, unit) = format_scaled_iec(bytes as f64);
+    format!("{formatted} {unit}")
 }
 
 /// Formats a daily byte rate using vnstat-aligned IEC binary units per day.
@@ -35,17 +29,32 @@ pub fn format_rate_per_day(bytes_per_day: f64) -> String {
         return "0 B/d".to_string();
     }
     if bytes_per_day < 1024.0 {
-        return format!("{bytes_per_day:.0} B/d");
+        let rounded = format!("{bytes_per_day:.0}");
+        if rounded != "1024" {
+            return format!("{rounded} B/d");
+        }
     }
 
-    let mut value = bytes_per_day / 1024.0;
+    let (formatted, unit) = format_scaled_iec(bytes_per_day);
+    format!("{formatted} {unit}/d")
+}
+
+fn format_scaled_iec(bytes: f64) -> (String, &'static str) {
+    let mut value = bytes / 1024.0;
     let mut unit_idx = 0;
     while value >= 1024.0 && unit_idx + 1 < IEC_UNITS.len() {
         value /= 1024.0;
         unit_idx += 1;
     }
 
-    format!("{value:.2} {}/d", IEC_UNITS[unit_idx])
+    let formatted = format!("{value:.2}");
+    if formatted == "1024.00" && unit_idx + 1 < IEC_UNITS.len() {
+        value /= 1024.0;
+        unit_idx += 1;
+        return (format!("{value:.2}"), IEC_UNITS[unit_idx]);
+    }
+
+    (formatted, IEC_UNITS[unit_idx])
 }
 
 #[cfg(test)]
@@ -59,6 +68,8 @@ mod tests {
         assert_eq!(format_bytes(1023), "1023 B");
         assert_eq!(format_bytes(1024), "1.00 KiB");
         assert_eq!(format_bytes(1536), "1.50 KiB");
+        assert_eq!(format_bytes(1_048_570), "1023.99 KiB");
+        assert_eq!(format_bytes(1_048_575), "1.00 MiB");
         assert_eq!(format_bytes(1024 * 1024), "1.00 MiB");
         assert_eq!(format_bytes(1024 * 1024 * 1024), "1.00 GiB");
         assert_eq!(format_bytes(1024_u64.pow(4)), "1.00 TiB");
@@ -72,8 +83,11 @@ mod tests {
         assert_eq!(format_signed_bytes(512), "512 B");
         assert_eq!(format_signed_bytes(-1), "-1 B");
         assert_eq!(format_signed_bytes(-2048), "-2.00 KiB");
+        assert_eq!(format_signed_bytes(-1_048_570), "-1023.99 KiB");
+        assert_eq!(format_signed_bytes(-1_048_575), "-1.00 MiB");
         assert_eq!(format_signed_bytes(1024 * 1024), "1.00 MiB");
         assert_eq!(format_signed_bytes(i128::from(u64::MAX)), "16.00 EiB");
+        assert_eq!(format_signed_bytes(1024_i128.pow(7)), "1024.00 EiB");
     }
 
     #[test]
@@ -83,10 +97,14 @@ mod tests {
         assert_eq!(format_rate_per_day(f64::INFINITY), "0 B/d");
         assert_eq!(format_rate_per_day(0.0), "0 B/d");
         assert_eq!(format_rate_per_day(500.0), "500 B/d");
+        assert_eq!(format_rate_per_day(1023.4), "1023 B/d");
+        assert_eq!(format_rate_per_day(1023.6), "1.00 KiB/d");
         assert_eq!(format_rate_per_day(2048.0), "2.00 KiB/d");
+        assert_eq!(format_rate_per_day(1_048_575.0), "1.00 MiB/d");
         assert_eq!(
             format_rate_per_day(19.65 * 1024.0_f64.powi(3)),
             "19.65 GiB/d"
         );
+        assert_eq!(format_rate_per_day(1024.0_f64.powi(7)), "1024.00 EiB/d");
     }
 }

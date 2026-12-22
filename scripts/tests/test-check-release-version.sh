@@ -5,11 +5,11 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 prod="${repo_root}/scripts/check-release-version.sh"
 
-# shellcheck disable=SC1091
+# shellcheck source=SCRIPTDIR/common.sh
 source "${repo_root}/scripts/tests/common.sh"
 
 assert_source_quiet "$prod"
-# shellcheck disable=SC1090
+# shellcheck source=SCRIPTDIR/../check-release-version.sh
 source "$prod"
 
 write_manifest() {
@@ -53,12 +53,13 @@ write_tree() {
 }
 
 self_test() {
-  local tmp root err trap_cmd
+  local tmp
   tmp="$(mktemp -d)"
-  printf -v trap_cmd 'rm -rf %q' "$tmp"
-  trap "$trap_cmd" EXIT
-  root="${tmp}/repo"
-  err="${tmp}/err"
+  (
+    trap 'rm -rf "$tmp"' EXIT
+    local root err
+    root="${tmp}/repo"
+    err="${tmp}/err"
 
   expect_ok() {
     local tag="$1"
@@ -129,6 +130,7 @@ self_test() {
 
   rm -f "${root}/docs/deploy.md"
   expect_fail "v0.1.0" "missing ${root}/docs/deploy.md"
+  )
 }
 
 self_test
