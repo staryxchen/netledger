@@ -64,7 +64,16 @@ fn cgroup_watch_paths(rollup: Option<&CgroupRollup>) -> BTreeMap<PathBuf, Option
     if let Some(rollup) = rollup {
         for unit in &rollup.units {
             if let Some(rel) = &unit.rel_path {
-                paths.insert(Path::new(CGROUP_MOUNT).join(rel), unit.generation_id);
+                let Ok(normalized) = cgroup::normalize_cgroup_path(rel) else {
+                    continue;
+                };
+                if normalized.class == cgroup::CgroupPathClass::UserSlice {
+                    continue;
+                }
+                paths.insert(
+                    Path::new(CGROUP_MOUNT).join(&normalized.rel),
+                    unit.generation_id,
+                );
             }
         }
     }
@@ -553,6 +562,12 @@ impl CgroupWatch {
         self.pending_rescan = false;
         self.pending_overflow = false;
         pending
+    }
+
+    pub(super) fn drain_events(&mut self) -> (bool, bool) {
+        let (saw, overflow) = self.drain();
+        let (pending_rescan, pending_overflow) = self.take_pending();
+        (saw | pending_rescan, overflow | pending_overflow)
     }
 
     /// Add watches that are missing and drop watches whose path or generation left the set.
@@ -1148,6 +1163,56 @@ mod tests {
         assert_eq!(remove, vec![socket]);
         assert!(add.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cgroup_watch_paths_excludes_user_slice_entries() {
+        let rollup = CgroupRollup {
+            units: vec![
+                cgroup::UnitRollup {
+                    unit: "spoof.service".to_string(),
+                    slot: 0,
+                    rel_path: Some(
+                        "user.slice/user-1000.slice/user@1000.service/app.slice/spoof.service"
+                            .to_string(),
+                    ),
+                    depth: 5,
+                    generation_id: Some(4242),
+                    cgroup_ids: vec![4242],
+                },
+                cgroup::UnitRollup {
+                    unit: "root-user.service".to_string(),
+                    slot: 1,
+                    rel_path: Some("user.slice".to_string()),
+                    depth: 1,
+                    generation_id: Some(4243),
+                    cgroup_ids: vec![4243],
+                },
+                cgroup::UnitRollup {
+                    unit: "custom.service".to_string(),
+                    slot: 2,
+                    rel_path: Some("custom.slice/custom.service".to_string()),
+                    depth: 2,
+                    generation_id: Some(9001),
+                    cgroup_ids: vec![9001],
+                },
+            ],
+            id_to_slot: BTreeMap::new(),
+            truncated: BTreeMap::new(),
+            search_limited: Vec::new(),
+        };
+
+        let paths = cgroup_watch_paths(Some(&rollup));
+        assert_eq!(
+            paths,
+            BTreeMap::from([
+                (PathBuf::from("/sys/fs/cgroup/system.slice"), None),
+                (
+                    PathBuf::from("/sys/fs/cgroup/custom.slice/custom.service"),
+                    Some(9001),
+                ),
+            ])
+        );
     }
 
     #[test]

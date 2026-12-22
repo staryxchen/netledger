@@ -10,6 +10,7 @@ use crate::source::RawCounterSample;
 
 pub const FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 pub const RESCAN_INTERVAL: Duration = Duration::from_secs(5);
+pub const INOTIFY_RESCAN_DEBOUNCE: Duration = Duration::from_millis(500);
 pub const HEALTH_FILE_NAME: &str = "collect-health.json";
 pub const HEALTH_SCHEMA_VERSION: u32 = 1;
 
