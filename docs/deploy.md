@@ -68,15 +68,14 @@ install -m 0755 dist/netledger-linux-amd64 /usr/local/bin/netledger
 
 ## 2. 创建系统用户和配置
 
-先建立一个不能登录的系统用户 `netledger`，并放上示例配置。
+先建立一个不能登录的系统用户 `netledger`，并用 `netledger init --write` 自动探测本机主网卡与时区，原子生成 `/etc/netledger/config.toml`（默认保持 `services.enabled = false`）。写盘前也可以先运行 `netledger init` 预览结果；如需覆盖默认值，可传入 `-i <NAME>`、`--timezone <IANA>` 或 `--data-dir <PATH>`。示例模板仍保留在 [deploy/config.toml.example](../deploy/config.toml.example) 供参考。
 
 ```sh
 useradd --system --no-create-home --shell /usr/sbin/nologin netledger || true
-install -d -m 0755 /etc/netledger
-install -m 0644 deploy/config.toml.example /etc/netledger/config.toml
+/usr/local/bin/netledger init --write
 ```
 
-按机器情况改 `/etc/netledger/config.toml`，确认主网卡名（例如 `eth0`）和 `timezone`。示例里的 `services.enabled` 保持 `false`。然后用 `netledger` 用户检查配置和数据目录。
+如果 `/etc/netledger/config.toml` 已存在，`--write` 会拒绝覆盖；确认需要覆盖时再加 `--force`。然后创建数据目录，并用 `netledger` 用户检查配置和数据目录。
 
 ```sh
 install -d -o netledger -g netledger -m 0755 /var/lib/netledger

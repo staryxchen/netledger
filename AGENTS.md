@@ -22,7 +22,7 @@
 
    `netledger.service` 只放行 `AF_NETLINK`，因为 clsact 需要 netlink。不放行 `AF_INET` 和 `AF_INET6`，不监听端口。`LimitMEMLOCK` 设成 `8M`，不用 `infinity`。Linux 5.10 把 BPF 内存算在 `RLIMIT_MEMLOCK` 里，非 root 默认 64 KiB 会让加载失败。
 
-   `status`、`history`、`check-config`、`sample`、`live` 不持有这些权限，也不调用 `bpf(2)`。
+   `init`、`status`、`history`、`check-config`、`sample`、`live` 不持有这些权限，也不调用 `bpf(2)`。
 
 4. 只面向 64 位 Linux 的 `u64` 计数器。必须正确处理 64 位回绕、异常归零、主机重启归零、网卡重建或短暂消失，以及 NTP 引起的墙上时钟跳变。采样间隔用 `CLOCK_BOOTTIME`。按日归档用配置里写明的时区。统计数据落盘必须能在崩溃后保持一致。写入时用 `flock` 加锁。每个文件先写临时文件并 fsync，再 rename 成正式文件，然后 fsync 目录。查询不加锁，只读。
 

@@ -5,8 +5,7 @@ use std::path::Path;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
-use serde::ser::SerializeStruct;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 
 use crate::cgroup::{self, SignedTraffic};
 use crate::collect::{self, BpfHealth};
@@ -137,45 +136,19 @@ pub struct StatusReport {
     pub collect_health: Option<HealthSurface>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AllStatusEntry {
+    pub interface: String,
     pub primary: bool,
-    pub status: StatusReport,
-}
-
-impl Serialize for AllStatusEntry {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut field_count = 6;
-        if self.status.services.is_some() {
-            field_count += 1;
-        }
-        if self.status.unattributed.is_some() {
-            field_count += 1;
-        }
-        if self.status.collect_health.is_some() {
-            field_count += 1;
-        }
-        let mut state = serializer.serialize_struct("AllStatusEntry", field_count)?;
-        state.serialize_field("interface", &self.status.interface)?;
-        state.serialize_field("primary", &self.primary)?;
-        state.serialize_field("missing", &self.status.missing)?;
-        state.serialize_field("today", &self.status.today)?;
-        state.serialize_field("month", &self.status.month)?;
-        state.serialize_field("anomalies", &self.status.anomalies)?;
-        if let Some(services) = &self.status.services {
-            state.serialize_field("services", services)?;
-        }
-        if let Some(unattributed) = &self.status.unattributed {
-            state.serialize_field("unattributed", unattributed)?;
-        }
-        if let Some(collect_health) = &self.status.collect_health {
-            state.serialize_field("collect_health", collect_health)?;
-        }
-        state.end()
-    }
+    pub missing: bool,
+    pub today: DayStatus,
+    pub month: MonthStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<ServiceStatusRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattributed: Option<UnattributedStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collect_health: Option<HealthSurface>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -183,6 +156,7 @@ pub struct AllStatusReport {
     pub schema_version: u32,
     pub timezone: String,
     pub updated_at: Option<String>,
+    pub anomalies: AnomalyCounts,
     pub stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_age_seconds: Option<u64>,
@@ -242,8 +216,10 @@ pub struct HistoryReport {
     pub timezone: String,
     pub granularity: HistoryGranularity,
     pub limit: u32,
-    pub window_start: String,
-    pub window_end: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_end: Option<String>,
     pub total: ByteCount,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub begin: Option<String>,
@@ -322,6 +298,11 @@ pub fn build_all_status(
         .map_err(|err| ReportError::new(format!("invalid month start date: {err}")))?;
     let snapshot = store.read_range_with_state(month_start_date, today)?;
     let updated_at = snapshot.state.as_ref().and_then(|s| s.updated_at.clone());
+    let anomalies = snapshot
+        .state
+        .as_ref()
+        .map(|s| s.anomalies.clone())
+        .unwrap_or_default();
     let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
 
     let mut interfaces = Vec::with_capacity(config.interfaces.len());
@@ -336,8 +317,14 @@ pub fn build_all_status(
             stale_age_seconds,
         )?;
         interfaces.push(AllStatusEntry {
+            interface: status.interface,
             primary: iface.primary,
-            status,
+            missing: status.missing,
+            today: status.today,
+            month: status.month,
+            services: status.services,
+            unattributed: status.unattributed,
+            collect_health: status.collect_health,
         });
     }
 
@@ -345,6 +332,7 @@ pub fn build_all_status(
         schema_version: REPORT_SCHEMA_VERSION,
         timezone: config.general.timezone.clone(),
         updated_at,
+        anomalies,
         stale,
         stale_age_seconds,
         interfaces,
@@ -546,19 +534,16 @@ pub fn build_history_with_query(
         }
 
         let effective_end = query.end.unwrap_or(today);
-        let (effective_start, snapshot) = match query.begin {
-            Some(begin) => (begin, store.read_range_with_state(begin, effective_end)?),
+        let snapshot = match query.begin {
+            Some(begin) => store.read_range_with_state(begin, effective_end)?,
             None => match store.earliest_stored_year()? {
                 Some(earliest_year) if earliest_year <= effective_end.year() => {
                     let start = Date::new(earliest_year, 1, 1).map_err(|err| {
                         ReportError::new(format!("invalid earliest year {earliest_year}: {err}"))
                     })?;
-                    (start, store.read_range_with_state(start, effective_end)?)
+                    store.read_range_with_state(start, effective_end)?
                 }
-                _ => (
-                    effective_end,
-                    store.read_range_with_state(effective_end, effective_end)?,
-                ),
+                _ => store.read_range_with_state(effective_end, effective_end)?,
             },
         };
 
@@ -574,13 +559,13 @@ pub fn build_history_with_query(
         let report_limit = query
             .top
             .unwrap_or_else(|| u32::try_from(out.len()).unwrap_or(u32::MAX));
-        (
-            effective_start.to_string(),
-            effective_end.to_string(),
-            out,
-            snapshot.state,
-            report_limit,
-        )
+        let (window_start, window_end) = match (query.begin, query.end) {
+            (Some(begin), Some(end)) => (Some(begin.to_string()), Some(end.to_string())),
+            (Some(begin), None) => (Some(begin.to_string()), Some(effective_end.to_string())),
+            (None, Some(end)) => (None, Some(end.to_string())),
+            (None, None) => (None, None),
+        };
+        (window_start, window_end, out, snapshot.state, report_limit)
     } else {
         match query.granularity {
             HistoryGranularity::Daily => {
@@ -596,8 +581,8 @@ pub fn build_history_with_query(
                 let snapshot = store.read_range_with_state(start, today)?;
                 let out = collect_daily_rows(snapshot.days, &iface, configured, by_service)?;
                 (
-                    start.to_string(),
-                    today.to_string(),
+                    Some(start.to_string()),
+                    Some(today.to_string()),
                     out,
                     snapshot.state,
                     query.limit,
@@ -658,8 +643,8 @@ pub fn build_history_with_query(
                     .flatten()
                     .collect();
                 (
-                    format!("{:04}-{:02}", start.year(), start.month()),
-                    format!("{:04}-{:02}", today.year(), today.month()),
+                    Some(format!("{:04}-{:02}", start.year(), start.month())),
+                    Some(format!("{:04}-{:02}", today.year(), today.month())),
                     out,
                     snapshot.state,
                     query.limit,

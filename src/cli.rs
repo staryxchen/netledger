@@ -7,6 +7,7 @@ use crate::check::{EnvProbe, LinuxEnvProbe, run_check};
 use crate::clock::{Clock, LinuxClock};
 use crate::collect;
 use crate::config::{Config, ConfigError, DEFAULT_CONFIG_PATH};
+use crate::init::{InitOptions, run_init};
 use crate::ledger::LedgerStore;
 use crate::live::{
     DEFAULT_LIVE_INTERVAL_SECS, LinuxLiveSleeper, LiveOptions, LiveSleeper, MAX_LIVE_DURATION_SECS,
@@ -60,6 +61,14 @@ impl Runtime for LinuxRuntime {
 pub enum Command {
     Help(Option<String>),
     Version,
+    Init {
+        config_path: PathBuf,
+        write: bool,
+        force: bool,
+        interface: Option<String>,
+        timezone: Option<String>,
+        data_dir: Option<String>,
+    },
     CheckConfig {
         config_path: PathBuf,
         json: bool,
@@ -110,6 +119,7 @@ pub fn usage_text() -> &'static str {
      \x20   netledger [OPTIONS] <COMMAND>\n\
      \n\
      COMMANDS:\n\
+     \x20   init            Detect host interface and timezone and generate config.toml\n\
      \x20   sample          Collect one counter snapshot and persist atomically\n\
      \x20   collect         Run the resident sampler until SIGTERM\n\
      \x20   status          Show today and current-month traffic summary\n\
@@ -121,8 +131,12 @@ pub fn usage_text() -> &'static str {
      \n\
      OPTIONS:\n\
      \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
-     \x20   -i, --interface <NAME>   Target configured interface (for status/history/live)\n\
+     \x20   -i, --interface <NAME>   Target interface (for init/status/history/live)\n\
      \x20   --all                    Show all configured interfaces (for status)\n\
+     \x20   --write                  Write generated config to target path (for init)\n\
+     \x20   --force                  Overwrite existing config file (for init, requires --write)\n\
+     \x20   --timezone <IANA>        Override detected IANA timezone (for init)\n\
+     \x20   --data-dir <PATH>        Override data_dir path (for init)\n\
      \x20   --interval <SECS>        Polling interval in seconds (for live, default: 1, 1..=60)\n\
      \x20   --duration <SECS>        Stop live monitoring after N seconds (for live)\n\
      \x20   --days <N>               Show last N days (for history, default: 7)\n\
@@ -140,6 +154,21 @@ pub fn usage_text() -> &'static str {
 
 pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
     match subcommand {
+        "init" => Some(
+            "netledger init - detect host interface and timezone and generate config.toml\n\
+             \n\
+             USAGE:\n\
+             \x20   netledger init [OPTIONS]\n\
+             \n\
+             OPTIONS:\n\
+             \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
+             \x20   -i, --interface <NAME>   Override detected network interface\n\
+             \x20   --write                  Write generated config to target path\n\
+             \x20   --force                  Overwrite existing config file (requires --write)\n\
+             \x20   --timezone <IANA>        Override detected IANA timezone\n\
+             \x20   --data-dir <PATH>        Override data_dir path\n\
+             \x20   -h, --help               Print this help message\n",
+        ),
         "sample" => Some(
             "netledger sample - collect one counter snapshot and persist atomically\n\
              \n\
@@ -253,11 +282,15 @@ where
 
     let mut config_path: Option<PathBuf> = None;
     let mut interface: Option<String> = None;
+    let mut timezone: Option<String> = None;
+    let mut data_dir: Option<String> = None;
     let mut subcommand: Option<String> = None;
     let mut help_topic: Option<String> = None;
     let mut days: Option<u32> = None;
     let mut months: Option<u32> = None;
     let mut all = false;
+    let mut write = false;
+    let mut force = false;
     let mut begin: Option<Date> = None;
     let mut end: Option<Date> = None;
     let mut top: Option<u32> = None;
@@ -300,6 +333,34 @@ where
             _ if arg.starts_with("--interface=") => {
                 let val = take_inline_value(arg, "--interface=")?;
                 interface = Some(val.to_string());
+                i += 1;
+            }
+            "--timezone" => {
+                let val = take_value(&items, i, arg)?;
+                timezone = Some(val.to_string());
+                i += 2;
+            }
+            _ if arg.starts_with("--timezone=") => {
+                let val = take_inline_value(arg, "--timezone=")?;
+                timezone = Some(val.to_string());
+                i += 1;
+            }
+            "--data-dir" => {
+                let val = take_value(&items, i, arg)?;
+                data_dir = Some(val.to_string());
+                i += 2;
+            }
+            _ if arg.starts_with("--data-dir=") => {
+                let val = take_inline_value(arg, "--data-dir=")?;
+                data_dir = Some(val.to_string());
+                i += 1;
+            }
+            "--write" => {
+                write = true;
+                i += 1;
+            }
+            "--force" => {
+                force = true;
                 i += 1;
             }
             "--days" => {
@@ -440,10 +501,12 @@ where
         return Ok(Command::Help(None));
     }
 
+    let has_init_only_opt = write || force || timezone.is_some() || data_dir.is_some();
     let has_range_or_top = begin.is_some() || end.is_some() || top.is_some();
     let has_any_opt = config_path.is_some()
         || interface.is_some()
         || all
+        || has_init_only_opt
         || days.is_some()
         || months.is_some()
         || has_range_or_top
@@ -481,9 +544,39 @@ where
             }
             Command::Version
         }
+        Some("init") => {
+            if all
+                || days.is_some()
+                || months.is_some()
+                || has_range_or_top
+                || interval.is_some()
+                || duration.is_some()
+                || compact
+                || quiet
+                || json
+                || by_service
+            {
+                return Err(
+                    "'init' only accepts '-c/--config', '--write', '--force', '-i/--interface', '--timezone', and '--data-dir'"
+                        .to_string(),
+                );
+            }
+            if force && !write {
+                return Err("'--force' requires '--write'".to_string());
+            }
+            Command::Init {
+                config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+                write,
+                force,
+                interface,
+                timezone,
+                data_dir,
+            }
+        }
         Some("check-config") => {
             if interface.is_some()
                 || all
+                || has_init_only_opt
                 || days.is_some()
                 || months.is_some()
                 || has_range_or_top
@@ -503,6 +596,7 @@ where
         Some("sample") => {
             if interface.is_some()
                 || all
+                || has_init_only_opt
                 || days.is_some()
                 || months.is_some()
                 || has_range_or_top
@@ -522,6 +616,7 @@ where
         Some("collect") => {
             if interface.is_some()
                 || all
+                || has_init_only_opt
                 || days.is_some()
                 || months.is_some()
                 || has_range_or_top
@@ -539,7 +634,8 @@ where
             }
         }
         Some("status") => {
-            if days.is_some()
+            if has_init_only_opt
+                || days.is_some()
                 || months.is_some()
                 || has_range_or_top
                 || interval.is_some()
@@ -567,7 +663,13 @@ where
             }
         }
         Some("history") => {
-            if all || interval.is_some() || duration.is_some() || compact || quiet {
+            if all
+                || has_init_only_opt
+                || interval.is_some()
+                || duration.is_some()
+                || compact
+                || quiet
+            {
                 return Err(
                     "'history' only accepts '-c/--config', '-i/--interface', '--days', '--months', '--begin', '--end', '--top', '--by-service', and '--json'"
                         .to_string(),
@@ -608,6 +710,7 @@ where
         }
         Some("live") => {
             if all
+                || has_init_only_opt
                 || days.is_some()
                 || months.is_some()
                 || has_range_or_top
@@ -742,6 +845,44 @@ where
         Command::Version => {
             let _ = writeln!(out, "{}", version_line());
             0
+        }
+        Command::Init {
+            config_path,
+            write,
+            force,
+            interface,
+            timezone,
+            data_dir,
+        } => {
+            let opts = InitOptions {
+                config_path,
+                write,
+                force,
+                interface,
+                timezone,
+                data_dir,
+            };
+            match run_init(&opts, runtime.env_probe()) {
+                Ok(outcome) => {
+                    if outcome.wrote {
+                        let _ = writeln!(
+                            out,
+                            "wrote {} (interface={}, timezone={}, data_dir={})",
+                            outcome.config_path.display(),
+                            outcome.interface,
+                            outcome.timezone,
+                            outcome.data_dir
+                        );
+                    } else {
+                        let _ = out.write_all(outcome.toml.as_bytes());
+                    }
+                    0
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    1
+                }
+            }
         }
         Command::CheckConfig { config_path, json } => {
             let report = run_check(&config_path, runtime.env_probe());
@@ -1183,6 +1324,7 @@ mod tests {
         );
 
         for sub in [
+            "init",
             "sample",
             "collect",
             "status",
@@ -2169,6 +2311,268 @@ mod tests {
     }
 
     #[test]
+    fn parses_init_subcommand_and_rejects_invalid_init_flags() {
+        assert_eq!(
+            parse_args(["init"]).unwrap(),
+            Command::Init {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                write: false,
+                force: false,
+                interface: None,
+                timezone: None,
+                data_dir: None,
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "init",
+                "-c",
+                "/tmp/custom.toml",
+                "--write",
+                "--force",
+                "-i",
+                "ens3",
+                "--timezone",
+                "America/New_York",
+                "--data-dir",
+                "/srv/netledger",
+            ])
+            .unwrap(),
+            Command::Init {
+                config_path: PathBuf::from("/tmp/custom.toml"),
+                write: true,
+                force: true,
+                interface: Some("ens3".to_string()),
+                timezone: Some("America/New_York".to_string()),
+                data_dir: Some("/srv/netledger".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "init",
+                "--config=/tmp/c.toml",
+                "--interface=enp1s0",
+                "--timezone=UTC",
+                "--data-dir=/var/lib/nl",
+            ])
+            .unwrap(),
+            Command::Init {
+                config_path: PathBuf::from("/tmp/c.toml"),
+                write: false,
+                force: false,
+                interface: Some("enp1s0".to_string()),
+                timezone: Some("UTC".to_string()),
+                data_dir: Some("/var/lib/nl".to_string()),
+            }
+        );
+
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
+        for args in [
+            vec!["init", "--all"],
+            vec!["init", "--force"],
+            vec!["init", "--json"],
+            vec!["init", "--quiet"],
+            vec!["init", "--days", "7"],
+            vec!["init", "--begin", "2026-01-01"],
+            vec!["init", "--end", "2026-01-31"],
+            vec!["init", "--top", "5"],
+            vec!["init", "--interval", "2"],
+            vec!["init", "--duration", "5"],
+            vec!["init", "--timezone"],
+            vec!["init", "--timezone="],
+            vec!["init", "--data-dir"],
+            vec!["init", "--data-dir="],
+            vec!["status", "--write"],
+            vec!["check-config", "--force"],
+            vec!["sample", "--timezone", "UTC"],
+            vec!["history", "--data-dir", "/tmp"],
+            vec!["live", "--write"],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(args, &rt, &mut out, &mut err);
+            assert_eq!(code, 2);
+            assert!(out.is_empty());
+            assert!(String::from_utf8(err).unwrap().contains("error:"));
+        }
+    }
+
+    #[test]
+    fn runs_init_preview_write_overwrite_and_error_workflows() {
+        struct InitProbe {
+            iface: Option<String>,
+            tz: Option<String>,
+        }
+
+        impl EnvProbe for InitProbe {
+            fn proc_net_dev_readable(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn interface_exists(&self, name: &str) -> bool {
+                self.iface.as_deref() == Some(name)
+            }
+            fn check_data_dir(&self, _path: &Path) -> DataDirStatus {
+                DataDirStatus::Writable
+            }
+            fn detect_primary_interface(&self) -> Option<String> {
+                self.iface.clone()
+            }
+            fn detect_timezone(&self) -> Option<String> {
+                self.tz.clone()
+            }
+        }
+
+        struct InitRuntime {
+            probe: InitProbe,
+            clock: MockClock,
+        }
+
+        impl Runtime for InitRuntime {
+            fn env_probe(&self) -> &dyn EnvProbe {
+                &self.probe
+            }
+            fn clock(&self) -> &dyn Clock {
+                &self.clock
+            }
+            fn counter_source(&self, _interfaces: &[String]) -> Box<dyn CounterSource> {
+                Box::new(SharedSource {
+                    samples: Rc::new(RefCell::new(Vec::new())),
+                })
+            }
+            fn live_sleeper(&self) -> Result<Box<dyn LiveSleeper>, String> {
+                Err("unused in init test".to_string())
+            }
+        }
+
+        let make_rt = |iface: Option<&str>, tz: Option<&str>| InitRuntime {
+            probe: InitProbe {
+                iface: iface.map(str::to_string),
+                tz: tz.map(str::to_string),
+            },
+            clock: MockClock {
+                snap: Rc::new(RefCell::new(ClockSnapshot {
+                    wall_time: "2026-12-04T04:00:00Z".parse().unwrap(),
+                    boot_time_ns: 100_000_000_000,
+                    boot_id: "boot-1".to_string(),
+                })),
+            },
+        };
+
+        let rt = make_rt(Some("ens3"), Some("America/New_York"));
+
+        // 1. Preview prints valid TOML with exit 0 and does not touch disk.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(["init"], &rt, &mut out, &mut err), 0);
+        assert!(err.is_empty());
+        let preview = String::from_utf8(out).unwrap();
+        assert!(preview.contains("name = \"ens3\""));
+        assert!(preview.contains("timezone = \"America/New_York\""));
+        assert!(Config::from_toml_str(&preview).is_ok());
+
+        // 2. --write creates file and check-config succeeds with zero warnings.
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("netledger-cli-init-{}-{nanos}", std::process::id()));
+        let cfg_path = dir.join("config.toml");
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(["init", "--write", "-c", &cfg_str], &rt, &mut out, &mut err),
+            0
+        );
+        assert!(err.is_empty());
+        let summary = String::from_utf8(out).unwrap();
+        assert!(summary.contains("wrote "));
+        assert!(summary.contains("interface=ens3"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(["check-config", "-c", &cfg_str], &rt, &mut out, &mut err),
+            0
+        );
+        assert!(err.is_empty());
+        assert!(String::from_utf8(out).unwrap().contains("status: OK\n"));
+
+        // 3. Re-running --write without --force exits 1 without modifying file.
+        let before = fs::read_to_string(&cfg_path).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["init", "--write", "-c", &cfg_str, "-i", "eth0"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            1
+        );
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("already exists"));
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
+
+        // 4. --write --force overwrites file.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["init", "--write", "--force", "-c", &cfg_str, "-i", "eth0"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        assert!(
+            fs::read_to_string(&cfg_path)
+                .unwrap()
+                .contains("name = \"eth0\"")
+        );
+
+        // 5. Invalid override exits 1 without writing.
+        let bad_path = dir.join("bad.toml");
+        let bad_str = bad_path.to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                [
+                    "init",
+                    "--write",
+                    "-c",
+                    &bad_str,
+                    "--timezone",
+                    "Mars/Phobos"
+                ],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            1
+        );
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("IANA timezone"));
+        assert!(!bad_path.exists());
+
+        // 6. Missing detected interface exits 1 with -i hint.
+        let empty_rt = make_rt(None, None);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(["init"], &empty_rt, &mut out, &mut err), 1);
+        assert!(out.is_empty());
+        assert!(String::from_utf8(err).unwrap().contains("-i <NAME>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn status_all_cli_renders_multi_interface_table_compact_and_json() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2282,14 +2686,17 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["timezone"], "UTC");
+        assert_eq!(json["anomalies"]["reboots"], 0);
         assert_eq!(json["interfaces"].as_array().unwrap().len(), 2);
         assert_eq!(json["interfaces"][0]["interface"], "eth0");
         assert_eq!(json["interfaces"][0]["primary"], true);
         assert_eq!(json["interfaces"][0]["missing"], false);
         assert_eq!(json["interfaces"][0]["today"]["total_bytes"], 6_144);
+        assert!(json["interfaces"][0].get("anomalies").is_none());
         assert_eq!(json["interfaces"][1]["interface"], "wg0");
         assert_eq!(json["interfaces"][1]["primary"], false);
         assert_eq!(json["interfaces"][1]["missing"], true);
+        assert!(json["interfaces"][1].get("anomalies").is_none());
 
         // 4. --all with -i fails with exit code 2
         let mut out = Vec::new();
@@ -2400,7 +2807,7 @@ mod tests {
         assert_eq!(json["rows"][0]["period"], "2025-12-31");
         assert_eq!(json["rows"][1]["period"], "2026-01-01");
 
-        // Table output includes effective window range, top metadata, and total row
+        // Unbounded --top omits synthetic window_start/window_end from header and includes total row
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert_eq!(
@@ -2413,7 +2820,7 @@ mod tests {
             0
         );
         let table = String::from_utf8(out).unwrap();
-        assert!(table.starts_with("eth0 daily 2025-01-01..2026-01-01 (UTC, top 1)\n"));
+        assert!(table.starts_with("eth0 daily (UTC, top 1)\n"));
         assert!(table.contains("2025-12-31"));
         assert!(table.contains("\ntotal "));
 

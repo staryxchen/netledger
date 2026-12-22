@@ -5,6 +5,7 @@ use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use jiff::tz::TimeZone;
 use serde::Serialize;
 
 use crate::cgroup::{self, CGROUP_MOUNT, CgroupTree};
@@ -103,6 +104,18 @@ pub trait EnvProbe {
     fn cgroup_tree(&self) -> Option<&dyn CgroupTree> {
         None
     }
+
+    /// Detects the host's primary network interface in read-only mode (IPv4 default route,
+    /// IPv6 default route, then sysfs fallback). Defaults to `None` for minimal test probes.
+    fn detect_primary_interface(&self) -> Option<String> {
+        None
+    }
+
+    /// Detects the host's IANA timezone in read-only mode (`/etc/localtime` symlink target,
+    /// then `/etc/timezone`). Defaults to `None` for minimal test probes.
+    fn detect_timezone(&self) -> Option<String> {
+        None
+    }
 }
 
 #[derive(Debug, Default)]
@@ -134,6 +147,193 @@ impl EnvProbe for LinuxEnvProbe {
     fn cgroup_tree(&self) -> Option<&dyn CgroupTree> {
         Some(&FsCgroupTree)
     }
+
+    fn detect_primary_interface(&self) -> Option<String> {
+        detect_primary_interface_from_paths(
+            Path::new("/proc/net/route"),
+            Path::new("/proc/net/ipv6_route"),
+            Path::new("/sys/class/net"),
+        )
+    }
+
+    fn detect_timezone(&self) -> Option<String> {
+        detect_timezone_from_paths(Path::new("/etc/localtime"), Path::new("/etc/timezone"))
+    }
+}
+
+const RTF_UP: u32 = 0x0001;
+const RTF_REJECT: u32 = 0x0200;
+
+fn is_excluded_default_interface(name: &str) -> bool {
+    name.is_empty() || matches!(name, "lo" | "sit0" | "*")
+}
+
+/// Parses `/proc/net/route` for active IPv4 default routes (`Destination == 00000000`,
+/// `Mask == 00000000`, `RTF_UP` set, and `RTF_REJECT` clear) and returns the interface with
+/// the lowest metric.
+fn parse_ipv4_default_route(text: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for (idx, line) in text.lines().enumerate() {
+        if idx == 0 && line.trim_start().starts_with("Iface") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 8 {
+            continue;
+        }
+        let iface = cols[0];
+        if is_excluded_default_interface(iface) {
+            continue;
+        }
+        let Ok(dest) = u32::from_str_radix(cols[1], 16) else {
+            continue;
+        };
+        if dest != 0 {
+            continue;
+        }
+        let Ok(mask) = u32::from_str_radix(cols[7], 16) else {
+            continue;
+        };
+        if mask != 0 {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(cols[3], 16) else {
+            continue;
+        };
+        if (flags & RTF_UP) == 0 || (flags & RTF_REJECT) != 0 {
+            continue;
+        }
+        let Ok(metric) = cols[6].parse::<u32>() else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((metric, iface.to_string()));
+        }
+    }
+    best.map(|(_, iface)| iface)
+}
+
+/// Parses `/proc/net/ipv6_route` for active IPv6 default routes (`::/0` with `RTF_UP` set
+/// and `RTF_REJECT` clear) and returns the interface with the lowest metric.
+fn parse_ipv6_default_route(text: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 10 {
+            continue;
+        }
+        if cols[0] != "00000000000000000000000000000000" {
+            continue;
+        }
+        let Ok(prefix_len) = u32::from_str_radix(cols[1], 16) else {
+            continue;
+        };
+        if prefix_len != 0 {
+            continue;
+        }
+        let Ok(metric) = u32::from_str_radix(cols[5], 16) else {
+            continue;
+        };
+        let Ok(flags) = u32::from_str_radix(cols[8], 16) else {
+            continue;
+        };
+        if (flags & RTF_UP) == 0 || (flags & RTF_REJECT) != 0 {
+            continue;
+        }
+        let iface = cols[9];
+        if is_excluded_default_interface(iface) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((metric, iface.to_string()));
+        }
+    }
+    best.map(|(_, iface)| iface)
+}
+
+/// Fallback interface discovery under `/sys/class/net`: chooses the first sorted
+/// non-loopback interface (excluding `lo`, `sit0`, and `*`) that has a `device` symlink.
+fn detect_sysfs_fallback_interface(sys_class_net: &Path) -> Option<String> {
+    for name in list_sys_class_net(sys_class_net) {
+        if is_excluded_default_interface(&name) {
+            continue;
+        }
+        let iface_dir = sys_class_net.join(&name);
+        if let Ok(iface_type) = fs::read_to_string(iface_dir.join("type")) {
+            if iface_type.trim() == "772" {
+                continue;
+            }
+        }
+        let device_link = iface_dir.join("device");
+        let is_device_symlink = fs::symlink_metadata(&device_link)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_device_symlink {
+            return Some(name);
+        }
+    }
+    None
+}
+
+fn detect_primary_interface_from_paths(
+    ipv4_route: &Path,
+    ipv6_route: &Path,
+    sys_class_net: &Path,
+) -> Option<String> {
+    if let Ok(text) = fs::read_to_string(ipv4_route) {
+        if let Some(iface) = parse_ipv4_default_route(&text) {
+            return Some(iface);
+        }
+    }
+    if let Ok(text) = fs::read_to_string(ipv6_route) {
+        if let Some(iface) = parse_ipv6_default_route(&text) {
+            return Some(iface);
+        }
+    }
+    detect_sysfs_fallback_interface(sys_class_net)
+}
+
+fn validate_iana_timezone(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if TimeZone::get(trimmed).is_ok() {
+        return Some(trimmed.to_string());
+    }
+    for prefix in ["posix/", "right/"] {
+        if let Some(stripped) = trimmed.strip_prefix(prefix) {
+            if !stripped.is_empty() && TimeZone::get(stripped).is_ok() {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_zoneinfo_timezone(target: &Path) -> Option<String> {
+    let text = target.to_str()?;
+    let (_, after) = text.rsplit_once("zoneinfo/")?;
+    validate_iana_timezone(after)
+}
+
+fn detect_timezone_from_paths(localtime_path: &Path, etc_timezone_path: &Path) -> Option<String> {
+    if let Ok(target) = fs::read_link(localtime_path) {
+        if let Some(tz) = extract_zoneinfo_timezone(&target) {
+            return Some(tz);
+        }
+    }
+    if let Ok(canonical) = fs::canonicalize(localtime_path) {
+        if let Some(tz) = extract_zoneinfo_timezone(&canonical) {
+            return Some(tz);
+        }
+    }
+    if let Ok(text) = fs::read_to_string(etc_timezone_path) {
+        if let Some(tz) = validate_iana_timezone(&text) {
+            return Some(tz);
+        }
+    }
+    None
 }
 
 fn list_sys_class_net(dir: &Path) -> Vec<String> {
@@ -1620,5 +1820,156 @@ CapAmb:\t0000000000000000\n";
             json_with_units["summary"]["services"]["units"],
             serde_json::json!(["app.service", "ssh.socket"])
         );
+    }
+
+    #[test]
+    fn parses_ipv4_default_route_with_lowest_metric_and_rtf_up() {
+        let route = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+eth0\t00000000\t0100A8C0\t0002\t0\t0\t10\t00000000\t0\t0\t0
+lo\t00000000\t00000000\t0001\t0\t0\t1\t00000000\t0\t0\t0
+enp1s0\t00000000\t0100A8C0\t0003\t0\t0\t200\t00000000\t0\t0\t0
+ens3\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+wg0\t00000000\t00000000\t0001\t0\t0\t50\tFF000000\t0\t0\t0
+ens3\t0000A8C0\t00000000\t0001\t0\t0\t10\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(parse_ipv4_default_route(route).as_deref(), Some("ens3"));
+
+        let no_default = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+ens3\t0000A8C0\t00000000\t0001\t0\t0\t10\t00FFFFFF\t0\t0\t0
+";
+        assert_eq!(parse_ipv4_default_route(no_default), None);
+    }
+
+    #[test]
+    fn ignores_ipv4_reject_deviceless_and_truncated_default_routes() {
+        let route = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+*\t00000000\t00000000\t0201\t0\t0\t1\t00000000\t0\t0\t0
+*\t00000000\t00000000\t0001\t0\t0\t2\t00000000\t0\t0\t0
+eth0\t00000000\t00000000\t0201\t0\t0\t5\t00000000\t0\t0\t0
+eth1\t00000000\t0100A8C0\t0003\t0\t0\t10
+ens3\t00000000\t0100A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0
+";
+        assert_eq!(parse_ipv4_default_route(route).as_deref(), Some("ens3"));
+
+        let reject_only = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT
+*\t00000000\t00000000\t0201\t0\t0\t1\t00000000\t0\t0\t0
+eth0\t00000000\t00000000\t0201\t0\t0\t5\t00000000\t0\t0\t0
+eth1\t00000000\t0100A8C0\t0003\t0\t0\t10
+";
+        assert_eq!(parse_ipv4_default_route(reject_only), None);
+    }
+
+    #[test]
+    fn parses_ipv6_default_route_fallback() {
+        let ipv6_route = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000001 00200201 lo
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000100 00000001 00000000 00050003 enp1s0
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000064 00000001 00000000 00050003 ens3
+20010db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000010 00000001 00000000 00000001 eth0
+";
+        assert_eq!(
+            parse_ipv6_default_route(ipv6_route).as_deref(),
+            Some("ens3")
+        );
+
+        let rejected_only = "\
+00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000001 00000001 00000000 00000201 ens3
+";
+        assert_eq!(parse_ipv6_default_route(rejected_only), None);
+    }
+
+    #[test]
+    fn falls_back_to_sysfs_device_symlink_excluding_lo_and_sit0() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "netledger-sysfs-fallback-{}-{nanos}",
+            std::process::id()
+        ));
+        let sys_net = dir.join("sys_class_net");
+        let dev_target = dir.join("pci_dev");
+        fs::create_dir_all(&dev_target).unwrap();
+
+        // lo and sit0 even with device symlink must be ignored; wg0 has no device symlink.
+        for name in ["lo", "sit0", "wg0", "ens3", "enp1s0"] {
+            fs::create_dir_all(sys_net.join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(&dev_target, sys_net.join("lo").join("device")).unwrap();
+        std::os::unix::fs::symlink(&dev_target, sys_net.join("sit0").join("device")).unwrap();
+        std::os::unix::fs::symlink(&dev_target, sys_net.join("ens3").join("device")).unwrap();
+        std::os::unix::fs::symlink(&dev_target, sys_net.join("enp1s0").join("device")).unwrap();
+
+        // Sorted alphabetically: enp1s0 comes before ens3.
+        assert_eq!(
+            detect_sysfs_fallback_interface(&sys_net).as_deref(),
+            Some("enp1s0")
+        );
+
+        // When no routes exist, detect_primary_interface_from_paths uses sysfs fallback.
+        let missing_v4 = dir.join("missing_v4");
+        let missing_v6 = dir.join("missing_v6");
+        assert_eq!(
+            detect_primary_interface_from_paths(&missing_v4, &missing_v6, &sys_net).as_deref(),
+            Some("enp1s0")
+        );
+
+        // Remove device symlinks from enp1s0 and ens3 -> returns None.
+        fs::remove_file(sys_net.join("enp1s0").join("device")).unwrap();
+        fs::remove_file(sys_net.join("ens3").join("device")).unwrap();
+        assert_eq!(detect_sysfs_fallback_interface(&sys_net), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_timezone_from_localtime_symlink_and_etc_timezone_fallback() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "netledger-tz-detect-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let localtime = dir.join("localtime");
+        let etc_tz = dir.join("timezone");
+
+        // 1. /etc/localtime symlink pointing to zoneinfo/America/New_York
+        std::os::unix::fs::symlink("/usr/share/zoneinfo/America/New_York", &localtime).unwrap();
+        fs::write(&etc_tz, "Asia/Shanghai\n").unwrap();
+        assert_eq!(
+            detect_timezone_from_paths(&localtime, &etc_tz).as_deref(),
+            Some("America/New_York")
+        );
+
+        // 2. Relative symlink ../usr/share/zoneinfo/Asia/Tokyo
+        fs::remove_file(&localtime).unwrap();
+        std::os::unix::fs::symlink("../usr/share/zoneinfo/Asia/Tokyo", &localtime).unwrap();
+        assert_eq!(
+            detect_timezone_from_paths(&localtime, &etc_tz).as_deref(),
+            Some("Asia/Tokyo")
+        );
+
+        // 3. Invalid symlink target falls back to /etc/timezone
+        fs::remove_file(&localtime).unwrap();
+        std::os::unix::fs::symlink("/usr/share/zoneinfo/Mars/Olympus", &localtime).unwrap();
+        assert_eq!(
+            detect_timezone_from_paths(&localtime, &etc_tz).as_deref(),
+            Some("Asia/Shanghai")
+        );
+
+        // 4. Missing localtime + invalid /etc/timezone returns None
+        fs::remove_file(&localtime).unwrap();
+        fs::write(&etc_tz, "Not/A_Timezone\n").unwrap();
+        assert_eq!(detect_timezone_from_paths(&localtime, &etc_tz), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

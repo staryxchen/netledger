@@ -70,11 +70,13 @@ elif mode == "status":
 elif mode == "status_all":
     assert data["schema_version"] == 1
     assert data["timezone"] == "UTC"
+    assert isinstance(data["anomalies"], dict)
     assert isinstance(data["interfaces"], list) and len(data["interfaces"]) == 1
     entry = data["interfaces"][0]
     assert entry["interface"] == "lo"
     assert entry["primary"] is True
     assert entry["missing"] is False
+    assert "anomalies" not in entry
     assert entry["today"]["total_bytes"] == entry["today"]["rx_bytes"] + entry["today"]["tx_bytes"]
 elif mode == "history":
     assert data["schema_version"] == 1
@@ -194,7 +196,7 @@ status_all_compact="$("$bin_path" status -c "$cfg_path" --all --compact)"
 grep -q "^lo today=" <<<"$status_all_compact"
 status_all_json="$("$bin_path" status -c "$cfg_path" --all --json)"
 if command -v jq >/dev/null 2>&1; then
-  assert_json "$status_all_json" '.schema_version == 1 and .timezone == "UTC" and (.interfaces | length == 1) and .interfaces[0].interface == "lo" and .interfaces[0].primary == true'
+  assert_json "$status_all_json" '.schema_version == 1 and .timezone == "UTC" and (.anomalies | type == "object") and (.interfaces | length == 1) and .interfaces[0].interface == "lo" and .interfaces[0].primary == true and (.interfaces[0] | has("anomalies") | not)'
 else
   assert_json "$status_all_json" "status_all"
 fi

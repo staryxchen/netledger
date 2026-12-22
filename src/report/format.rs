@@ -4,32 +4,30 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use super::aggregate::{
-    AllStatusReport, ByteCount, HealthSurface, HistoryGranularity, HistoryReport, ServiceStatusRow,
-    SignedByteCount, StatusReport,
+    AllStatusEntry, AllStatusReport, ByteCount, DayStatus, HealthSurface, HistoryGranularity,
+    HistoryReport, MonthStatus, ServiceStatusRow, SignedByteCount, StatusReport,
+    UnattributedStatus,
 };
 use crate::ledger::AnomalyCounts;
 use crate::units::{format_bytes, format_rate_per_day, format_signed_bytes};
 
 const MIN_NUMERIC_COL_WIDTH: usize = 12;
 
-impl StatusReport {
-    pub fn render_table(&self, tz: &TimeZone) -> String {
-        let cells = self.formatted_summary_cells();
-        let col_width = cells
-            .today
-            .iter()
-            .chain(cells.month.iter())
-            .map(String::len)
-            .fold(MIN_NUMERIC_COL_WIDTH, usize::max);
+struct StatusSection<'a> {
+    interface: &'a str,
+    timezone: &'a str,
+    updated_at: Option<&'a str>,
+    missing: bool,
+    stale: bool,
+    stale_age_seconds: Option<u64>,
+    today: &'a DayStatus,
+    month: &'a MonthStatus,
+    services: Option<&'a [ServiceStatusRow]>,
+    unattributed: Option<UnattributedStatus>,
+    collect_health: Option<&'a HealthSurface>,
+}
 
-        let mut out = String::new();
-        self.append_summary_section(&mut out, tz, false, col_width, &cells);
-        if let Some(summary) = format_anomalies(&self.anomalies) {
-            let _ = writeln!(out, "anomalies: {summary}");
-        }
-        out
-    }
-
+impl StatusSection<'_> {
     fn formatted_summary_cells(&self) -> StatusSummaryCells {
         StatusSummaryCells {
             today: [
@@ -55,12 +53,8 @@ impl StatusReport {
         col_width: usize,
         cells: &StatusSummaryCells,
     ) {
-        let updated_label = format_updated_label(
-            self.updated_at.as_deref(),
-            self.stale,
-            self.stale_age_seconds,
-            tz,
-        );
+        let updated_label =
+            format_updated_label(self.updated_at, self.stale, self.stale_age_seconds, tz);
         if mark_primary {
             let _ = writeln!(
                 out,
@@ -104,7 +98,7 @@ impl StatusReport {
         }
     }
 
-    pub fn render_compact(&self) -> String {
+    fn render_compact(&self) -> String {
         let mut line = format!(
             "{} today={} (rx={} tx={}) month={} avg={} est={}",
             self.interface,
@@ -134,21 +128,17 @@ impl StatusReport {
         line
     }
 
-    pub fn render_json(&self) -> String {
-        serde_json::to_string_pretty(self).expect("StatusReport serialization never fails")
-    }
-
     fn append_services(&self, out: &mut String) {
-        let has_rows = self.services.as_ref().is_some_and(|rows| !rows.is_empty());
+        let has_rows = self.services.is_some_and(|rows| !rows.is_empty());
         if !has_rows && self.collect_health.is_none() {
             return;
         }
         let _ = writeln!(out);
         let _ = writeln!(out, "services (primary {}):", self.interface);
-        if let Some(health) = &self.collect_health {
+        if let Some(health) = self.collect_health {
             let _ = writeln!(out, "  {}", format_health_line(health));
         }
-        let Some(rows) = &self.services else {
+        let Some(rows) = self.services else {
             return;
         };
         let Some(unattributed) = &self.unattributed else {
@@ -188,7 +178,6 @@ impl StatusReport {
         if let Some(today) = self.unattributed.and_then(|item| item.today) {
             let count = self
                 .services
-                .as_ref()
                 .map(|rows| rows.iter().filter(|row| row.today.is_some()).count())
                 .unwrap_or(0);
             parts.push(format!("svc={count}"));
@@ -197,7 +186,7 @@ impl StatusReport {
                 format_signed_bytes(today.total_bytes)
             ));
         }
-        if let Some(health) = &self.collect_health {
+        if let Some(health) = self.collect_health {
             parts.push(format_compact_health(health));
         }
         if parts.is_empty() {
@@ -208,12 +197,76 @@ impl StatusReport {
     }
 }
 
-impl AllStatusReport {
+impl StatusReport {
+    fn as_section(&self) -> StatusSection<'_> {
+        StatusSection {
+            interface: &self.interface,
+            timezone: &self.timezone,
+            updated_at: self.updated_at.as_deref(),
+            missing: self.missing,
+            stale: self.stale,
+            stale_age_seconds: self.stale_age_seconds,
+            today: &self.today,
+            month: &self.month,
+            services: self.services.as_deref(),
+            unattributed: self.unattributed,
+            collect_health: self.collect_health.as_ref(),
+        }
+    }
+
     pub fn render_table(&self, tz: &TimeZone) -> String {
-        let all_cells: Vec<StatusSummaryCells> = self
+        let section = self.as_section();
+        let cells = section.formatted_summary_cells();
+        let col_width = cells
+            .today
+            .iter()
+            .chain(cells.month.iter())
+            .map(String::len)
+            .fold(MIN_NUMERIC_COL_WIDTH, usize::max);
+
+        let mut out = String::new();
+        section.append_summary_section(&mut out, tz, false, col_width, &cells);
+        if let Some(summary) = format_anomalies(&self.anomalies) {
+            let _ = writeln!(out, "anomalies: {summary}");
+        }
+        out
+    }
+
+    pub fn render_compact(&self) -> String {
+        self.as_section().render_compact()
+    }
+
+    pub fn render_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("StatusReport serialization never fails")
+    }
+}
+
+impl AllStatusReport {
+    fn entry_section<'a>(&'a self, entry: &'a AllStatusEntry) -> StatusSection<'a> {
+        StatusSection {
+            interface: &entry.interface,
+            timezone: &self.timezone,
+            updated_at: self.updated_at.as_deref(),
+            missing: entry.missing,
+            stale: self.stale,
+            stale_age_seconds: self.stale_age_seconds,
+            today: &entry.today,
+            month: &entry.month,
+            services: entry.services.as_deref(),
+            unattributed: entry.unattributed,
+            collect_health: entry.collect_health.as_ref(),
+        }
+    }
+
+    pub fn render_table(&self, tz: &TimeZone) -> String {
+        let sections: Vec<StatusSection<'_>> = self
             .interfaces
             .iter()
-            .map(|entry| entry.status.formatted_summary_cells())
+            .map(|entry| self.entry_section(entry))
+            .collect();
+        let all_cells: Vec<StatusSummaryCells> = sections
+            .iter()
+            .map(StatusSection::formatted_summary_cells)
             .collect();
         let col_width = all_cells
             .iter()
@@ -222,19 +275,19 @@ impl AllStatusReport {
             .fold(MIN_NUMERIC_COL_WIDTH, usize::max);
 
         let mut out = String::new();
-        for (idx, (entry, cells)) in self.interfaces.iter().zip(all_cells.iter()).enumerate() {
+        for (idx, ((entry, section), cells)) in self
+            .interfaces
+            .iter()
+            .zip(sections.iter())
+            .zip(all_cells.iter())
+            .enumerate()
+        {
             if idx > 0 {
                 let _ = writeln!(out);
             }
-            entry
-                .status
-                .append_summary_section(&mut out, tz, entry.primary, col_width, cells);
+            section.append_summary_section(&mut out, tz, entry.primary, col_width, cells);
         }
-        if let Some(summary) = self
-            .interfaces
-            .first()
-            .and_then(|entry| format_anomalies(&entry.status.anomalies))
-        {
+        if let Some(summary) = format_anomalies(&self.anomalies) {
             let _ = writeln!(out, "anomalies: {summary}");
         }
         out
@@ -243,7 +296,7 @@ impl AllStatusReport {
     pub fn render_compact(&self) -> String {
         let mut out = String::new();
         for entry in &self.interfaces {
-            out.push_str(&entry.status.render_compact());
+            out.push_str(&self.entry_section(entry).render_compact());
         }
         out
     }
@@ -291,15 +344,44 @@ impl HistoryReport {
             meta.push(format!("top {top}"));
         }
         let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "{} {} {}..{} ({})",
-            self.interface,
-            self.granularity,
-            self.window_start,
-            self.window_end,
-            meta.join(", ")
-        );
+        match (self.window_start.as_deref(), self.window_end.as_deref()) {
+            (Some(start), Some(end)) => {
+                let _ = writeln!(
+                    out,
+                    "{} {} {start}..{end} ({})",
+                    self.interface,
+                    self.granularity,
+                    meta.join(", ")
+                );
+            }
+            (Some(start), None) => {
+                let _ = writeln!(
+                    out,
+                    "{} {} from {start} ({})",
+                    self.interface,
+                    self.granularity,
+                    meta.join(", ")
+                );
+            }
+            (None, Some(end)) => {
+                let _ = writeln!(
+                    out,
+                    "{} {} through {end} ({})",
+                    self.interface,
+                    self.granularity,
+                    meta.join(", ")
+                );
+            }
+            (None, None) => {
+                let _ = writeln!(
+                    out,
+                    "{} {} ({})",
+                    self.interface,
+                    self.granularity,
+                    meta.join(", ")
+                );
+            }
+        }
         if self.stale {
             match self.stale_age_seconds {
                 Some(age) => {

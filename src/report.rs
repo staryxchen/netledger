@@ -251,8 +251,8 @@ mod tests {
         // Daily last 7 days includes Dec 31 and Jan 2 (not Dec 10)
         let daily =
             build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
-        assert_eq!(daily.window_start, "2025-12-27");
-        assert_eq!(daily.window_end, "2026-01-02");
+        assert_eq!(daily.window_start.as_deref(), Some("2025-12-27"));
+        assert_eq!(daily.window_end.as_deref(), Some("2026-01-02"));
         assert_eq!(daily.total.rx_bytes, 1_200);
         assert_eq!(daily.total.tx_bytes, 1_400);
         assert_eq!(daily.total.total_bytes, 2_600);
@@ -275,8 +275,8 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(monthly.window_start, "2025-11");
-        assert_eq!(monthly.window_end, "2026-01");
+        assert_eq!(monthly.window_start.as_deref(), Some("2025-11"));
+        assert_eq!(monthly.window_end.as_deref(), Some("2026-01"));
         assert_eq!(monthly.total.rx_bytes, 1_600);
         assert_eq!(monthly.total.tx_bytes, 2_000);
         assert_eq!(monthly.total.total_bytes, 3_600);
@@ -302,8 +302,8 @@ mod tests {
             false,
         )
         .unwrap();
-        assert_eq!(empty_hist.window_start, "2025-12-27");
-        assert_eq!(empty_hist.window_end, "2026-01-02");
+        assert_eq!(empty_hist.window_start.as_deref(), Some("2025-12-27"));
+        assert_eq!(empty_hist.window_end.as_deref(), Some("2026-01-02"));
         assert_eq!(empty_hist.total.rx_bytes, 0);
         assert_eq!(empty_hist.total.tx_bytes, 0);
         assert_eq!(empty_hist.total.total_bytes, 0);
@@ -1330,8 +1330,8 @@ mod tests {
             timezone: "UTC".to_string(),
             granularity: HistoryGranularity::Daily,
             limit: 7,
-            window_start: "2026-11-28".to_string(),
-            window_end: "2026-12-04".to_string(),
+            window_start: Some("2026-11-28".to_string()),
+            window_end: Some("2026-12-04".to_string()),
             total: ByteCount {
                 rx_bytes: 1_048_575,
                 tx_bytes: 0,
@@ -1471,22 +1471,23 @@ mod tests {
         assert_eq!(report.schema_version, 1);
         assert_eq!(report.timezone, "UTC");
         assert_eq!(report.updated_at.as_deref(), Some("2026-12-04T12:00:00Z"));
+        assert_eq!(report.anomalies.reboots, 2);
         assert!(!report.stale);
         assert_eq!(report.interfaces.len(), 3);
-        assert_eq!(report.interfaces[0].status.interface, "wg0");
+        assert_eq!(report.interfaces[0].interface, "wg0");
         assert!(!report.interfaces[0].primary);
-        assert!(report.interfaces[0].status.services.is_none());
-        assert!(report.interfaces[0].status.collect_health.is_none());
-        assert_eq!(report.interfaces[1].status.interface, "eth0");
+        assert!(report.interfaces[0].services.is_none());
+        assert!(report.interfaces[0].collect_health.is_none());
+        assert_eq!(report.interfaces[1].interface, "eth0");
         assert!(report.interfaces[1].primary);
-        assert!(report.interfaces[1].status.services.is_some());
-        assert!(report.interfaces[1].status.unattributed.is_some());
-        assert!(report.interfaces[1].status.collect_health.is_some());
-        assert_eq!(report.interfaces[2].status.interface, "eth1");
+        assert!(report.interfaces[1].services.is_some());
+        assert!(report.interfaces[1].unattributed.is_some());
+        assert!(report.interfaces[1].collect_health.is_some());
+        assert_eq!(report.interfaces[2].interface, "eth1");
         assert!(!report.interfaces[2].primary);
-        assert!(report.interfaces[2].status.missing);
-        assert!(report.interfaces[2].status.services.is_none());
-        assert!(report.interfaces[2].status.collect_health.is_none());
+        assert!(report.interfaces[2].missing);
+        assert!(report.interfaces[2].services.is_none());
+        assert!(report.interfaces[2].collect_health.is_none());
 
         // Table preserves config order, primary tag, shared column alignment, services only on primary,
         // missing note on eth1, and single global anomalies line.
@@ -1540,27 +1541,32 @@ mod tests {
         assert!(compact_lines[2].contains("[missing]"));
         assert!(!compact_lines[2].contains("svc="));
 
-        // JSON serializes cleanly (including negative i128 unattributed values on primary).
+        // JSON serializes cleanly with global top-level anomalies (not duplicated per interface)
+        // and negative i128 unattributed values on primary.
         let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["timezone"], "UTC");
         assert_eq!(json["updated_at"], "2026-12-04T12:00:00Z");
+        assert_eq!(json["anomalies"]["reboots"], 2);
         assert_eq!(json["stale"], false);
         assert!(json.get("stale_age_seconds").is_none());
         let ifaces = json["interfaces"].as_array().unwrap();
         assert_eq!(ifaces.len(), 3);
         assert_eq!(ifaces[0]["interface"], "wg0");
         assert_eq!(ifaces[0]["primary"], false);
+        assert!(ifaces[0].get("anomalies").is_none());
         assert!(ifaces[0].get("services").is_none());
         assert!(ifaces[0].get("collect_health").is_none());
         assert_eq!(ifaces[1]["interface"], "eth0");
         assert_eq!(ifaces[1]["primary"], true);
+        assert!(ifaces[1].get("anomalies").is_none());
         assert_eq!(ifaces[1]["services"][0]["unit"], "app.service");
         assert_eq!(ifaces[1]["unattributed"]["today"]["rx_bytes"], -500);
         assert_eq!(ifaces[1]["collect_health"]["bpf"], "degraded");
         assert_eq!(ifaces[2]["interface"], "eth1");
         assert_eq!(ifaces[2]["primary"], false);
         assert_eq!(ifaces[2]["missing"], true);
+        assert!(ifaces[2].get("anomalies").is_none());
         assert!(ifaces[2].get("services").is_none());
 
         let _ = fs::remove_dir_all(&dir);
@@ -1613,10 +1619,10 @@ mod tests {
         let by_svc =
             build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, true).unwrap();
 
-        assert_eq!(plain.window_start, "2026-11-28");
-        assert_eq!(plain.window_end, "2026-12-04");
-        assert_eq!(by_svc.window_start, "2026-11-28");
-        assert_eq!(by_svc.window_end, "2026-12-04");
+        assert_eq!(plain.window_start.as_deref(), Some("2026-11-28"));
+        assert_eq!(plain.window_end.as_deref(), Some("2026-12-04"));
+        assert_eq!(by_svc.window_start.as_deref(), Some("2026-11-28"));
+        assert_eq!(by_svc.window_end.as_deref(), Some("2026-12-04"));
         assert_eq!(plain.total.rx_bytes, 4_000);
         assert_eq!(plain.total.tx_bytes, 6_000);
         assert_eq!(plain.total.total_bytes, 10_000);
@@ -1759,8 +1765,8 @@ mod tests {
         assert_eq!(bounded.rows.len(), 2);
         assert_eq!(bounded.rows[0].period, "2025-12-31");
         assert_eq!(bounded.rows[1].period, "2026-01-01");
-        assert_eq!(bounded.window_start, "2025-12-31");
-        assert_eq!(bounded.window_end, "2026-01-01");
+        assert_eq!(bounded.window_start.as_deref(), Some("2025-12-31"));
+        assert_eq!(bounded.window_end.as_deref(), Some("2026-01-01"));
         assert_eq!(bounded.total.rx_bytes, 6_000);
         assert_eq!(bounded.total.tx_bytes, 9_000);
         assert_eq!(bounded.total.total_bytes, 15_000);
@@ -1781,8 +1787,9 @@ mod tests {
         assert_eq!(bounded_json["end"], "2026-01-01");
         assert!(bounded_json.get("top").is_none());
 
-        // 3. --top without --begin discovers earliest archive year, sorts by total desc then period desc,
-        //    preserves --by-service breakdown, and sums only returned interface-level rows into total.
+        // 3. --top without --begin/--end discovers earliest archive year internally, sorts by total
+        //    desc then period desc, omits synthetic window_start/window_end, preserves --by-service
+        //    breakdown, and sums only returned interface-level rows into total.
         let top2 = build_history_with_query(
             &cfg,
             None,
@@ -1804,8 +1811,8 @@ mod tests {
         // Tie at 5000 bytes: 2026-01-02 ranks ahead of 2025-12-31.
         assert_eq!(top2.rows[1].period, "2026-01-02");
         assert_eq!(top2.rows[1].total_bytes, 5_000);
-        assert_eq!(top2.window_start, "2025-01-01");
-        assert_eq!(top2.window_end, "2026-01-02");
+        assert_eq!(top2.window_start, None);
+        assert_eq!(top2.window_end, None);
         assert_eq!(top2.total.rx_bytes, 6_500);
         assert_eq!(top2.total.tx_bytes, 8_500);
         assert_eq!(top2.total.total_bytes, 15_000);
@@ -1815,13 +1822,10 @@ mod tests {
         );
         assert_eq!(top2.rows[0].unattributed.unwrap().total_bytes, 6_000);
         assert_eq!(top2.rows[1].unattributed.unwrap().total_bytes, 3_000);
-        assert!(
-            top2.render_table()
-                .starts_with("eth0 daily 2025-01-01..2026-01-02 (UTC, top 2)\n")
-        );
+        assert!(top2.render_table().starts_with("eth0 daily (UTC, top 2)\n"));
         let top2_json: serde_json::Value = serde_json::from_str(&top2.render_json()).unwrap();
-        assert_eq!(top2_json["window_start"], "2025-01-01");
-        assert_eq!(top2_json["window_end"], "2026-01-02");
+        assert!(top2_json.get("window_start").is_none());
+        assert!(top2_json.get("window_end").is_none());
         assert_eq!(top2_json["total"]["total_bytes"], 15_000);
         assert_eq!(top2_json["top"], 2);
         assert_eq!(top2_json["limit"], 2);
@@ -1846,8 +1850,8 @@ mod tests {
         .unwrap();
         assert_eq!(combo.rows.len(), 1);
         assert_eq!(combo.rows[0].period, "2025-12-31");
-        assert_eq!(combo.window_start, "2025-12-30");
-        assert_eq!(combo.window_end, "2025-12-31");
+        assert_eq!(combo.window_start.as_deref(), Some("2025-12-30"));
+        assert_eq!(combo.window_end.as_deref(), Some("2025-12-31"));
         assert_eq!(combo.total.total_bytes, 5_000);
         assert!(
             combo
@@ -1855,7 +1859,7 @@ mod tests {
                 .starts_with("eth0 daily 2025-12-30..2025-12-31 (UTC, top 1)\n")
         );
 
-        // 5. --end alone before earliest stored year yields empty rows and "(no data)".
+        // 5. --end alone omits window_start, sets window_end, and renders "through <end>".
         let earlier_end = build_history_with_query(
             &cfg,
             None,
@@ -1872,12 +1876,16 @@ mod tests {
         )
         .unwrap();
         assert!(earlier_end.rows.is_empty());
-        assert_eq!(earlier_end.window_start, "2024-12-31");
-        assert_eq!(earlier_end.window_end, "2024-12-31");
+        assert_eq!(earlier_end.window_start, None);
+        assert_eq!(earlier_end.window_end.as_deref(), Some("2024-12-31"));
         assert_eq!(earlier_end.total.total_bytes, 0);
         let earlier_table = earlier_end.render_table();
-        assert!(earlier_table.starts_with("eth0 daily 2024-12-31..2024-12-31 (UTC)\n"));
+        assert!(earlier_table.starts_with("eth0 daily through 2024-12-31 (UTC)\n"));
         assert!(earlier_table.contains("(no data)"));
+        let earlier_json: serde_json::Value =
+            serde_json::from_str(&earlier_end.render_json()).unwrap();
+        assert!(earlier_json.get("window_start").is_none());
+        assert_eq!(earlier_json["window_end"], "2024-12-31");
 
         // 6. --begin alone (with end omitted) anchors end to today.
         let from_only = build_history_with_query(
@@ -1896,8 +1904,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(from_only.rows.len(), 2);
-        assert_eq!(from_only.window_start, "2026-01-01");
-        assert_eq!(from_only.window_end, "2026-01-02");
+        assert_eq!(from_only.window_start.as_deref(), Some("2026-01-01"));
+        assert_eq!(from_only.window_end.as_deref(), Some("2026-01-02"));
         assert_eq!(from_only.total.total_bytes, 15_000);
         assert!(
             from_only
@@ -1977,10 +1985,16 @@ mod tests {
         )
         .unwrap();
         assert!(empty_top.rows.is_empty());
-        assert_eq!(empty_top.window_start, "2026-01-02");
-        assert_eq!(empty_top.window_end, "2026-01-02");
+        assert_eq!(empty_top.window_start, None);
+        assert_eq!(empty_top.window_end, None);
         assert_eq!(empty_top.total.total_bytes, 0);
-        assert!(empty_top.render_table().contains("(no data)"));
+        let empty_top_table = empty_top.render_table();
+        assert!(empty_top_table.starts_with("eth0 daily (UTC, top 5)\n"));
+        assert!(empty_top_table.contains("(no data)"));
+        let empty_top_json: serde_json::Value =
+            serde_json::from_str(&empty_top.render_json()).unwrap();
+        assert!(empty_top_json.get("window_start").is_none());
+        assert!(empty_top_json.get("window_end").is_none());
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&empty_dir);
