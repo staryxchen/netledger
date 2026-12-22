@@ -122,7 +122,6 @@ self_test_release_rerun_refreshes_initial_notes() {
   (
     trap - EXIT
     set -euo pipefail
-    export GITHUB_REPOSITORY="example/netledger"
     git() { self_test_git "$@"; }
     mode=release
     tag="v9.9.9"
@@ -165,7 +164,7 @@ self_test_release_rerun_refreshes_initial_notes() {
       echo "error: self-test unexpected gh $*" >&2
       return 1
     }
-    run_publish
+    GITHUB_REPOSITORY="example/netledger" run_publish
   )
   if self_test_log_has "$log" '^api '; then
     echo "error: self-test initial re-run listed releases" >&2
@@ -203,7 +202,6 @@ self_test_release_rerun_preserves_other_notes() {
     (
       trap - EXIT
       set -euo pipefail
-      export GITHUB_REPOSITORY="example/netledger"
       git() { self_test_git "$@"; }
       mode=release
       tag="v9.9.9"
@@ -243,7 +241,7 @@ self_test_release_rerun_preserves_other_notes() {
         echo "error: self-test unexpected gh $*" >&2
         return 1
       }
-      run_publish
+      GITHUB_REPOSITORY="example/netledger" run_publish
     )
     if self_test_log_has "$log" '^api '; then
       echo "error: self-test notes-preserving re-run listed releases" >&2
@@ -270,7 +268,6 @@ self_test_initial_create_embeds_sums() {
   (
     trap - EXIT
     set -euo pipefail
-    export GITHUB_REPOSITORY="example/netledger"
     git() { self_test_git "$@"; }
     gh() {
       printf '%s\n' "$*" >>"$log"
@@ -294,7 +291,7 @@ self_test_initial_create_embeds_sums() {
     tag="v9.9.9"
     sha="0123456789abcdef0123456789abcdef01234567"
     dist_dir="${parent}/dist"
-    run_publish
+    GITHUB_REPOSITORY="example/netledger" run_publish
   )
   if grep -q 'release upload ' "$log" || grep -q 'release delete-asset ' "$log"; then
     echo "error: self-test initial create uploaded or pruned before the release existed" >&2
@@ -313,7 +310,6 @@ self_test_release_listing_failure_stops() {
   (
     trap - EXIT
     set -euo pipefail
-    export GITHUB_REPOSITORY="example/netledger"
     git() { self_test_git "$@"; }
     gh() {
       printf '%s\n' "$*" >>"$log"
@@ -332,7 +328,7 @@ self_test_release_listing_failure_stops() {
     tag="v9.9.9"
     sha="0123456789abcdef0123456789abcdef01234567"
     dist_dir="${parent}/dist"
-    run_publish
+    GITHUB_REPOSITORY="example/netledger" run_publish
   ) 2>"$err"
   rc=$?
   set -e
@@ -362,7 +358,6 @@ self_test_notes_view_failure_stops() {
   (
     trap - EXIT
     set -euo pipefail
-    export GITHUB_REPOSITORY="example/netledger"
     git() { self_test_git "$@"; }
     gh() {
       printf '%s\n' "$*" >>"$log"
@@ -383,7 +378,7 @@ self_test_notes_view_failure_stops() {
     tag="v9.9.9"
     sha="0123456789abcdef0123456789abcdef01234567"
     dist_dir="${parent}/dist"
-    run_publish
+    GITHUB_REPOSITORY="example/netledger" run_publish
   ) 2>"$err"
   rc=$?
   set -e
@@ -546,7 +541,6 @@ self_test_dry_run_missing_release_skips_mutations() {
   if ! (
     trap - EXIT
     set -euo pipefail
-    export GITHUB_REPOSITORY="example/netledger"
     git() { self_test_dry_run_git "$@"; }
     gh() {
       printf '%s\n' "$*" >>"$log"
@@ -566,7 +560,7 @@ self_test_dry_run_missing_release_skips_mutations() {
     sha="0123456789abcdef0123456789abcdef01234567"
     dist_dir="${parent}/dist"
     dry_run=true
-    run_publish
+    GITHUB_REPOSITORY="example/netledger" run_publish
   ) >"$out"; then
     echo "error: self-test dry-run of a missing release failed" >&2
     cat "$out" >&2
@@ -596,7 +590,6 @@ self_test_dry_run_existing_release_skips_mutations() {
   if ! (
     trap - EXIT
     set -euo pipefail
-    export GITHUB_REPOSITORY="example/netledger"
     git() { self_test_dry_run_git "$@"; }
     gh() {
       printf '%s\n' "$*" >>"$log"
@@ -622,7 +615,7 @@ self_test_dry_run_existing_release_skips_mutations() {
     sha="0123456789abcdef0123456789abcdef01234567"
     dist_dir="${parent}/dist"
     dry_run=true
-    run_publish
+    GITHUB_REPOSITORY="example/netledger" run_publish
   ) >"$out"; then
     echo "error: self-test dry-run of an existing release failed" >&2
     cat "$out" >&2
@@ -655,7 +648,6 @@ self_test_dry_run_existing_listing_failure_stops() {
   (
     trap - EXIT
     set -euo pipefail
-    export GITHUB_REPOSITORY="example/netledger"
     git() { self_test_dry_run_git "$@"; }
     gh() {
       printf '%s\n' "$*" >>"$log"
@@ -681,7 +673,7 @@ self_test_dry_run_existing_listing_failure_stops() {
     sha="0123456789abcdef0123456789abcdef01234567"
     dist_dir="${parent}/dist"
     dry_run=true
-    run_publish
+    GITHUB_REPOSITORY="example/netledger" run_publish
   ) >"${parent}/out" 2>"$err"
   rc=$?
   set -e
