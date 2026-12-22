@@ -170,10 +170,11 @@ pub fn split_across_days(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SampleOutcome {
     pub sampled_at: Timestamp,
+    /// Zero-allocation active ledger date for this sample, asserted by integration invariant tests.
     pub active_date: Date,
     pub deltas: BTreeMap<EntityKey, TrafficBytes>,
     pub missing_entities: Vec<EntityKey>,
-    pub flushed_days: usize,
+    /// Zero-allocation anomaly counts observed in this sample, asserted by integration invariant tests.
     pub anomalies: AnomalyCounts,
 }
 
@@ -396,7 +397,6 @@ pub fn sample_once_with(
         .clock_jumps
         .saturating_add(sample_anomalies.clock_jumps);
 
-    let flushed_count = flushed_days.values().filter(|b| !b.is_empty()).count();
     store.commit(&lock, &flushed_days, &next_state)?;
 
     Ok(SampleOutcome {
@@ -404,7 +404,6 @@ pub fn sample_once_with(
         active_date: curr_date,
         deltas: outcome_deltas,
         missing_entities,
-        flushed_days: flushed_count,
         anomalies: sample_anomalies,
     })
 }
@@ -747,8 +746,12 @@ mod tests {
         // Cross midnight cleanly to 2026-12-04 00:00:30+08:00 (+600 rx, +1200 tx -> 300/600 per day)
         clock.set("2026-12-03T16:00:30Z", 1060, "boot-1");
         source.set(vec![iface_sample("eth0", 10_600, 21_200, 2)]);
-        let r_cross = sample_once(&cfg, &source, &clock, &store).unwrap();
-        assert_eq!(r_cross.flushed_days, 1);
+        sample_once(&cfg, &source, &clock, &store).unwrap();
+        let archived_2026 = store.read_year(2026).unwrap().unwrap();
+        assert_eq!(
+            archived_2026.days["2026-12-03"].interfaces["eth0"],
+            TrafficBytes::new(300, 600)
+        );
 
         // NTP forward jump of 10 days while boottime only advanced 60s -> attributed solely to curr_date
         clock.set("2026-12-13T16:01:30Z", 1120, "boot-1");

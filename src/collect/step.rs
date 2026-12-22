@@ -764,7 +764,6 @@ mod tests {
                     unit: "edge-proxy.service".to_string(),
                     generation_id: Some(1),
                     rel_path: None,
-                    depth: 2,
                     cgroup_ids: vec![1, 11, 12],
                 },
                 crate::cgroup::UnitRollup {
@@ -772,11 +771,9 @@ mod tests {
                     unit: "app.service".to_string(),
                     generation_id: Some(2),
                     rel_path: None,
-                    depth: 2,
                     cgroup_ids: vec![2, 21],
                 },
             ],
-            id_to_slot: std::collections::BTreeMap::new(),
             truncated: std::collections::BTreeMap::new(),
             search_limited: Vec::new(),
         };
@@ -803,14 +800,12 @@ mod tests {
                     unit: format!("svc-{slot}.service"),
                     generation_id: Some(base),
                     rel_path: None,
-                    depth: 2,
                     cgroup_ids,
                 }
             })
             .collect();
         let rollup = CgroupRollup {
             units,
-            id_to_slot: std::collections::BTreeMap::new(),
             truncated: std::collections::BTreeMap::new(),
             search_limited: Vec::new(),
         };
@@ -834,14 +829,12 @@ mod tests {
                     unit: format!("u{slot:02}.service"),
                     generation_id: Some(base),
                     rel_path: None,
-                    depth: 2,
                     cgroup_ids: vec![base, base + 1, 999],
                 }
             })
             .collect();
         let rollup = CgroupRollup {
             units,
-            id_to_slot: std::collections::BTreeMap::new(),
             truncated: std::collections::BTreeMap::new(),
             search_limited: Vec::new(),
         };

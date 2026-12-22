@@ -1308,7 +1308,6 @@ mod tests {
                         "user.slice/user-1000.slice/user@1000.service/app.slice/spoof.service"
                             .to_string(),
                     ),
-                    depth: 5,
                     generation_id: Some(4242),
                     cgroup_ids: vec![4242],
                 },
@@ -1316,7 +1315,6 @@ mod tests {
                     unit: "root-user.service".to_string(),
                     slot: 1,
                     rel_path: Some("user.slice".to_string()),
-                    depth: 1,
                     generation_id: Some(4243),
                     cgroup_ids: vec![4243],
                 },
@@ -1324,12 +1322,10 @@ mod tests {
                     unit: "custom.service".to_string(),
                     slot: 2,
                     rel_path: Some("custom.slice/custom.service".to_string()),
-                    depth: 2,
                     generation_id: Some(9001),
                     cgroup_ids: vec![9001],
                 },
             ],
-            id_to_slot: BTreeMap::new(),
             truncated: BTreeMap::new(),
             search_limited: Vec::new(),
         };
