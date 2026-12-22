@@ -1151,4 +1151,34 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn status_surfaces_unified_truncation_and_map_cap_warning_on_bpf_ok() {
+        let dir = temp_dir("status-trunc-cap");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let reason = "cgroup ids truncated (5 dropped): app.service (5); cgroup map cap (256) exceeded (12 dropped): edge-proxy.service";
+        crate::collect::write_health(
+            &dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Ok,
+                reason,
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let report = build_status(&cfg, None, now, &store).unwrap();
+        let table = report.render_table(&cfg.timezone());
+        assert!(table.contains(&format!("collect: ok ({reason})")));
+        let compact = report.render_compact();
+        assert_eq!(compact.lines().count(), 1);
+        assert!(compact.contains(&format!("bpf=ok ({reason})")));
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(json["collect_health"]["bpf"], "ok");
+        assert_eq!(json["collect_health"]["reason"], reason);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
