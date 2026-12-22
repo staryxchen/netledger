@@ -126,7 +126,7 @@ pub struct UnitRollup {
 /// Bounded record of ids that did not fit in a unit's slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Truncation {
-    /// How many ids were not kept.
+    /// How many ids were not kept (a lower bound when directory enumeration hits the walk budget).
     pub dropped: u64,
     /// The first dropped ids, at most [`MAX_TRUNCATION_SAMPLES`], in walk order.
     pub sample: Vec<u64>,
@@ -170,9 +170,17 @@ pub struct FlushReset {
     pub slots: Vec<UnitSlot>,
 }
 
+/// Bounded list of direct child directory names under a cgroup directory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChildNames {
+    pub names: Vec<String>,
+    /// True when the directory had more child directories than the enumeration cap.
+    pub truncated: bool,
+}
+
 pub trait CgroupTree {
     fn cgroup_id(&self, rel_path: &str) -> Option<u64>;
-    fn child_names(&self, rel_path: &str) -> Vec<String>;
+    fn child_names(&self, rel_path: &str, limit: usize) -> ChildNames;
 }
 
 /// In-memory cgroup tree. Inserts store an explicit id; parent directories are implied by prefixes
@@ -206,19 +214,29 @@ impl CgroupTree for MemoryCgroupTree {
         self.nodes.get(rel_path).copied()
     }
 
-    fn child_names(&self, rel_path: &str) -> Vec<String> {
+    fn child_names(&self, rel_path: &str, limit: usize) -> ChildNames {
         let mut names = BTreeSet::new();
+        let mut truncated = false;
         for key in self.nodes.keys() {
             let Some(rest) = suffix_after(key, rel_path) else {
                 continue;
             };
-            if let Some(name) = rest.split('/').next() {
-                if !name.is_empty() {
-                    names.insert(name.to_string());
-                }
+            let Some(name) = rest.split('/').next() else {
+                continue;
+            };
+            if name.is_empty() || names.contains(name) {
+                continue;
             }
+            if names.len() >= limit {
+                truncated = true;
+                break;
+            }
+            names.insert(name.to_string());
         }
-        names.into_iter().collect()
+        ChildNames {
+            names: names.into_iter().collect(),
+            truncated,
+        }
     }
 }
 
@@ -454,7 +472,12 @@ pub fn resolve_system_unit(
         {
             continue;
         }
-        for name in tree.child_names(&dir) {
+        let remaining = MAX_RESOLVE_NODES.saturating_sub(visited + queue.len());
+        if remaining == 0 && truncated_at.is_some_and(|trunc_depth| trunc_depth <= depth + 1) {
+            continue;
+        }
+        let children = tree.child_names(&dir, remaining);
+        for name in children.names {
             if name == "." || name == ".." || name.contains('/') {
                 continue;
             }
@@ -468,6 +491,9 @@ pub fn resolve_system_unit(
                 format!("{dir}/{name}")
             };
             queue.push_back((child, depth + 1));
+        }
+        if children.truncated {
+            truncated_at = Some(truncated_at.map_or(depth + 1, |prev| prev.min(depth + 1)));
         }
     }
 
@@ -652,7 +678,7 @@ fn collect_subtree(tree: &dyn CgroupTree, unit_path: &str, skip_roots: &[&str]) 
     let mut dropped = 0u64;
     let mut sample = Vec::new();
     let mut extra_dropped = 0u64;
-    let mut extra_sample = Vec::new();
+    let mut extra_candidates = Vec::new();
     let mut queue = VecDeque::from([(unit_path.to_string(), 0usize)]);
     let mut visited = 0usize;
 
@@ -671,8 +697,12 @@ fn collect_subtree(tree: &dyn CgroupTree, unit_path: &str, skip_roots: &[&str]) 
         if depth == MAX_DESCENDANT_DEPTH || kept.len() >= MAX_IDS_PER_UNIT {
             continue;
         }
-        let names = tree.child_names(&path);
-        for (idx, name) in names.iter().enumerate() {
+        let remaining = MAX_RESOLVE_NODES.saturating_sub(visited + queue.len());
+        let child_limit = remaining
+            .saturating_add(skip_roots.len())
+            .saturating_add(MAX_TRUNCATION_SAMPLES);
+        let children = tree.child_names(&path, child_limit);
+        for (idx, name) in children.names.iter().enumerate() {
             if name == "." || name == ".." || name.contains('/') {
                 continue;
             }
@@ -682,26 +712,32 @@ fn collect_subtree(tree: &dyn CgroupTree, unit_path: &str, skip_roots: &[&str]) 
             }
             if visited + queue.len() >= MAX_RESOLVE_NODES {
                 account_unqueued(
-                    tree,
-                    &names[idx..],
+                    &children.names[idx..],
                     &path,
                     skip_roots,
-                    &kept_ids,
                     &mut extra_dropped,
-                    &mut extra_sample,
+                    &mut extra_candidates,
                 );
                 break;
             }
             queue.push_back((child, depth + 1));
         }
+        if children.truncated {
+            extra_dropped = extra_dropped.saturating_add(1);
+        }
     }
 
     dropped = dropped.saturating_add(extra_dropped);
-    for id in extra_sample {
+    for child in extra_candidates {
         if sample.len() >= MAX_TRUNCATION_SAMPLES {
             break;
         }
-        sample.push(id);
+        if let Some(id) = tree.cgroup_id(&child)
+            && !kept_ids.contains(&id)
+            && !sample.contains(&id)
+        {
+            sample.push(id);
+        }
     }
     SubtreeWalk {
         ids: kept,
@@ -710,13 +746,11 @@ fn collect_subtree(tree: &dyn CgroupTree, unit_path: &str, skip_roots: &[&str]) 
 }
 
 fn account_unqueued(
-    tree: &dyn CgroupTree,
     names: &[String],
     parent: &str,
     skip_roots: &[&str],
-    kept_ids: &BTreeSet<u64>,
     extra_dropped: &mut u64,
-    extra_sample: &mut Vec<u64>,
+    extra_candidates: &mut Vec<String>,
 ) {
     for name in names {
         if name == "." || name == ".." || name.contains('/') {
@@ -726,10 +760,9 @@ fn account_unqueued(
         if path_is_skipped(&child, skip_roots) {
             continue;
         }
-        if let Some(id) = tree.cgroup_id(&child) {
-            if !kept_ids.contains(&id) {
-                note_dropped(extra_dropped, extra_sample, id);
-            }
+        *extra_dropped = extra_dropped.saturating_add(1);
+        if extra_candidates.len() < MAX_TRUNCATION_SAMPLES {
+            extra_candidates.push(child);
         }
     }
 }
@@ -909,12 +942,12 @@ mod tests {
             self.inner.cgroup_id(rel_path)
         }
 
-        fn child_names(&self, rel_path: &str) -> Vec<String> {
+        fn child_names(&self, rel_path: &str, limit: usize) -> ChildNames {
             let denied = rel_path == self.deny
                 || (rel_path.starts_with(self.deny)
                     && rel_path.as_bytes().get(self.deny.len()) == Some(&b'/'));
             assert!(!denied, "walk entered {rel_path}");
-            self.inner.child_names(rel_path)
+            self.inner.child_names(rel_path, limit)
         }
     }
 
@@ -1295,6 +1328,190 @@ mod tests {
         assert_eq!(rolled.units[0].cgroup_ids.len(), MAX_IDS_PER_UNIT);
         assert!(!rolled.id_to_slot.contains_key(&1064));
         assert!(!rolled.id_to_slot.contains_key(&9_999));
+    }
+
+    struct CountingTree<'a> {
+        inner: &'a MemoryCgroupTree,
+        cgroup_id_calls: std::sync::atomic::AtomicUsize,
+        child_names_calls: std::sync::atomic::AtomicUsize,
+        max_child_names_returned: std::sync::atomic::AtomicUsize,
+    }
+
+    impl<'a> CountingTree<'a> {
+        fn new(inner: &'a MemoryCgroupTree) -> Self {
+            Self {
+                inner,
+                cgroup_id_calls: std::sync::atomic::AtomicUsize::new(0),
+                child_names_calls: std::sync::atomic::AtomicUsize::new(0),
+                max_child_names_returned: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl CgroupTree for CountingTree<'_> {
+        fn cgroup_id(&self, rel_path: &str) -> Option<u64> {
+            self.cgroup_id_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.inner.cgroup_id(rel_path)
+        }
+
+        fn child_names(&self, rel_path: &str, limit: usize) -> ChildNames {
+            self.child_names_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let res = self.inner.child_names(rel_path, limit);
+            self.max_child_names_returned
+                .fetch_max(res.names.len(), std::sync::atomic::Ordering::Relaxed);
+            res
+        }
+    }
+
+    #[test]
+    fn rollup_bounds_cgroup_id_calls_and_child_enumeration_on_wide_unit() {
+        use std::sync::atomic::Ordering;
+
+        let mut tree = MemoryCgroupTree::default();
+        tree.insert("system.slice/app.service", 10_000).unwrap();
+        for i in 0..5_000 {
+            tree.insert(
+                &format!("system.slice/app.service/c{i:04}"),
+                20_000 + u64::try_from(i).unwrap(),
+            )
+            .unwrap();
+        }
+        let counting = CountingTree::new(&tree);
+        let rollup = rollup_units(&counting, &["app.service"]).unwrap();
+
+        assert!(
+            counting.cgroup_id_calls.load(Ordering::Relaxed) <= MAX_RESOLVE_NODES + 2,
+            "cgroup_id calls exceeded bound: {}",
+            counting.cgroup_id_calls.load(Ordering::Relaxed)
+        );
+        assert!(
+            counting.max_child_names_returned.load(Ordering::Relaxed)
+                <= MAX_RESOLVE_NODES + MAX_TRUNCATION_SAMPLES,
+            "child_names returned too many entries: {}",
+            counting.max_child_names_returned.load(Ordering::Relaxed)
+        );
+        assert_eq!(rollup.units[0].cgroup_ids.len(), MAX_IDS_PER_UNIT);
+        let truncation = &rollup.truncated["app.service"];
+        assert_eq!(truncation.sample.len(), MAX_TRUNCATION_SAMPLES);
+        assert_eq!(
+            truncation.sample,
+            (20_063..20_063 + u64::try_from(MAX_TRUNCATION_SAMPLES).unwrap()).collect::<Vec<_>>()
+        );
+        assert!(truncation.dropped >= u64::try_from(MAX_RESOLVE_NODES - MAX_IDS_PER_UNIT).unwrap());
+    }
+
+    #[test]
+    fn resolve_propagates_truncated_child_names_as_search_limit() {
+        struct TruncatedDirTree {
+            inner: MemoryCgroupTree,
+            truncate_dir: &'static str,
+        }
+
+        impl CgroupTree for TruncatedDirTree {
+            fn cgroup_id(&self, rel_path: &str) -> Option<u64> {
+                self.inner.cgroup_id(rel_path)
+            }
+
+            fn child_names(&self, rel_path: &str, limit: usize) -> ChildNames {
+                let mut children = self.inner.child_names(rel_path, limit);
+                if rel_path == self.truncate_dir {
+                    children.truncated = true;
+                }
+                children
+            }
+        }
+
+        // Truncation at depth 0 (children at depth 1) causes SearchLimit even when a match exists at depth 1.
+        let at_depth1 = TruncatedDirTree {
+            inner: tree(&[("app.service", 42)]),
+            truncate_dir: "",
+        };
+        assert!(matches!(
+            resolve_system_unit(&at_depth1, "app.service").unwrap_err(),
+            CgroupError::SearchLimit {
+                limit: MAX_RESOLVE_NODES,
+                ..
+            }
+        ));
+
+        // A match at depth 1 is still returned when truncation occurs at depth 2.
+        let deeper_trunc = TruncatedDirTree {
+            inner: tree(&[("app.service", 42), ("other/leaf", 99)]),
+            truncate_dir: "other",
+        };
+        let found = resolve_system_unit(&deeper_trunc, "app.service")
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.cgroup_id, 42);
+        assert_eq!(found.rel_path, "app.service");
+    }
+
+    #[test]
+    fn deferred_unqueued_sampling_bounds_lookups_when_queued_dirs_have_no_ids() {
+        use std::sync::atomic::Ordering;
+
+        let mut tree = MemoryCgroupTree::default();
+        tree.insert("system.slice/app.service", 10_000).unwrap();
+        // 1023 intermediate directories with no cgroup_id of their own fill the queue.
+        for i in 0..(MAX_RESOLVE_NODES - 1) {
+            tree.insert(
+                &format!("system.slice/app.service/a{i:04}/leaf"),
+                30_000 + u64::try_from(i).unwrap(),
+            )
+            .unwrap();
+        }
+        // Remaining direct siblings do not fit in the queue, so they go through account_unqueued.
+        for i in 0..2_000 {
+            tree.insert(
+                &format!("system.slice/app.service/z{i:04}"),
+                50_000 + u64::try_from(i).unwrap(),
+            )
+            .unwrap();
+        }
+        let counting = CountingTree::new(&tree);
+        let rollup = rollup_units(&counting, &["app.service"]).unwrap();
+
+        assert!(
+            counting.cgroup_id_calls.load(Ordering::Relaxed)
+                <= MAX_RESOLVE_NODES + MAX_TRUNCATION_SAMPLES + 2,
+            "cgroup_id calls exceeded bound: {}",
+            counting.cgroup_id_calls.load(Ordering::Relaxed)
+        );
+        let truncation = &rollup.truncated["app.service"];
+        assert_eq!(truncation.sample.len(), MAX_TRUNCATION_SAMPLES);
+        assert!(truncation.dropped > 0);
+    }
+
+    #[test]
+    fn wide_unit_excludes_nested_configured_unit_while_bounded() {
+        use std::sync::atomic::Ordering;
+
+        let mut tree = MemoryCgroupTree::default();
+        tree.insert("system.slice/outer.service", 1).unwrap();
+        tree.insert("system.slice/outer.service/inner.service", 2)
+            .unwrap();
+        tree.insert("system.slice/outer.service/pool", 3).unwrap();
+        for i in 0..2_000 {
+            tree.insert(
+                &format!("system.slice/outer.service/pool/c{i:04}"),
+                100 + u64::try_from(i).unwrap(),
+            )
+            .unwrap();
+        }
+        let counting = CountingTree::new(&tree);
+        let rollup = rollup_units(&counting, &["outer.service", "inner.service"]).unwrap();
+
+        assert!(
+            counting.cgroup_id_calls.load(Ordering::Relaxed) <= MAX_RESOLVE_NODES + 5,
+            "cgroup_id calls exceeded bound: {}",
+            counting.cgroup_id_calls.load(Ordering::Relaxed)
+        );
+        assert!(!rollup.units[0].cgroup_ids.contains(&2));
+        assert_eq!(rollup.units[1].cgroup_ids, vec![2]);
+        assert_eq!(rollup.id_to_slot[&2], 1);
+        assert!(!rollup.truncated["outer.service"].sample.contains(&2));
     }
 
     #[test]
