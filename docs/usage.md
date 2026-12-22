@@ -113,11 +113,16 @@ netledger collect --quiet
 ```sh
 netledger status
 netledger status -i wg0
+netledger status --all
+netledger status --all --compact
+netledger status --all --json
 netledger status --compact
 netledger status --json
 ```
 
 默认是按列对齐的文本，风格接近 `vnstat`。`estimated` 取这块网卡最后一次观测的时刻，按当天或当月已经过的秒数，把当前累计流量线性推算到期末。下面例子的观测时刻是 2026-12-04 15:45:00（`Asia/Shanghai`）。屏幕上的时间只写到分钟。`--compact` 里的 `avg` 是把本月到目前为止的字节摊到一天。
+
+加上 `--all` 时，按配置文件里的顺序一次列出所有已配置网卡，并在主网卡标题后标出 `[primary]`，各网卡共用列宽且保留缺失网卡提示。`--all --compact` 为每块网卡输出一行紧凑摘要；`--all --json` 输出带 `schema_version`（1）、`timezone`、`updated_at`、`anomalies`、`stale`（以及过期时的 `stale_age_seconds`）和 `interfaces` 数组的 JSON 对象，全局 `anomalies` 只出现在顶层而不在各网卡条目里重复。开启服务统计时，`--all` 只在主网卡条目里展示服务核对和 `collect_health`，次要网卡省略服务段。`--all` 不能和 `-i`/`--interface` 同时使用（退出码 2）。
 
 ```text
 eth0 (Asia/Shanghai, updated 2026-12-04 15:45)
@@ -174,10 +179,10 @@ netledger history --days 30 --by-service --json
 `--begin <YYYY-MM-DD>`、`--end <YYYY-MM-DD>` 和 `--top <N>` 用于按日历史的时间区间筛选和峰值排行，仅适用于按日统计，不能与 `--days` 或 `--months` 组合使用（混用时退出码为 2）：
 
 - `--begin` 和 `--end` 接受严格的 `YYYY-MM-DD` 日期，按闭区间筛选数据。省略 `--end` 时默认截止到配置时区的当天；如果此时 `--begin` 晚于当天，命令会以退出码 1 失败。省略 `--begin` 时，从最早已有统计数据的年份开始查询。日期格式不合法或 `--begin` 晚于 `--end` 时，退出码为 2。
-- `--top <N>`（`1..=3650`）按 `total_bytes` 降序返回流量最高的前 `N` 天（总字节相同时按日期降序排列），可单独使用，也可与 `--begin`、`--end`、`--by-service`、`--json` 组合。
-- `--json` 输出的 `schema_version` 仍为 1。仅在指定对应选项时附带可选字段 `begin`、`end`、`top`；未指定时输出字段与原先一致。使用 `--begin` 或 `--end` 且未指定 `--top` 时，`limit` 反映实际返回的行数（范围内无数据时为 `0`），以保持 `schema_version` 1 的字段结构兼容。
+- `--top <N>`（`1..=3650`）按 `total_bytes` 降序返回流量最高的前 `N` 天（总字节相同时按日期降序排列），可单独使用，也可与 `--begin`、`--end`、`--by-service`、`--json` 组合。使用 `--top <N>` 时，表格末尾的 `total` 行与 JSON 的 `total` 字段只汇总实际返回的前 `N` 天（而非整个扫描区间）。
+- `--json` 输出的 `schema_version` 仍为 1，包含 `total` 字段，并在查询存在明确起止边界时附带 `window_start`、`window_end`（例如 `--days`、`--months`、`--begin`/`--end`，以及省略 `--end` 时默认截止到当天的 `--begin`）；对于未指定起始或结束边界的开放式查询（如单独使用 `--top <N>`，或只指定 `--end` 而不指定 `--begin`），未界定的一侧省略对应的 `window_start`/`window_end`。仅在指定对应选项时附带可选字段 `begin`、`end`、`top`。使用 `--begin` 或 `--end` 且未指定 `--top` 时，`limit` 反映实际返回的行数（范围内无数据时为 `0`），以保持 `schema_version` 1 的字段结构兼容。
 
-默认只显示网卡。`--by-service` 可以和 `--days`、`--months`、`--begin`、`--end`、`--top` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`。某一期没有服务数据时，这一期只保留网卡行。数据文件过期时，标题下面会输出过期警告行，`--json` 也会带出 `stale` 和 `stale_age_seconds`。加上 `--by-service` 时，如果 `collect-health.json` 存在非空的 `ok` 警告，或者 `bpf` 是 `degraded`、`off`，状态行也会打在标题下面、列名上面，内容和 `status` 相同。
+默认只显示网卡。标题行会标出查询窗口范围（例如 `eth0 daily 2026-12-16..2026-12-22 (UTC)`、`eth0 monthly 2026-07..2026-12 (UTC)`、`eth0 daily 2026-01-01..2026-01-31 (UTC, top 5)` 或仅指定 `--end` 时的 `eth0 daily through 2026-01-31 (UTC)`；未指定日期范围的 `--top <N>` 则显示为 `eth0 daily (UTC, top 5)`），即使窗口内没有记录而显示 `(no data)` 也会保留标题。至少有一行数据时，表格末尾会输出分隔线和 `total` 汇总行，汇总实际返回行中网卡级别的 `rx`、`tx` 和 `total`（搭配 `--begin`/`--end` 时汇总区间内返回的所有天，搭配 `--top <N>` 时汇总返回的前 `N` 天）。`--by-service` 可以和 `--days`、`--months`、`--begin`、`--end`、`--top` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`，末尾的 `total` 仍只累加各周期的主网卡流量，不重复计算服务行。某一期没有服务数据时，这一期只保留网卡行。数据文件过期时，标题下面会输出过期警告行，`--json` 也会带出 `stale` 和 `stale_age_seconds`。加上 `--by-service` 时，如果 `collect-health.json` 存在非空的 `ok` 警告，或者 `bpf` 是 `degraded`、`off`，状态行也会打在标题下面、列名上面，内容和 `status` 相同。
 
 服务统计关闭时，`--by-service` 的退出码是 1，并说明服务统计没打开。`-i` 指向非主网卡时，这个选项也会失败。服务字节只和主网卡核对。
 

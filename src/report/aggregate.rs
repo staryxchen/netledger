@@ -136,6 +136,33 @@ pub struct StatusReport {
     pub collect_health: Option<HealthSurface>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AllStatusEntry {
+    pub interface: String,
+    pub primary: bool,
+    pub missing: bool,
+    pub today: DayStatus,
+    pub month: MonthStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<ServiceStatusRow>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unattributed: Option<UnattributedStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub collect_health: Option<HealthSurface>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AllStatusReport {
+    pub schema_version: u32,
+    pub timezone: String,
+    pub updated_at: Option<String>,
+    pub anomalies: AnomalyCounts,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_age_seconds: Option<u64>,
+    pub interfaces: Vec<AllStatusEntry>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HistoryGranularity {
@@ -190,6 +217,11 @@ pub struct HistoryReport {
     pub granularity: HistoryGranularity,
     pub limit: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_end: Option<String>,
+    pub total: ByteCount,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub begin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<String>,
@@ -230,21 +262,100 @@ pub fn build_status(
     now_ts: Timestamp,
     store: &LedgerStore,
 ) -> Result<StatusReport, ReportError> {
-    let iface = resolve_interface(config, requested_iface)?.to_string();
+    let iface = resolve_interface(config, requested_iface)?;
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz.clone()).date();
-    let show_services = service_view(config, &iface);
 
     let month_start_date = Date::new(today.year(), today.month(), 1)
         .map_err(|err| ReportError::new(format!("invalid month start date: {err}")))?;
     let snapshot = store.read_range_with_state(month_start_date, today)?;
+    let updated_at = snapshot
+        .state
+        .as_ref()
+        .and_then(|s| s.updated_at.as_deref());
+    let (stale, stale_age_seconds) = compute_staleness(updated_at, now_ts)?;
+
+    build_status_from_snapshot(
+        config,
+        iface,
+        today,
+        &tz,
+        &snapshot,
+        stale,
+        stale_age_seconds,
+    )
+}
+
+pub fn build_all_status(
+    config: &Config,
+    now_ts: Timestamp,
+    store: &LedgerStore,
+) -> Result<AllStatusReport, ReportError> {
+    let tz = config.timezone();
+    let today = now_ts.to_zoned(tz.clone()).date();
+
+    let month_start_date = Date::new(today.year(), today.month(), 1)
+        .map_err(|err| ReportError::new(format!("invalid month start date: {err}")))?;
+    let snapshot = store.read_range_with_state(month_start_date, today)?;
+    let updated_at = snapshot.state.as_ref().and_then(|s| s.updated_at.clone());
+    let anomalies = snapshot
+        .state
+        .as_ref()
+        .map(|s| s.anomalies.clone())
+        .unwrap_or_default();
+    let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
+
+    let mut interfaces = Vec::with_capacity(config.interfaces.len());
+    for iface in &config.interfaces {
+        let status = build_status_from_snapshot(
+            config,
+            &iface.name,
+            today,
+            &tz,
+            &snapshot,
+            stale,
+            stale_age_seconds,
+        )?;
+        interfaces.push(AllStatusEntry {
+            interface: status.interface,
+            primary: iface.primary,
+            missing: status.missing,
+            today: status.today,
+            month: status.month,
+            services: status.services,
+            unattributed: status.unattributed,
+            collect_health: status.collect_health,
+        });
+    }
+
+    Ok(AllStatusReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        timezone: config.general.timezone.clone(),
+        updated_at,
+        anomalies,
+        stale,
+        stale_age_seconds,
+        interfaces,
+    })
+}
+
+fn build_status_from_snapshot(
+    config: &Config,
+    iface: &str,
+    today: Date,
+    tz: &TimeZone,
+    snapshot: &crate::ledger::RangeSnapshot,
+    stale: bool,
+    stale_age_seconds: Option<u64>,
+) -> Result<StatusReport, ReportError> {
+    let show_services = service_view(config, iface);
 
     let mut today_bytes = TrafficBytes::ZERO;
     let mut month_bytes = TrafficBytes::ZERO;
     let mut today_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
     let mut month_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
     for (date, bucket) in &snapshot.days {
-        if let Some(bytes) = bucket.interfaces.get(&iface) {
+        if let Some(bytes) = bucket.interfaces.get(iface) {
             month_bytes.add_assign(*bytes);
             if *date == today {
                 today_bytes.add_assign(*bytes);
@@ -258,9 +369,9 @@ pub fn build_status(
         }
     }
 
-    let (updated_at, missing, anomalies, obs_ts) = match snapshot.state {
+    let (updated_at, missing, anomalies, obs_ts) = match &snapshot.state {
         Some(state) => {
-            let cursor = state.cursors.interfaces.get(&iface);
+            let cursor = state.cursors.interfaces.get(iface);
             let obs_ts = match cursor {
                 Some(c) => Some(c.wall_time.parse::<Timestamp>().map_err(|err| {
                     ReportError::new(format!("invalid cursor wall_time '{}': {err}", c.wall_time))
@@ -268,16 +379,19 @@ pub fn build_status(
                 None => None,
             };
             let is_missing =
-                state.missing_interfaces.contains(&iface) || cursor.is_some_and(|c| c.missing);
-            (state.updated_at, is_missing, state.anomalies, obs_ts)
+                state.missing_interfaces.contains(iface) || cursor.is_some_and(|c| c.missing);
+            (
+                state.updated_at.clone(),
+                is_missing,
+                state.anomalies.clone(),
+                obs_ts,
+            )
         }
         None => (None, false, AnomalyCounts::default(), None),
     };
 
-    let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
-
-    let day_elapsed = day_elapsed_secs(today, obs_ts, &tz)?;
-    let month_elapsed = month_elapsed_secs(today, obs_ts, &tz)?;
+    let day_elapsed = day_elapsed_secs(today, obs_ts, tz)?;
+    let month_elapsed = month_elapsed_secs(today, obs_ts, tz)?;
 
     let today_est = day_elapsed
         .and_then(|(elapsed, total)| linear_estimate(today_bytes.total(), elapsed, total));
@@ -309,7 +423,7 @@ pub fn build_status(
 
     Ok(StatusReport {
         schema_version: REPORT_SCHEMA_VERSION,
-        interface: iface,
+        interface: iface.to_string(),
         timezone: config.general.timezone.clone(),
         updated_at,
         missing,
@@ -389,7 +503,7 @@ pub fn build_history_with_query(
     let configured = config.services.units.as_slice();
     let has_range_or_top = query.begin.is_some() || query.end.is_some() || query.top.is_some();
 
-    let (rows, state, report_limit) = if has_range_or_top {
+    let (window_start, window_end, rows, state, report_limit) = if has_range_or_top {
         if query.granularity != HistoryGranularity::Daily {
             return Err(ReportError::new(
                 "--begin, --end, and --top are only supported for daily history",
@@ -445,7 +559,13 @@ pub fn build_history_with_query(
         let report_limit = query
             .top
             .unwrap_or_else(|| u32::try_from(out.len()).unwrap_or(u32::MAX));
-        (out, snapshot.state, report_limit)
+        let (window_start, window_end) = match (query.begin, query.end) {
+            (Some(begin), Some(end)) => (Some(begin.to_string()), Some(end.to_string())),
+            (Some(begin), None) => (Some(begin.to_string()), Some(effective_end.to_string())),
+            (None, Some(end)) => (None, Some(end.to_string())),
+            (None, None) => (None, None),
+        };
+        (window_start, window_end, out, snapshot.state, report_limit)
     } else {
         match query.granularity {
             HistoryGranularity::Daily => {
@@ -460,7 +580,13 @@ pub fn build_history_with_query(
                     .map_err(|err| ReportError::new(format!("invalid day window: {err}")))?;
                 let snapshot = store.read_range_with_state(start, today)?;
                 let out = collect_daily_rows(snapshot.days, &iface, configured, by_service)?;
-                (out, snapshot.state, query.limit)
+                (
+                    Some(start.to_string()),
+                    Some(today.to_string()),
+                    out,
+                    snapshot.state,
+                    query.limit,
+                )
             }
             HistoryGranularity::Monthly => {
                 if query.limit == 0 || query.limit > MAX_HISTORY_MONTHS {
@@ -516,10 +642,22 @@ pub fn build_history_with_query(
                     .into_iter()
                     .flatten()
                     .collect();
-                (out, snapshot.state, query.limit)
+                (
+                    Some(format!("{:04}-{:02}", start.year(), start.month())),
+                    Some(format!("{:04}-{:02}", today.year(), today.month())),
+                    out,
+                    snapshot.state,
+                    query.limit,
+                )
             }
         }
     };
+
+    let mut total_traffic = TrafficBytes::ZERO;
+    for row in &rows {
+        total_traffic.add_assign(TrafficBytes::new(row.rx_bytes, row.tx_bytes));
+    }
+    let total = ByteCount::from_traffic(total_traffic);
 
     let updated_at = state.and_then(|s| s.updated_at);
     let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
@@ -536,6 +674,9 @@ pub fn build_history_with_query(
         timezone: config.general.timezone.clone(),
         granularity: query.granularity,
         limit: report_limit,
+        window_start,
+        window_end,
+        total,
         begin: query.begin.map(|d| d.to_string()),
         end: query.end.map(|d| d.to_string()),
         top: query.top,

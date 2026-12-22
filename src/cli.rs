@@ -15,7 +15,8 @@ use crate::live::{
 };
 use crate::report::{
     DEFAULT_HISTORY_DAYS, HistoryGranularity, HistoryQuery, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS,
-    build_history_with_query, build_status, format_local_minute, resolve_interface,
+    build_all_status, build_history_with_query, build_status, format_local_minute,
+    resolve_interface,
 };
 use crate::sampler::sample_once;
 use crate::source::{CounterSource, EntityKey, ProcNetDevSource};
@@ -83,6 +84,7 @@ pub enum Command {
     Status {
         config_path: PathBuf,
         interface: Option<String>,
+        all: bool,
         compact: bool,
         json: bool,
     },
@@ -130,6 +132,7 @@ pub fn usage_text() -> &'static str {
      OPTIONS:\n\
      \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
      \x20   -i, --interface <NAME>   Target interface (for init/status/history/live)\n\
+     \x20   --all                    Show all configured interfaces (for status)\n\
      \x20   --write                  Write generated config to target path (for init)\n\
      \x20   --force                  Overwrite existing config file (for init, requires --write)\n\
      \x20   --timezone <IANA>        Override detected IANA timezone (for init)\n\
@@ -197,6 +200,7 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              OPTIONS:\n\
              \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
              \x20   -i, --interface <NAME>   Target configured interface\n\
+             \x20   --all                    Show all configured interfaces (cannot be combined with -i/--interface)\n\
              \x20   --compact                Single-line summary output\n\
              \x20   --json                   Emit JSON output (cannot be combined with --compact)\n\
              \x20   -h, --help               Print this help message\n",
@@ -284,6 +288,7 @@ where
     let mut help_topic: Option<String> = None;
     let mut days: Option<u32> = None;
     let mut months: Option<u32> = None;
+    let mut all = false;
     let mut write = false;
     let mut force = false;
     let mut begin: Option<Date> = None;
@@ -376,6 +381,10 @@ where
             _ if arg.starts_with("--months=") => {
                 let val = take_inline_value(arg, "--months=")?;
                 months = Some(parse_positive_u32(val, "--months", MAX_HISTORY_MONTHS)?);
+                i += 1;
+            }
+            "--all" => {
+                all = true;
                 i += 1;
             }
             "--begin" => {
@@ -496,6 +505,7 @@ where
     let has_range_or_top = begin.is_some() || end.is_some() || top.is_some();
     let has_any_opt = config_path.is_some()
         || interface.is_some()
+        || all
         || has_init_only_opt
         || days.is_some()
         || months.is_some()
@@ -535,7 +545,8 @@ where
             Command::Version
         }
         Some("init") => {
-            if days.is_some()
+            if all
+                || days.is_some()
                 || months.is_some()
                 || has_range_or_top
                 || interval.is_some()
@@ -564,6 +575,7 @@ where
         }
         Some("check-config") => {
             if interface.is_some()
+                || all
                 || has_init_only_opt
                 || days.is_some()
                 || months.is_some()
@@ -583,6 +595,7 @@ where
         }
         Some("sample") => {
             if interface.is_some()
+                || all
                 || has_init_only_opt
                 || days.is_some()
                 || months.is_some()
@@ -602,6 +615,7 @@ where
         }
         Some("collect") => {
             if interface.is_some()
+                || all
                 || has_init_only_opt
                 || days.is_some()
                 || months.is_some()
@@ -630,9 +644,12 @@ where
                 || by_service
             {
                 return Err(
-                    "'status' only accepts '-c/--config', '-i/--interface', '--compact', and '--json'"
+                    "'status' only accepts '-c/--config', '-i/--interface', '--all', '--compact', and '--json'"
                         .to_string(),
                 );
+            }
+            if all && interface.is_some() {
+                return Err("'--all' and '-i/--interface' cannot be used together".to_string());
             }
             if compact && json {
                 return Err("'--compact' and '--json' cannot be used together".to_string());
@@ -640,12 +657,19 @@ where
             Command::Status {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 interface,
+                all,
                 compact,
                 json,
             }
         }
         Some("history") => {
-            if has_init_only_opt || interval.is_some() || duration.is_some() || compact || quiet {
+            if all
+                || has_init_only_opt
+                || interval.is_some()
+                || duration.is_some()
+                || compact
+                || quiet
+            {
                 return Err(
                     "'history' only accepts '-c/--config', '-i/--interface', '--days', '--months', '--begin', '--end', '--top', '--by-service', and '--json'"
                         .to_string(),
@@ -685,7 +709,8 @@ where
             }
         }
         Some("live") => {
-            if has_init_only_opt
+            if all
+                || has_init_only_opt
                 || days.is_some()
                 || months.is_some()
                 || has_range_or_top
@@ -934,6 +959,7 @@ where
         Command::Status {
             config_path,
             interface,
+            all,
             compact,
             json,
         } => {
@@ -952,20 +978,39 @@ where
                 }
             };
             let store = LedgerStore::new(&cfg.general.data_dir);
-            match build_status(&cfg, interface.as_deref(), snap.wall_time, &store) {
-                Ok(report) => {
-                    if json {
-                        let _ = writeln!(out, "{}", report.render_json());
-                    } else if compact {
-                        let _ = out.write_all(report.render_compact().as_bytes());
-                    } else {
-                        let _ = out.write_all(report.render_table(&cfg.timezone()).as_bytes());
+            if all {
+                match build_all_status(&cfg, snap.wall_time, &store) {
+                    Ok(report) => {
+                        if json {
+                            let _ = writeln!(out, "{}", report.render_json());
+                        } else if compact {
+                            let _ = out.write_all(report.render_compact().as_bytes());
+                        } else {
+                            let _ = out.write_all(report.render_table(&cfg.timezone()).as_bytes());
+                        }
+                        0
                     }
-                    0
+                    Err(e) => {
+                        let _ = writeln!(err, "error: {e}");
+                        1
+                    }
                 }
-                Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
-                    1
+            } else {
+                match build_status(&cfg, interface.as_deref(), snap.wall_time, &store) {
+                    Ok(report) => {
+                        if json {
+                            let _ = writeln!(out, "{}", report.render_json());
+                        } else if compact {
+                            let _ = out.write_all(report.render_compact().as_bytes());
+                        } else {
+                            let _ = out.write_all(report.render_table(&cfg.timezone()).as_bytes());
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "error: {e}");
+                        1
+                    }
                 }
             }
         }
@@ -1476,8 +1521,39 @@ mod tests {
             Command::Status {
                 config_path: PathBuf::from("/tmp/b.toml"),
                 interface: Some("eth0".to_string()),
+                all: false,
                 compact: true,
                 json: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["status", "--all"]).unwrap(),
+            Command::Status {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                all: true,
+                compact: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["status", "--all", "--compact"]).unwrap(),
+            Command::Status {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                all: true,
+                compact: true,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["status", "--all", "--json"]).unwrap(),
+            Command::Status {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                all: true,
+                compact: false,
+                json: true,
             }
         );
         assert_eq!(
@@ -1628,8 +1704,18 @@ mod tests {
             vec!["collect", "--json"],
             vec!["collect", "--top", "5"],
             vec!["status", "--compact", "--json"],
+            vec!["status", "--all", "-i", "eth0"],
+            vec!["status", "--all", "--interface=wg0"],
+            vec!["status", "--all", "--compact", "--json"],
             vec!["status", "--days", "5"],
             vec!["status", "--by-service"],
+            vec!["history", "--all"],
+            vec!["check-config", "--all"],
+            vec!["sample", "--all"],
+            vec!["collect", "--all"],
+            vec!["live", "--all"],
+            vec!["help", "--all"],
+            vec!["version", "--all"],
             vec!["status", "--begin", "2026-01-01"],
             vec!["status", "--end", "2026-01-01"],
             vec!["status", "--top", "5"],
@@ -1662,6 +1748,7 @@ mod tests {
             vec!["live", "--interval="],
             vec!["live", "--duration", "0"],
             vec!["live", "--duration", "abc"],
+            vec!["live", "--all"],
             vec!["live", "--compact"],
             vec!["live", "--quiet"],
             vec!["live", "--days", "7"],
@@ -2281,6 +2368,7 @@ mod tests {
 
         let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
         for args in [
+            vec!["init", "--all"],
             vec!["init", "--force"],
             vec!["init", "--json"],
             vec!["init", "--quiet"],
@@ -2485,6 +2573,154 @@ mod tests {
     }
 
     #[test]
+    fn status_all_cli_renders_multi_interface_table_compact_and_json() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "netledger-cli-status-all-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let data_dir = dir.join("data");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\nprimary = true\n\n[[interfaces]]\nname = \"wg0\"\nprimary = false\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+
+        // Baseline sample with both eth0 and wg0.
+        let rt = MockRuntime::new(
+            "2026-12-04T03:00:00Z",
+            1_000,
+            vec![
+                iface_sample("eth0", 1_000, 2_000),
+                iface_sample("wg0", 500, 500),
+            ],
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["sample", "-c", &cfg_str, "--quiet"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+
+        // Second sample: eth0 advances, wg0 disappears.
+        rt.advance(
+            "2026-12-04T04:00:00Z",
+            4_600,
+            vec![iface_sample("eth0", 1_000 + 2_048, 2_000 + 4_096)],
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["sample", "-c", &cfg_str, "--quiet"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+
+        // 1. status --all (table)
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(["status", "-c", &cfg_str, "--all"], &rt, &mut out, &mut err),
+            0
+        );
+        assert!(err.is_empty());
+        let table = String::from_utf8(out).unwrap();
+        let eth0_pos = table
+            .find("eth0 [primary] (UTC, updated 2026-12-04 04:00)")
+            .unwrap();
+        let wg0_pos = table.find("wg0 (UTC, updated 2026-12-04 04:00)").unwrap();
+        assert!(eth0_pos < wg0_pos);
+        assert!(table.contains("note: interface 'wg0' is currently missing"));
+
+        // 2. status --all --compact
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "--all", "--compact"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let compact = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = compact.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("eth0 today=6.00 KiB"));
+        assert!(lines[1].starts_with("wg0 today=0 B"));
+        assert!(lines[1].contains("[missing]"));
+
+        // 3. status --all --json
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "--all", "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["timezone"], "UTC");
+        assert_eq!(json["anomalies"]["reboots"], 0);
+        assert_eq!(json["interfaces"].as_array().unwrap().len(), 2);
+        assert_eq!(json["interfaces"][0]["interface"], "eth0");
+        assert_eq!(json["interfaces"][0]["primary"], true);
+        assert_eq!(json["interfaces"][0]["missing"], false);
+        assert_eq!(json["interfaces"][0]["today"]["total_bytes"], 6_144);
+        assert!(json["interfaces"][0].get("anomalies").is_none());
+        assert_eq!(json["interfaces"][1]["interface"], "wg0");
+        assert_eq!(json["interfaces"][1]["primary"], false);
+        assert_eq!(json["interfaces"][1]["missing"], true);
+        assert!(json["interfaces"][1].get("anomalies").is_none());
+
+        // 4. --all with -i fails with exit code 2
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["status", "-c", &cfg_str, "--all", "-i", "eth0"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            2
+        );
+        assert!(out.is_empty());
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("'--all' and '-i/--interface' cannot be used together")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn history_cli_supports_begin_end_top_and_rejects_future_begin() {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2562,13 +2798,16 @@ mod tests {
         assert!(err.is_empty());
         let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["window_start"], "2025-12-30");
+        assert_eq!(json["window_end"], "2026-01-01");
+        assert_eq!(json["total"]["total_bytes"], 1_400);
         assert_eq!(json["begin"], "2025-12-30");
         assert_eq!(json["end"], "2026-01-01");
         assert_eq!(json["top"], 2);
         assert_eq!(json["rows"][0]["period"], "2025-12-31");
         assert_eq!(json["rows"][1]["period"], "2026-01-01");
 
-        // Table output includes header metadata
+        // Unbounded --top omits synthetic window_start/window_end from header and includes total row
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert_eq!(
@@ -2583,6 +2822,7 @@ mod tests {
         let table = String::from_utf8(out).unwrap();
         assert!(table.starts_with("eth0 daily (UTC, top 1)\n"));
         assert!(table.contains("2025-12-31"));
+        assert!(table.contains("\ntotal "));
 
         // --begin > today (when --end omitted) fails with exit code 1
         let mut out = Vec::new();

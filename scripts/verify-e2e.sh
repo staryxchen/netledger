@@ -67,11 +67,29 @@ elif mode == "status":
     assert data["interface"] == "lo"
     assert data["missing"] is False
     assert data["today"]["total_bytes"] == data["today"]["rx_bytes"] + data["today"]["tx_bytes"]
+elif mode == "status_all":
+    assert data["schema_version"] == 1
+    assert data["timezone"] == "UTC"
+    assert isinstance(data["anomalies"], dict)
+    assert isinstance(data["interfaces"], list) and len(data["interfaces"]) == 1
+    entry = data["interfaces"][0]
+    assert entry["interface"] == "lo"
+    assert entry["primary"] is True
+    assert entry["missing"] is False
+    assert "anomalies" not in entry
+    assert entry["today"]["total_bytes"] == entry["today"]["rx_bytes"] + entry["today"]["tx_bytes"]
 elif mode == "history":
     assert data["schema_version"] == 1
     assert data["interface"] == "lo"
     assert data["granularity"] == "monthly"
+    assert isinstance(data["window_start"], str) and len(data["window_start"]) == 7
+    assert isinstance(data["window_end"], str) and len(data["window_end"]) == 7
     assert isinstance(data["rows"], list)
+    rx_sum = sum(row["rx_bytes"] for row in data["rows"])
+    tx_sum = sum(row["tx_bytes"] for row in data["rows"])
+    assert data["total"]["rx_bytes"] == rx_sum
+    assert data["total"]["tx_bytes"] == tx_sum
+    assert data["total"]["total_bytes"] == rx_sum + tx_sum
     for row in data["rows"]:
         assert row["total_bytes"] == row["rx_bytes"] + row["tx_bytes"]
 elif mode == "live_sample":
@@ -171,12 +189,25 @@ else
   assert_json "$status_json" "status"
 fi
 
+# 8b. status --all (table, compact, JSON)
+status_all_table="$("$bin_path" status -c "$cfg_path" --all)"
+grep -q "lo \[primary\] (UTC, updated " <<<"$status_all_table"
+status_all_compact="$("$bin_path" status -c "$cfg_path" --all --compact)"
+grep -q "^lo today=" <<<"$status_all_compact"
+status_all_json="$("$bin_path" status -c "$cfg_path" --all --json)"
+if command -v jq >/dev/null 2>&1; then
+  assert_json "$status_all_json" '.schema_version == 1 and .timezone == "UTC" and (.anomalies | type == "object") and (.interfaces | length == 1) and .interfaces[0].interface == "lo" and .interfaces[0].primary == true and (.interfaces[0] | has("anomalies") | not)'
+else
+  assert_json "$status_all_json" "status_all"
+fi
+
 # 9. history (daily table & monthly JSON)
 hist_daily="$("$bin_path" history -c "$cfg_path" --days 7)"
-grep -q "^lo daily (UTC)" <<<"$hist_daily"
+grep -Eq '^lo daily [0-9]{4}-[0-9]{2}-[0-9]{2}\.\.[0-9]{4}-[0-9]{2}-[0-9]{2} \(UTC\)$' <<<"$hist_daily"
+grep -q "^total " <<<"$hist_daily"
 hist_monthly_json="$("$bin_path" history -c "$cfg_path" --months 3 --json)"
 if command -v jq >/dev/null 2>&1; then
-  assert_json "$hist_monthly_json" '.schema_version == 1 and .interface == "lo" and .granularity == "monthly" and (.rows | type == "array") and all(.rows[]; .total_bytes == (.rx_bytes + .tx_bytes))'
+  assert_json "$hist_monthly_json" '.schema_version == 1 and .interface == "lo" and .granularity == "monthly" and (.window_start | test("^[0-9]{4}-[0-9]{2}$")) and (.window_end | test("^[0-9]{4}-[0-9]{2}$")) and (.rows | type == "array") and (.total.total_bytes == (.total.rx_bytes + .total.tx_bytes)) and all(.rows[]; .total_bytes == (.rx_bytes + .tx_bytes))'
 else
   assert_json "$hist_monthly_json" "history"
 fi
