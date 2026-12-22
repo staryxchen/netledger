@@ -128,9 +128,11 @@ services (primary eth0):
 
 今天和本月共用同一套列宽。`--compact` 在行尾追加 `svc=<服务数> unattributed=<流量>`。这里的 `unattributed=` 只表示今天的差额。今天还没有服务数据时，不追加 `svc=` 和 `unattributed=`。
 
-`--json` 可以多出 `services` 和 `unattributed`。这两个字段可以不出现。`schema_version` 仍是 1。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，这两个字段不会出现。
+`--json` 可以多出 `services`、`unattributed`、`stale_age_seconds` 和 `collect_health`。这些可选字段在不需要时不出现，`stale` 始终输出布尔值，`schema_version` 仍是 1。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，`services` 和 `unattributed` 不会出现。
 
-`collect-health.json` 里 `bpf` 为 `degraded` 或 `off` 时，服务段会先打印这个状态和原因。没有真实的服务字节时，不打印全是 0 的服务表。`--compact` 把同一条原因放在行尾，例如 `bpf=degraded (attach failed: clsact)`。原因是空的时候只写 `bpf=degraded` 或 `bpf=off`。原因里的换行和多余空白会并成一个空格，整行仍然只有一行。
+如果 `current.json` 的最后更新时间距今超过 3 个采集周期（180 秒），`status` 标题会在更新时间后标出 `stale <时长>`，`--compact` 会在行尾追加 `[stale <时长>]`，`--json` 会将 `stale` 设为 `true` 并附带 `stale_age_seconds`。还没有任何样本，或时间戳超前于当前系统时间时，不会误报过期。
+
+`collect-health.json` 里 `bpf` 为 `degraded` 或 `off`，或者 `bpf` 为 `ok` 但 `reason` 非空（例如 cgroup 扫描触及节点上限）时，服务段会先打印这个状态和原因。没有真实的服务字节时，不打印全是 0 的服务表。`--compact` 把同一条原因放在行尾，例如 `bpf=degraded (attach failed: clsact)` 或 `bpf=ok (...)`。原因是空的时候只写 `bpf=degraded` 或 `bpf=off`（`bpf=ok` 且原因为空时不输出）。原因里的换行和多余空白会并成一个空格，整行仍然只有一行。
 
 ### 2.5 `history`
 
@@ -145,7 +147,7 @@ netledger history --by-service
 netledger history --days 30 --by-service --json
 ```
 
-默认只显示网卡。`--by-service` 可以和 `--days`、`--months` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`。某一期没有服务数据时，这一期只保留网卡行。加上 `--by-service` 时，如果 `bpf` 是 `degraded` 或 `off`，状态行打在标题下面、列名上面，内容和 `status` 相同。
+默认只显示网卡。`--by-service` 可以和 `--days`、`--months` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`。某一期没有服务数据时，这一期只保留网卡行。数据文件过期时，标题下面会输出过期警告行，`--json` 也会带出 `stale` 和 `stale_age_seconds`。加上 `--by-service` 时，如果 `collect-health.json` 存在非空的 `ok` 警告，或者 `bpf` 是 `degraded`、`off`，状态行也会打在标题下面、列名上面，内容和 `status` 相同。
 
 服务统计关闭时，`--by-service` 的退出码是 1，并说明服务统计没打开。`-i` 指向非主网卡时，这个选项也会失败。服务字节只和主网卡核对。
 

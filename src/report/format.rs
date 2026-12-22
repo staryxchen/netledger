@@ -13,6 +13,14 @@ use crate::units::{format_bytes, format_rate_per_day, format_signed_bytes};
 impl StatusReport {
     pub fn render_table(&self, tz: &TimeZone) -> String {
         let updated_label = match &self.updated_at {
+            Some(ts) if self.stale => match self.stale_age_seconds {
+                Some(age) => format!(
+                    "updated {}, stale {}",
+                    format_local_minute(ts, tz),
+                    format_stale_age(age)
+                ),
+                None => format!("updated {}, stale", format_local_minute(ts, tz)),
+            },
             Some(ts) => format!("updated {}", format_local_minute(ts, tz)),
             None => "no samples yet".to_string(),
         };
@@ -78,6 +86,14 @@ impl StatusReport {
         }
         if self.missing {
             line.push_str(" [missing]");
+        }
+        if self.stale {
+            match self.stale_age_seconds {
+                Some(age) => {
+                    let _ = write!(line, " [stale {}]", format_stale_age(age));
+                }
+                None => line.push_str(" [stale]"),
+            }
         }
         line.push('\n');
         line
@@ -161,6 +177,20 @@ impl HistoryReport {
             "{} {} ({})",
             self.interface, self.granularity, self.timezone
         );
+        if self.stale {
+            match self.stale_age_seconds {
+                Some(age) => {
+                    let _ = writeln!(
+                        out,
+                        "warning: ledger is stale ({} since last update)",
+                        format_stale_age(age)
+                    );
+                }
+                None => {
+                    let _ = writeln!(out, "warning: ledger is stale");
+                }
+            }
+        }
         if let Some(health) = &self.collect_health {
             let _ = writeln!(out, "{}", format_health_line(health));
         }
@@ -231,6 +261,37 @@ impl HistoryReport {
 
     pub fn render_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("HistoryReport serialization never fails")
+    }
+}
+
+pub fn format_stale_age(age_secs: u64) -> String {
+    if age_secs < 60 {
+        return format!("{age_secs}s");
+    }
+    if age_secs < 3_600 {
+        let mins = age_secs / 60;
+        let secs = age_secs % 60;
+        return if secs == 0 {
+            format!("{mins}m")
+        } else {
+            format!("{mins}m{secs}s")
+        };
+    }
+    if age_secs < 86_400 {
+        let hours = age_secs / 3_600;
+        let mins = (age_secs % 3_600) / 60;
+        return if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h{mins}m")
+        };
+    }
+    let days = age_secs / 86_400;
+    let hours = (age_secs % 86_400) / 3_600;
+    if hours == 0 {
+        format!("{days}d")
+    } else {
+        format!("{days}d{hours}h")
     }
 }
 
