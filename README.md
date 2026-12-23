@@ -1,6 +1,18 @@
+<div align="center">
+
 # netledger
 
-`netledger` 跑在低配 Linux VPS 上，统计网卡流量，也可以按 systemd 服务拆分主网卡流量。它是一个 Rust `musl` 静态二进制，拷到机器上就能运行。不需要另装数据库。用户态不抓包，也不使用 `libpcap`。
+面向低配 Linux VPS 的轻量网络流量统计工具 —— 零用户态抓包、单静态二进制、按 systemd 服务拆分主网卡流量
+
+[![CI](https://img.shields.io/github/actions/workflow/status/staryxchen/netledger/ci.yml?branch=main&style=flat&label=CI)](https://github.com/staryxchen/netledger/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/staryxchen/netledger?style=flat&label=release)](https://github.com/staryxchen/netledger/releases)
+[![Linux](https://img.shields.io/badge/linux-amd64%20%7C%20arm64-2563eb?style=flat&logo=linux&logoColor=white)](https://github.com/staryxchen/netledger/releases)
+[![MSRV](https://img.shields.io/badge/rustc-1.85+-dea584?style=flat&logo=rust&logoColor=white)](Cargo.toml)
+[![License](https://img.shields.io/github/license/staryxchen/netledger?style=flat)](LICENSE)
+
+[部署与运维](docs/deploy.md) · [使用指南](docs/usage.md) · [架构决策](docs/design.md) · [Releases](https://github.com/staryxchen/netledger/releases)
+
+</div>
 
 ## 实现原理
 
