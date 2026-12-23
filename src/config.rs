@@ -9,6 +9,10 @@ use serde::Deserialize;
 pub const DEFAULT_CONFIG_PATH: &str = "/etc/netledger/config.toml";
 pub const DEFAULT_DATA_DIR: &str = "/var/lib/netledger";
 pub const DEFAULT_TIMEZONE: &str = "UTC";
+pub const DEFAULT_CYCLE_RESET_DAY: u8 = 1;
+pub const MAX_CYCLE_RESET_DAY: u8 = 28;
+pub const DEFAULT_CYCLE_WARN_PERCENT: u8 = 80;
+pub const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
 
 const LINUX_IFNAMSIZ_MAX: usize = 15;
 
@@ -17,6 +21,37 @@ pub struct Config {
     pub general: GeneralConfig,
     pub interfaces: Vec<InterfaceConfig>,
     pub services: ServicesConfig,
+    pub cycle: CycleConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CycleConfig {
+    pub reset_day: u8,
+    pub monthly_quota_gib: Option<u64>,
+    pub warn_percent: Option<u8>,
+}
+
+impl Default for CycleConfig {
+    fn default() -> Self {
+        Self {
+            reset_day: DEFAULT_CYCLE_RESET_DAY,
+            monthly_quota_gib: None,
+            warn_percent: None,
+        }
+    }
+}
+
+impl CycleConfig {
+    pub fn monthly_quota_bytes(&self) -> Option<u64> {
+        self.monthly_quota_gib
+            .and_then(|gib| gib.checked_mul(BYTES_PER_GIB))
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.reset_day == DEFAULT_CYCLE_RESET_DAY
+            && self.monthly_quota_gib.is_none()
+            && self.warn_percent.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +107,8 @@ struct RawConfig {
     interfaces: Vec<RawInterfaceConfig>,
     #[serde(default)]
     services: RawServicesConfig,
+    #[serde(default, rename = "billing")]
+    cycle: RawCycleConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +143,29 @@ struct RawServicesConfig {
     enabled: bool,
     #[serde(default)]
     units: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCycleConfig {
+    #[serde(default = "default_cycle_reset_day")]
+    reset_day: u8,
+    monthly_quota_gib: Option<u64>,
+    warn_percent: Option<u8>,
+}
+
+impl Default for RawCycleConfig {
+    fn default() -> Self {
+        Self {
+            reset_day: default_cycle_reset_day(),
+            monthly_quota_gib: None,
+            warn_percent: None,
+        }
+    }
+}
+
+fn default_cycle_reset_day() -> u8 {
+    DEFAULT_CYCLE_RESET_DAY
 }
 
 fn default_data_dir() -> String {
@@ -214,6 +274,8 @@ impl Config {
             }
         }
 
+        let cycle = validate_cycle(raw.cycle)?;
+
         Ok(Self {
             general: GeneralConfig {
                 data_dir: PathBuf::from(data_dir_str),
@@ -224,8 +286,55 @@ impl Config {
                 enabled: raw.services.enabled,
                 units: raw.services.units,
             },
+            cycle,
         })
     }
+}
+
+fn validate_cycle(raw: RawCycleConfig) -> Result<CycleConfig, ConfigError> {
+    if raw.reset_day == 0 || raw.reset_day > MAX_CYCLE_RESET_DAY {
+        return Err(ConfigError::Validation(format!(
+            "billing.reset_day must be between 1 and {MAX_CYCLE_RESET_DAY}, got {}",
+            raw.reset_day
+        )));
+    }
+
+    if let Some(quota_gib) = raw.monthly_quota_gib {
+        if quota_gib == 0 {
+            return Err(ConfigError::Validation(
+                "billing.monthly_quota_gib must be a positive integer".to_string(),
+            ));
+        }
+        if quota_gib.checked_mul(BYTES_PER_GIB).is_none() {
+            return Err(ConfigError::Validation(format!(
+                "billing.monthly_quota_gib ({quota_gib}) overflows 64-bit byte count"
+            )));
+        }
+    } else if raw.warn_percent.is_some() {
+        return Err(ConfigError::Validation(
+            "billing.warn_percent requires billing.monthly_quota_gib to be set".to_string(),
+        ));
+    }
+
+    let warn_percent = match (raw.monthly_quota_gib, raw.warn_percent) {
+        (Some(_), Some(pct)) => {
+            if pct == 0 || pct > 100 {
+                return Err(ConfigError::Validation(format!(
+                    "billing.warn_percent must be between 1 and 100, got {pct}"
+                )));
+            }
+            Some(pct)
+        }
+        (Some(_), None) => Some(DEFAULT_CYCLE_WARN_PERCENT),
+        (None, None) => None,
+        (None, Some(_)) => unreachable!("checked above"),
+    };
+
+    Ok(CycleConfig {
+        reset_day: raw.reset_day,
+        monthly_quota_gib: raw.monthly_quota_gib,
+        warn_percent,
+    })
 }
 
 fn validate_interface_name(name: &str) -> Result<(), ConfigError> {
@@ -311,8 +420,8 @@ mod tests {
     fn rejects_unknown_fields() {
         let err = Config::from_toml_str(
             r#"
-            [billing]
-            reset_day = 14
+            [unknown_section]
+            enabled = true
 
             [[interfaces]]
             name = "eth0"
@@ -321,6 +430,20 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, ConfigError::Parse(_)));
         assert!(err.to_string().contains("unknown field"));
+
+        let err_cycle = Config::from_toml_str(
+            r#"
+            [billing]
+            reset_day = 14
+            unknown_key = 1
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        )
+        .unwrap_err();
+        assert!(matches!(err_cycle, ConfigError::Parse(_)));
+        assert!(err_cycle.to_string().contains("unknown field"));
 
         let err_width = Config::from_toml_str(
             r#"
@@ -331,6 +454,101 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err_width, ConfigError::Parse(_)));
+    }
+
+    #[test]
+    fn parses_and_validates_billing_config() {
+        // Missing [billing] defaults to reset_day = 1 and no quota
+        let default_cfg = Config::from_toml_str(
+            r#"
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(default_cfg.cycle, CycleConfig::default());
+        assert_eq!(default_cfg.cycle.reset_day, 1);
+        assert_eq!(default_cfg.cycle.monthly_quota_gib, None);
+        assert_eq!(default_cfg.cycle.warn_percent, None);
+        assert_eq!(default_cfg.cycle.monthly_quota_bytes(), None);
+        assert!(default_cfg.cycle.is_default());
+
+        // Custom reset_day without quota
+        let reset_only = Config::from_toml_str(
+            r#"
+            [[interfaces]]
+            name = "eth0"
+
+            [billing]
+            reset_day = 14
+            "#,
+        )
+        .unwrap();
+        assert_eq!(reset_only.cycle.reset_day, 14);
+        assert_eq!(reset_only.cycle.monthly_quota_gib, None);
+        assert_eq!(reset_only.cycle.warn_percent, None);
+        assert!(!reset_only.cycle.is_default());
+
+        // Quota without warn_percent defaults warn_percent to 80
+        let quota_default_warn = Config::from_toml_str(
+            r#"
+            [[interfaces]]
+            name = "eth0"
+
+            [billing]
+            monthly_quota_gib = 1000
+            "#,
+        )
+        .unwrap();
+        assert_eq!(quota_default_warn.cycle.reset_day, 1);
+        assert_eq!(quota_default_warn.cycle.monthly_quota_gib, Some(1000));
+        assert_eq!(quota_default_warn.cycle.warn_percent, Some(80));
+        assert_eq!(
+            quota_default_warn.cycle.monthly_quota_bytes(),
+            Some(1000 * BYTES_PER_GIB)
+        );
+        assert!(!quota_default_warn.cycle.is_default());
+
+        // Full billing config at boundary values (reset_day = 28, warn_percent = 100)
+        let full = Config::from_toml_str(
+            r#"
+            [[interfaces]]
+            name = "eth0"
+
+            [billing]
+            reset_day = 28
+            monthly_quota_gib = 500
+            warn_percent = 100
+            "#,
+        )
+        .unwrap();
+        assert_eq!(full.cycle.reset_day, 28);
+        assert_eq!(full.cycle.monthly_quota_gib, Some(500));
+        assert_eq!(full.cycle.warn_percent, Some(100));
+
+        // Reject invalid values
+        for (toml_snippet, expected_substr) in [
+            ("reset_day = 0", "reset_day"),
+            ("reset_day = 29", "reset_day"),
+            ("monthly_quota_gib = 0", "monthly_quota_gib"),
+            ("monthly_quota_gib = 18000000000", "overflows"),
+            ("warn_percent = 80", "requires billing.monthly_quota_gib"),
+            ("monthly_quota_gib = 100\nwarn_percent = 0", "warn_percent"),
+            (
+                "monthly_quota_gib = 100\nwarn_percent = 101",
+                "warn_percent",
+            ),
+        ] {
+            let err = Config::from_toml_str(&format!(
+                "[[interfaces]]\nname = \"eth0\"\n\n[billing]\n{toml_snippet}\n"
+            ))
+            .unwrap_err();
+            assert!(
+                matches!(err, ConfigError::Validation(_))
+                    && err.to_string().contains(expected_substr),
+                "snippet '{toml_snippet}' produced unexpected error: {err}"
+            );
+        }
     }
 
     #[test]

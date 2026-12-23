@@ -6,7 +6,7 @@
 
 ### 做法
 
-Phase 1 统计主网卡的自然日和自然月流量。Phase 2 用 cgroup v2 按 systemd 服务统计。这是 `vnstat` 本身没有的能力。用户态禁止用 `libpcap` 逐包抓包。Phase 1 不做自定义账单日、月度配额和超额告警。
+Phase 1 统计主网卡的自然日和自然月流量。Phase 2 用 cgroup v2 按 systemd 服务统计。这是 `vnstat` 本身没有的能力。用户态禁止用 `libpcap` 逐包抓包。Phase 3 通过可选的 `[billing]` 配置段补上自定义账单重置日（`1..=28`）、月度配额（IEC GiB）和只读告警检查，默认仍保持自然月且直接复用既有按日数据文件，不升高 `schema_version`，也不内置出站通知传输通道。
 
 ### 为什么
 
@@ -104,7 +104,7 @@ Phase 1 的采样和查询以非 root 运行，只读 `/proc/net/dev`、网卡 `
 
 `netledger.service` 把 `LimitMEMLOCK` 限在 8 MiB。不用 `infinity`，也不提高整机默认的 memlock。
 
-`init`、`status`、`history`、`check-config`、`sample`、`live` 不持有这些权限，也不调用 `bpf(2)`。
+`init`、`status`、`history`、`check-config`、`sample`、`live`、`alert` 不持有这些权限，也不调用 `bpf(2)`。
 
 ### 为什么
 

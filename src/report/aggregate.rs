@@ -115,6 +115,93 @@ pub struct HealthSurface {
     pub reason: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaLevel {
+    Ok,
+    Warning,
+    Exceeded,
+}
+
+impl QuotaLevel {
+    pub fn exit_code(self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::Warning => 3,
+            Self::Exceeded => 4,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warning => "warning",
+            Self::Exceeded => "exceeded",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct QuotaStatus {
+    pub period: String,
+    pub reset_day: u8,
+    pub limit_gib: u64,
+    pub limit_bytes: u64,
+    pub warn_percent: u8,
+    pub used_bytes: u64,
+    pub used_percent: f64,
+    pub remaining_bytes: u64,
+    pub overage_bytes: u64,
+    pub state: QuotaLevel,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_state: Option<QuotaLevel>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertMode {
+    Actual,
+    Estimate,
+}
+
+impl AlertMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Actual => "actual",
+            Self::Estimate => "estimate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AlertReport {
+    pub schema_version: u32,
+    pub interface: String,
+    pub timezone: String,
+    pub period: String,
+    pub reset_day: u8,
+    pub mode: AlertMode,
+    pub status: QuotaLevel,
+    pub exit_code: u8,
+    pub limit_gib: u64,
+    pub limit_bytes: u64,
+    pub warn_percent: u8,
+    pub used_bytes: u64,
+    pub used_percent: f64,
+    pub estimated_bytes: Option<u64>,
+    pub evaluated_bytes: u64,
+    pub evaluated_percent: f64,
+    pub remaining_bytes: u64,
+    pub overage_bytes: u64,
+    pub stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale_age_seconds: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct StatusReport {
     pub schema_version: u32,
@@ -128,6 +215,8 @@ pub struct StatusReport {
     pub stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_age_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota: Option<QuotaStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceStatusRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -143,6 +232,8 @@ pub struct AllStatusEntry {
     pub missing: bool,
     pub today: DayStatus,
     pub month: MonthStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quota: Option<QuotaStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceStatusRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -363,9 +454,8 @@ pub fn build_status(
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz.clone()).date();
 
-    let month_start_date = Date::new(today.year(), today.month(), 1)
-        .map_err(|err| ReportError::new(format!("invalid month start date: {err}")))?;
-    let snapshot = store.read_range_with_state(month_start_date, today)?;
+    let period = cycle_period_for_date(today, config.cycle.reset_day)?;
+    let snapshot = store.read_range_with_state(period.start, today)?;
     let updated_at = snapshot
         .state
         .as_ref()
@@ -377,11 +467,69 @@ pub fn build_status(
         &selection.label,
         &selection.interfaces,
         today,
+        period,
         &tz,
         &snapshot,
         stale,
         stale_age_seconds,
     )
+}
+
+pub fn build_alert(
+    config: &Config,
+    requested_iface: Option<&str>,
+    mode: AlertMode,
+    now_ts: Timestamp,
+    store: &LedgerStore,
+) -> Result<AlertReport, ReportError> {
+    if config.cycle.monthly_quota_gib.is_none() {
+        return Err(ReportError::new(
+            "billing.monthly_quota_gib is not configured (set [billing] monthly_quota_gib in config to enable quota alerts)",
+        ));
+    }
+    let status = build_status(config, requested_iface, now_ts, store)?;
+    let quota = status
+        .quota
+        .ok_or_else(|| ReportError::new("billing.monthly_quota_gib is not configured"))?;
+
+    let (evaluated_bytes, evaluated_percent, level) = match mode {
+        AlertMode::Actual => (quota.used_bytes, quota.used_percent, quota.state),
+        AlertMode::Estimate => match quota.estimated_bytes {
+            Some(est) => (
+                est,
+                quota
+                    .estimated_percent
+                    .unwrap_or_else(|| percent_of(est, quota.limit_bytes)),
+                quota.estimated_state.unwrap_or_else(|| {
+                    evaluate_quota_level(est, quota.limit_bytes, quota.warn_percent)
+                }),
+            ),
+            None => (quota.used_bytes, quota.used_percent, quota.state),
+        },
+    };
+
+    Ok(AlertReport {
+        schema_version: REPORT_SCHEMA_VERSION,
+        interface: status.interface,
+        timezone: status.timezone,
+        period: quota.period,
+        reset_day: quota.reset_day,
+        mode,
+        status: level,
+        exit_code: level.exit_code(),
+        limit_gib: quota.limit_gib,
+        limit_bytes: quota.limit_bytes,
+        warn_percent: quota.warn_percent,
+        used_bytes: quota.used_bytes,
+        used_percent: quota.used_percent,
+        estimated_bytes: quota.estimated_bytes,
+        evaluated_bytes,
+        evaluated_percent,
+        remaining_bytes: quota.limit_bytes.saturating_sub(evaluated_bytes),
+        overage_bytes: evaluated_bytes.saturating_sub(quota.limit_bytes),
+        stale: status.stale,
+        stale_age_seconds: status.stale_age_seconds,
+    })
 }
 
 pub fn build_all_status(
@@ -392,9 +540,8 @@ pub fn build_all_status(
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz.clone()).date();
 
-    let month_start_date = Date::new(today.year(), today.month(), 1)
-        .map_err(|err| ReportError::new(format!("invalid month start date: {err}")))?;
-    let snapshot = store.read_range_with_state(month_start_date, today)?;
+    let period = cycle_period_for_date(today, config.cycle.reset_day)?;
+    let snapshot = store.read_range_with_state(period.start, today)?;
     let updated_at = snapshot.state.as_ref().and_then(|s| s.updated_at.clone());
     let anomalies = snapshot
         .state
@@ -411,6 +558,7 @@ pub fn build_all_status(
             &iface.name,
             &single,
             today,
+            period,
             &tz,
             &snapshot,
             stale,
@@ -422,6 +570,7 @@ pub fn build_all_status(
             missing: status.missing,
             today: status.today,
             month: status.month,
+            quota: status.quota,
             services: status.services,
             unattributed: status.unattributed,
             collect_health: status.collect_health,
@@ -445,6 +594,7 @@ fn build_status_from_snapshot(
     label: &str,
     ifaces: &[&str],
     today: Date,
+    period: CyclePeriod,
     tz: &TimeZone,
     snapshot: &crate::ledger::RangeSnapshot,
     stale: bool,
@@ -506,7 +656,7 @@ fn build_status_from_snapshot(
     };
 
     let day_elapsed = day_elapsed_secs(today, obs_ts, tz)?;
-    let month_elapsed = month_elapsed_secs(today, obs_ts, tz)?;
+    let month_elapsed = month_elapsed_secs(period, obs_ts, tz)?;
 
     let today_est = day_elapsed
         .and_then(|(elapsed, total)| linear_estimate(today_bytes.total(), elapsed, total));
@@ -536,6 +686,11 @@ fn build_status_from_snapshot(
         None
     };
 
+    let period_label = period.label(config.cycle.reset_day);
+    let day_of_month = period.day_of_period(today)?;
+    let days_in_month = period.days_in_period()?;
+    let quota = build_quota_status(config, &period_label, month_bytes.total(), month_est);
+
     Ok(StatusReport {
         schema_version: REPORT_SCHEMA_VERSION,
         interface: label.to_string(),
@@ -550,9 +705,9 @@ fn build_status_from_snapshot(
             estimated_bytes: today_est,
         },
         month: MonthStatus {
-            month: format!("{:04}-{:02}", today.year(), today.month()),
-            day_of_month: today.day(),
-            days_in_month: today.days_in_month(),
+            month: period_label,
+            day_of_month,
+            days_in_month,
             rx_bytes: month_bytes.rx_bytes,
             tx_bytes: month_bytes.tx_bytes,
             total_bytes: month_bytes.total(),
@@ -562,6 +717,7 @@ fn build_status_from_snapshot(
         anomalies,
         stale,
         stale_age_seconds,
+        quota,
         services,
         unattributed,
         collect_health,
@@ -692,11 +848,24 @@ fn load_history_snapshot(
                         "--months must be between 1 and {MAX_HISTORY_MONTHS}"
                     )));
                 }
-                let start = subtract_months_to_first(today, query.limit - 1)?;
+                let reset_day = config.cycle.reset_day;
+                let current_period = cycle_period_for_date(today, reset_day)?;
+                let start = subtract_months_preserving_day(current_period.start, query.limit - 1)?;
                 let snapshot = store.read_range_with_state(start, today)?;
+                let (window_start, window_end) = if reset_day == 1 {
+                    (
+                        Some(format!("{:04}-{:02}", start.year(), start.month())),
+                        Some(format!("{:04}-{:02}", today.year(), today.month())),
+                    )
+                } else {
+                    (
+                        Some(start.to_string()),
+                        Some(current_period.end.to_string()),
+                    )
+                };
                 Ok(HistoryWindowSnapshot {
-                    window_start: Some(format!("{:04}-{:02}", start.year(), start.month())),
-                    window_end: Some(format!("{:04}-{:02}", today.year(), today.month())),
+                    window_start,
+                    window_end,
                     snapshot,
                     has_range_or_top: false,
                 })
@@ -710,6 +879,7 @@ fn build_history_rows(
     ifaces: &[&str],
     configured: &[String],
     query: HistoryQuery,
+    reset_day: u8,
     has_range_or_top: bool,
 ) -> Result<(Vec<HistoryRow>, ByteCount, u32), ReportError> {
     let (rows, report_limit) = if has_range_or_top {
@@ -732,7 +902,7 @@ fn build_history_rows(
                 collect_daily_rows(days, ifaces, configured, query.by_service)?
             }
             HistoryGranularity::Monthly => {
-                collect_monthly_rows(days, ifaces, configured, query.by_service)?
+                collect_monthly_rows(days, ifaces, configured, reset_day, query.by_service)?
             }
         };
         (out, query.limit)
@@ -775,6 +945,7 @@ pub fn build_history_with_query(
         &selection.interfaces,
         configured,
         query,
+        config.cycle.reset_day,
         loaded.has_range_or_top,
     )?;
 
@@ -830,6 +1001,7 @@ pub fn build_all_history_with_query(
             &single,
             &[],
             query,
+            config.cycle.reset_day,
             loaded.has_range_or_top,
         )?;
         interfaces.push(AllHistoryEntry {
@@ -895,43 +1067,40 @@ fn collect_monthly_rows(
     days: &BTreeMap<Date, crate::ledger::DayBucket>,
     ifaces: &[&str],
     configured: &[String],
+    reset_day: u8,
     by_service: bool,
 ) -> Result<Vec<HistoryRow>, ReportError> {
-    let mut by_month: BTreeMap<(i16, i8), TrafficBytes> = BTreeMap::new();
-    let mut by_month_services: BTreeMap<(i16, i8), BTreeMap<String, TrafficBytes>> =
+    let mut by_period: BTreeMap<CyclePeriod, TrafficBytes> = BTreeMap::new();
+    let mut by_period_services: BTreeMap<CyclePeriod, BTreeMap<String, TrafficBytes>> =
         BTreeMap::new();
     for (date, bucket) in days {
-        let key = (date.year(), date.month());
+        let key = cycle_period_for_date(*date, reset_day)?;
         for iface in ifaces {
             if let Some(bytes) = bucket.interfaces.get(*iface) {
-                by_month.entry(key).or_default().add_assign(*bytes);
+                by_period.entry(key).or_default().add_assign(*bytes);
             }
         }
         if by_service && !bucket.services.is_empty() {
-            add_service_map(by_month_services.entry(key).or_default(), &bucket.services);
+            add_service_map(by_period_services.entry(key).or_default(), &bucket.services);
         }
     }
-    let mut keys: BTreeSet<(i16, i8)> = by_month.keys().copied().collect();
+    let mut keys: BTreeSet<CyclePeriod> = by_period.keys().copied().collect();
     if by_service {
-        keys.extend(by_month_services.keys().copied());
+        keys.extend(by_period_services.keys().copied());
     }
     keys.into_iter()
-        .map(|(year, month)| {
-            let bytes = by_month.get(&(year, month)).copied().unwrap_or_default();
-            let services = by_month_services.get(&(year, month));
+        .map(|period| {
+            let bytes = by_period.get(&period).copied().unwrap_or_default();
+            let services = by_period_services.get(&period);
             let breakdown = if by_service {
                 history_breakdown(configured, bytes, services.unwrap_or(&BTreeMap::new()))?
             } else {
                 None
             };
-            if !by_month.contains_key(&(year, month)) && breakdown.is_none() {
+            if !by_period.contains_key(&period) && breakdown.is_none() {
                 return Ok(None);
             }
-            Ok(Some(history_row(
-                format!("{year:04}-{month:02}"),
-                bytes,
-                breakdown,
-            )))
+            Ok(Some(history_row(period.label(reset_day), bytes, breakdown)))
         })
         .collect::<Result<Vec<_>, ReportError>>()
         .map(|rows| rows.into_iter().flatten().collect())
@@ -1176,31 +1345,154 @@ fn day_elapsed_secs(
     Ok(period_elapsed_secs(start, end, obs_ts))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct CyclePeriod {
+    start: Date,
+    end: Date,
+    next_start: Date,
+}
+
+impl CyclePeriod {
+    fn label(self, reset_day: u8) -> String {
+        if reset_day == 1 {
+            format!("{:04}-{:02}", self.start.year(), self.start.month())
+        } else {
+            format!("{}..{}", self.start, self.end)
+        }
+    }
+
+    fn day_of_period(self, date: Date) -> Result<i8, ReportError> {
+        let span = self
+            .start
+            .until(date)
+            .map_err(|err| ReportError::new(format!("invalid billing day offset: {err}")))?;
+        let day = span
+            .get_days()
+            .checked_add(1)
+            .ok_or_else(|| ReportError::new("billing day offset overflow"))?;
+        i8::try_from(day)
+            .map_err(|_| ReportError::new(format!("billing day offset {day} out of range")))
+    }
+
+    fn days_in_period(self) -> Result<i8, ReportError> {
+        let span = self
+            .start
+            .until(self.next_start)
+            .map_err(|err| ReportError::new(format!("invalid billing period span: {err}")))?;
+        let days = span.get_days();
+        i8::try_from(days)
+            .map_err(|_| ReportError::new(format!("billing period length {days} out of range")))
+    }
+}
+
+fn cycle_period_for_date(date: Date, reset_day: u8) -> Result<CyclePeriod, ReportError> {
+    let reset_day_i8 = i8::try_from(reset_day)
+        .map_err(|_| ReportError::new(format!("invalid billing reset_day {reset_day}")))?;
+    let (start, next_start) = if date.day() >= reset_day_i8 {
+        let start = Date::new(date.year(), date.month(), reset_day_i8)
+            .map_err(|err| ReportError::new(format!("invalid billing period start: {err}")))?;
+        let next_start = if date.month() == 12 {
+            Date::new(date.year() + 1, 1, reset_day_i8)
+        } else {
+            Date::new(date.year(), date.month() + 1, reset_day_i8)
+        }
+        .map_err(|err| ReportError::new(format!("invalid next billing period start: {err}")))?;
+        (start, next_start)
+    } else {
+        let start = if date.month() == 1 {
+            Date::new(date.year() - 1, 12, reset_day_i8)
+        } else {
+            Date::new(date.year(), date.month() - 1, reset_day_i8)
+        }
+        .map_err(|err| ReportError::new(format!("invalid billing period start: {err}")))?;
+        let next_start = Date::new(date.year(), date.month(), reset_day_i8)
+            .map_err(|err| ReportError::new(format!("invalid next billing period start: {err}")))?;
+        (start, next_start)
+    };
+    let end = next_start
+        .yesterday()
+        .map_err(|err| ReportError::new(format!("invalid billing period end: {err}")))?;
+    Ok(CyclePeriod {
+        start,
+        end,
+        next_start,
+    })
+}
+
+fn percent_of(value: u64, limit: u64) -> f64 {
+    if limit == 0 {
+        return 0.0;
+    }
+    (value as f64) * 100.0 / (limit as f64)
+}
+
+fn evaluate_quota_level(used_bytes: u64, limit_bytes: u64, warn_percent: u8) -> QuotaLevel {
+    if used_bytes >= limit_bytes {
+        return QuotaLevel::Exceeded;
+    }
+    if u128::from(used_bytes) * 100 >= u128::from(limit_bytes) * u128::from(warn_percent) {
+        return QuotaLevel::Warning;
+    }
+    QuotaLevel::Ok
+}
+
+fn build_quota_status(
+    config: &Config,
+    period_label: &str,
+    used_bytes: u64,
+    estimated_bytes: Option<u64>,
+) -> Option<QuotaStatus> {
+    let limit_gib = config.cycle.monthly_quota_gib?;
+    let limit_bytes = config.cycle.monthly_quota_bytes()?;
+    let warn_percent = config
+        .cycle
+        .warn_percent
+        .unwrap_or(crate::config::DEFAULT_CYCLE_WARN_PERCENT);
+    let used_percent = percent_of(used_bytes, limit_bytes);
+    let state = evaluate_quota_level(used_bytes, limit_bytes, warn_percent);
+    let estimated_percent = estimated_bytes.map(|est| percent_of(est, limit_bytes));
+    let estimated_state =
+        estimated_bytes.map(|est| evaluate_quota_level(est, limit_bytes, warn_percent));
+
+    Some(QuotaStatus {
+        period: period_label.to_string(),
+        reset_day: config.cycle.reset_day,
+        limit_gib,
+        limit_bytes,
+        warn_percent,
+        used_bytes,
+        used_percent,
+        remaining_bytes: limit_bytes.saturating_sub(used_bytes),
+        overage_bytes: used_bytes.saturating_sub(limit_bytes),
+        state,
+        estimated_bytes,
+        estimated_percent,
+        estimated_state,
+    })
+}
+
 fn month_elapsed_secs(
-    today: Date,
+    period: CyclePeriod,
     obs_ts: Option<Timestamp>,
     tz: &TimeZone,
 ) -> Result<Option<(u64, u64)>, ReportError> {
-    let month_start = Date::new(today.year(), today.month(), 1)
-        .map_err(|err| ReportError::new(format!("invalid month start: {err}")))?;
-    let next_month_start = if today.month() == 12 {
-        Date::new(today.year() + 1, 1, 1)
-    } else {
-        Date::new(today.year(), today.month() + 1, 1)
-    }
-    .map_err(|err| ReportError::new(format!("invalid next month start: {err}")))?;
-
-    let start = month_start
-        .to_zoned(tz.clone())
-        .map_err(|err| {
-            ReportError::new(format!("failed to resolve start of {month_start}: {err}"))
-        })?
-        .timestamp();
-    let end = next_month_start
+    let start = period
+        .start
         .to_zoned(tz.clone())
         .map_err(|err| {
             ReportError::new(format!(
-                "failed to resolve start of {next_month_start}: {err}"
+                "failed to resolve start of {}: {err}",
+                period.start
+            ))
+        })?
+        .timestamp();
+    let end = period
+        .next_start
+        .to_zoned(tz.clone())
+        .map_err(|err| {
+            ReportError::new(format!(
+                "failed to resolve start of {}: {err}",
+                period.next_start
             ))
         })?
         .timestamp();
@@ -1216,8 +1508,8 @@ fn linear_estimate(total_bytes: u64, elapsed_secs: u64, period_secs: u64) -> Opt
     u64::try_from(projected.min(u128::from(u64::MAX))).ok()
 }
 
-fn subtract_months_to_first(today: Date, months_back: u32) -> Result<Date, ReportError> {
-    let total_months = i32::from(today.year()) * 12 + i32::from(today.month() - 1);
+fn subtract_months_preserving_day(anchor: Date, months_back: u32) -> Result<Date, ReportError> {
+    let total_months = i32::from(anchor.year()) * 12 + i32::from(anchor.month() - 1);
     let months_back = i32::try_from(months_back)
         .map_err(|_| ReportError::new(format!("month offset {months_back} does not fit in i32")))?;
     let target = total_months.checked_sub(months_back).ok_or_else(|| {
@@ -1233,7 +1525,7 @@ fn subtract_months_to_first(today: Date, months_back: u32) -> Result<Date, Repor
             "history month out of range for offset {months_back}"
         ))
     })?;
-    Date::new(year, month, 1)
+    Date::new(year, month, anchor.day())
         .map_err(|err| ReportError::new(format!("invalid start month {year}-{month}: {err}")))
 }
 
