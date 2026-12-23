@@ -15,9 +15,10 @@ use crate::live::{
     MAX_LIVE_INTERVAL_SECS, run_live,
 };
 use crate::report::{
-    AllStatusReport, DEFAULT_HISTORY_DAYS, HistoryGranularity, HistoryQuery, MAX_HISTORY_DAYS,
-    MAX_HISTORY_MONTHS, ReportError, StatusReport, build_all_history_with_query, build_all_status,
-    build_history_with_query, build_status, format_local_minute, resolve_interface,
+    AlertMode, AllStatusReport, DEFAULT_HISTORY_DAYS, HistoryGranularity, HistoryQuery,
+    MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, ReportError, StatusReport, build_alert,
+    build_all_history_with_query, build_all_status, build_history_with_query, build_status,
+    format_local_minute, resolve_interface,
 };
 use crate::sampler::sample_once;
 use crate::source::{CounterSource, EntityKey, ProcNetDevSource};
@@ -88,6 +89,14 @@ pub enum Command {
         all: bool,
         compact: bool,
         json: bool,
+        check_quota: bool,
+    },
+    Alert {
+        config_path: PathBuf,
+        interface: Option<String>,
+        estimate: bool,
+        quiet: bool,
+        json: bool,
     },
     History {
         config_path: PathBuf,
@@ -126,6 +135,7 @@ pub fn usage_text() -> &'static str {
      \x20   collect         Run the resident sampler until SIGTERM\n\
      \x20   status          Show today and current-month traffic summary\n\
      \x20   history         Show daily or monthly traffic history\n\
+     \x20   alert           Evaluate current billing period usage against configured quota\n\
      \x20   live            Stream live interface throughput rates\n\
      \x20   check-config    Validate config file and runtime environment\n\
      \x20   version         Print version information\n\
@@ -133,7 +143,7 @@ pub fn usage_text() -> &'static str {
      \n\
      OPTIONS:\n\
      \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
-     \x20   -i, --interface <NAME>   Target interface (for init/status/history/live; status/history accept iface1+iface2)\n\
+     \x20   -i, --interface <NAME>   Target interface (for init/status/history/alert/live; status/history/alert accept iface1+iface2)\n\
      \x20   --all                    Show all configured interfaces (for status/history)\n\
      \x20   --write                  Write generated config to target path (for init)\n\
      \x20   --force                  Overwrite existing config file (for init, requires --write)\n\
@@ -147,9 +157,11 @@ pub fn usage_text() -> &'static str {
      \x20   --end <YYYY-MM-DD>       End date for history (inclusive)\n\
      \x20   --top <N>                Show top N days by total traffic (for history)\n\
      \x20   --by-service             Show services and unattributed (for history)\n\
+     \x20   --check-quota            Exit with quota threshold status code (for status)\n\
+     \x20   --estimate               Evaluate projected cycle traffic against quota (for alert)\n\
      \x20   --compact                Single-line summary output (for status)\n\
-     \x20   --quiet                  Suppress normal output (for sample/collect)\n\
-     \x20   --json                   Emit JSON output (for check-config/status/history/live)\n\
+     \x20   --quiet                  Suppress normal output (for sample/collect/alert)\n\
+     \x20   --json                   Emit JSON output (for check-config/status/history/alert/live)\n\
      \x20   -V, --version            Print version information\n\
      \x20   -h, --help               Print this help message\n"
 }
@@ -202,9 +214,24 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              OPTIONS:\n\
              \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
              \x20   -i, --interface <NAME>   Target configured interface (supports iface1+iface2 merge)\n\
-             \x20   --all                    Show all configured interfaces (cannot be combined with -i/--interface)\n\
+             \x20   --all                    Show all configured interfaces (cannot be combined with -i/--interface or --check-quota)\n\
              \x20   --compact                Single-line summary output\n\
              \x20   --json                   Emit JSON output (cannot be combined with --compact)\n\
+             \x20   --check-quota            Exit with quota status code (0=ok, 3=warn, 4=exceeded; requires [billing] monthly_quota_gib)\n\
+             \x20   -h, --help               Print this help message\n",
+        ),
+        "alert" => Some(
+            "netledger alert - evaluate current billing period usage against configured quota\n\
+             \n\
+             USAGE:\n\
+             \x20   netledger alert [OPTIONS]\n\
+             \n\
+             OPTIONS:\n\
+             \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
+             \x20   -i, --interface <NAME>   Target configured interface (supports iface1+iface2 merge)\n\
+             \x20   --estimate               Evaluate projected end-of-period traffic instead of actual usage\n\
+             \x20   --quiet                  Suppress normal output (cannot be combined with --json)\n\
+             \x20   --json                   Emit JSON output (cannot be combined with --quiet)\n\
              \x20   -h, --help               Print this help message\n",
         ),
         "history" => Some(
@@ -291,13 +318,17 @@ const OPT_COMPACT: u32 = 1 << 14;
 const OPT_BY_SERVICE: u32 = 1 << 15;
 const OPT_QUIET: u32 = 1 << 16;
 const OPT_JSON: u32 = 1 << 17;
+const OPT_CHECK_QUOTA: u32 = 1 << 18;
+const OPT_ESTIMATE: u32 = 1 << 19;
 
 const ALLOWED_NONE: u32 = 0;
 const ALLOWED_INIT: u32 =
     OPT_CONFIG | OPT_WRITE | OPT_FORCE | OPT_INTERFACE | OPT_TIMEZONE | OPT_DATA_DIR;
 const ALLOWED_CHECK_CONFIG: u32 = OPT_CONFIG | OPT_JSON;
 const ALLOWED_SAMPLE_OR_COLLECT: u32 = OPT_CONFIG | OPT_QUIET;
-const ALLOWED_STATUS: u32 = OPT_CONFIG | OPT_INTERFACE | OPT_ALL | OPT_COMPACT | OPT_JSON;
+const ALLOWED_STATUS: u32 =
+    OPT_CONFIG | OPT_INTERFACE | OPT_ALL | OPT_COMPACT | OPT_JSON | OPT_CHECK_QUOTA;
+const ALLOWED_ALERT: u32 = OPT_CONFIG | OPT_INTERFACE | OPT_ESTIMATE | OPT_QUIET | OPT_JSON;
 const ALLOWED_HISTORY: u32 = OPT_CONFIG
     | OPT_INTERFACE
     | OPT_ALL
@@ -340,6 +371,8 @@ where
     let mut quiet = false;
     let mut json = false;
     let mut by_service = false;
+    let mut check_quota = false;
+    let mut estimate = false;
     let mut help = false;
     let mut version = false;
     let mut seen: u32 = 0;
@@ -462,6 +495,16 @@ where
                 seen |= OPT_JSON;
                 i += 1;
             }
+            ("--check-quota", None) => {
+                check_quota = true;
+                seen |= OPT_CHECK_QUOTA;
+                i += 1;
+            }
+            ("--estimate", None) => {
+                estimate = true;
+                seen |= OPT_ESTIMATE;
+                i += 1;
+            }
             _ if arg.starts_with('-') => {
                 return Err(format!("unknown option '{arg}'"));
             }
@@ -578,10 +621,13 @@ where
             check_allowed_opts(
                 seen,
                 ALLOWED_STATUS,
-                "'status' only accepts '-c/--config', '-i/--interface', '--all', '--compact', and '--json'",
+                "'status' only accepts '-c/--config', '-i/--interface', '--all', '--compact', '--json', and '--check-quota'",
             )?;
             if all && interface.is_some() {
                 return Err("'--all' and '-i/--interface' cannot be used together".to_string());
+            }
+            if all && check_quota {
+                return Err("'--all' and '--check-quota' cannot be used together".to_string());
             }
             if compact && json {
                 return Err("'--compact' and '--json' cannot be used together".to_string());
@@ -591,6 +637,24 @@ where
                 interface,
                 all,
                 compact,
+                json,
+                check_quota,
+            }
+        }
+        Some("alert") => {
+            check_allowed_opts(
+                seen,
+                ALLOWED_ALERT,
+                "'alert' only accepts '-c/--config', '-i/--interface', '--estimate', '--quiet', and '--json'",
+            )?;
+            if quiet && json {
+                return Err("'--quiet' and '--json' cannot be used together".to_string());
+            }
+            Command::Alert {
+                config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+                interface,
+                estimate,
+                quiet,
                 json,
             }
         }
@@ -964,6 +1028,7 @@ where
             all,
             compact,
             json,
+            check_quota,
         } => {
             let cfg = match Config::load(&config_path) {
                 Ok(cfg) => cfg,
@@ -972,6 +1037,13 @@ where
                     return 1;
                 }
             };
+            if check_quota && cfg.billing.monthly_quota_gib.is_none() {
+                let _ = writeln!(
+                    err,
+                    "error: billing.monthly_quota_gib is not configured (set [billing] monthly_quota_gib in config to use --check-quota)"
+                );
+                return 1;
+            }
             let snap = match runtime.clock().now() {
                 Ok(snap) => snap,
                 Err(e) => {
@@ -991,14 +1063,78 @@ where
                     &mut err,
                 )
             } else {
-                write_status_result(
-                    build_status(&cfg, interface.as_deref(), snap.wall_time, &store),
-                    &tz,
-                    json,
-                    compact,
-                    &mut out,
-                    &mut err,
-                )
+                match build_status(&cfg, interface.as_deref(), snap.wall_time, &store) {
+                    Ok(report) => {
+                        let code = if check_quota {
+                            match &report.quota {
+                                Some(quota) => quota.state.exit_code(),
+                                None => {
+                                    let _ = writeln!(
+                                        err,
+                                        "error: billing.monthly_quota_gib is not configured"
+                                    );
+                                    return 1;
+                                }
+                            }
+                        } else {
+                            0
+                        };
+                        if json {
+                            let _ = writeln!(out, "{}", report.render_json());
+                        } else if compact {
+                            let _ = out.write_all(report.render_compact().as_bytes());
+                        } else {
+                            let _ = out.write_all(report.render_table(&tz).as_bytes());
+                        }
+                        code
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "error: {e}");
+                        1
+                    }
+                }
+            }
+        }
+        Command::Alert {
+            config_path,
+            interface,
+            estimate,
+            quiet,
+            json,
+        } => {
+            let cfg = match Config::load(&config_path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    write_config_error(&mut err, &e);
+                    return 1;
+                }
+            };
+            let snap = match runtime.clock().now() {
+                Ok(snap) => snap,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            };
+            let store = LedgerStore::new(&cfg.general.data_dir);
+            let mode = if estimate {
+                AlertMode::Estimate
+            } else {
+                AlertMode::Actual
+            };
+            match build_alert(&cfg, interface.as_deref(), mode, snap.wall_time, &store) {
+                Ok(report) => {
+                    if json {
+                        let _ = writeln!(out, "{}", report.render_json());
+                    } else if !quiet {
+                        let _ = out.write_all(report.render_text().as_bytes());
+                    }
+                    report.exit_code
+                }
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    1
+                }
             }
         }
         Command::History {
@@ -1524,6 +1660,7 @@ mod tests {
                 all: false,
                 compact: true,
                 json: false,
+                check_quota: false,
             }
         );
         assert_eq!(
@@ -1534,6 +1671,7 @@ mod tests {
                 all: true,
                 compact: false,
                 json: false,
+                check_quota: false,
             }
         );
         assert_eq!(
@@ -1544,6 +1682,7 @@ mod tests {
                 all: true,
                 compact: true,
                 json: false,
+                check_quota: false,
             }
         );
         assert_eq!(
@@ -1554,6 +1693,7 @@ mod tests {
                 all: true,
                 compact: false,
                 json: true,
+                check_quota: false,
             }
         );
         assert_eq!(
@@ -1594,6 +1734,7 @@ mod tests {
                 all: false,
                 compact: false,
                 json: false,
+                check_quota: false,
             }
         );
         assert_eq!(
@@ -3309,6 +3450,8 @@ mod tests {
             (OPT_BY_SERVICE, &["--by-service"]),
             (OPT_QUIET, &["--quiet"]),
             (OPT_JSON, &["--json"]),
+            (OPT_CHECK_QUOTA, &["--check-quota"]),
+            (OPT_ESTIMATE, &["--estimate"]),
         ];
 
         let cases: &[(&str, u32, &str)] = &[
@@ -3346,7 +3489,12 @@ mod tests {
             (
                 "status",
                 ALLOWED_STATUS,
-                "'status' only accepts '-c/--config', '-i/--interface', '--all', '--compact', and '--json'",
+                "'status' only accepts '-c/--config', '-i/--interface', '--all', '--compact', '--json', and '--check-quota'",
+            ),
+            (
+                "alert",
+                ALLOWED_ALERT,
+                "'alert' only accepts '-c/--config', '-i/--interface', '--estimate', '--quiet', and '--json'",
             ),
             (
                 "history",
@@ -3371,5 +3519,200 @@ mod tests {
                 assert_eq!(err, expected_err, "unexpected error for {args:?}");
             }
         }
+    }
+
+    #[test]
+    fn alert_and_status_check_quota_return_deterministic_exit_codes() {
+        use crate::config::BYTES_PER_GIB;
+        use crate::ledger::{CurrentState, DayBucket, EntityCursor};
+        use crate::source::TrafficBytes;
+        use std::collections::BTreeMap;
+
+        let dir = temp_dir("cli-alert-quota");
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let cfg_path = dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                r#"
+                [general]
+                data_dir = "{}"
+                timezone = "UTC"
+
+                [[interfaces]]
+                name = "eth0"
+                primary = true
+
+                [[interfaces]]
+                name = "wg0"
+                primary = false
+
+                [billing]
+                reset_day = 14
+                monthly_quota_gib = 100
+                warn_percent = 80
+                "#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let no_quota_cfg_path = dir.join("no-quota.toml");
+        fs::write(
+            &no_quota_cfg_path,
+            format!(
+                r#"
+                [general]
+                data_dir = "{}"
+                timezone = "UTC"
+
+                [[interfaces]]
+                name = "eth0"
+                primary = true
+                "#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        // Seed 3 interfaces/states via eth0 (50 GiB actual, 100+ GiB estimated) and wg0 (105 GiB actual).
+        let store = LedgerStore::new(&data_dir);
+        let lock = store.lock_exclusive().unwrap();
+        let today = Date::constant(2026, 12, 24);
+        let mut bucket = DayBucket::new(today);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(25 * BYTES_PER_GIB, 25 * BYTES_PER_GIB),
+        );
+        bucket.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(60 * BYTES_PER_GIB, 45 * BYTES_PER_GIB),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-24T12:00:00Z".to_string());
+        state.active_day = Some(bucket);
+        for name in ["eth0", "wg0"] {
+            state.cursors.interfaces.insert(
+                name.to_string(),
+                EntityCursor {
+                    boot_id: "b1".to_string(),
+                    generation_id: 2,
+                    boot_time_ns: 10,
+                    wall_time: "2026-12-24T12:00:00Z".to_string(),
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    missing: false,
+                },
+            );
+        }
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let rt = MockRuntime::new("2026-12-24T12:00:00Z", 100, vec![]);
+        let run_cli = |args: &[&str]| -> (u8, String, String) {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(args.iter().copied(), &rt, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+
+        // 1. eth0 actual = 50 GiB / 100 GiB -> exit 0
+        let (code, out, err) = run_cli(&["alert", "-c", cfg_path.to_str().unwrap()]);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("-> OK"), "{out}");
+
+        // 2. alert --quiet -> exit 0 and empty stdout
+        let (code, out, err) = run_cli(&["alert", "-c", cfg_path.to_str().unwrap(), "--quiet"]);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.is_empty(), "{out}");
+
+        // 3. eth0 --estimate --json -> 50 GiB in 10.5/31 days -> ~147 GiB -> exit 4
+        let (code, out, err) = run_cli(&[
+            "alert",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--estimate",
+            "--json",
+        ]);
+        assert_eq!(code, 4, "stderr: {err}");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["mode"], "estimate");
+        assert_eq!(parsed["status"], "exceeded");
+        assert_eq!(parsed["exit_code"], 4);
+
+        // 4. wg0 actual = 105 GiB / 100 GiB -> exit 4
+        let (code, out, err) = run_cli(&[
+            "status",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "-i",
+            "wg0",
+            "--check-quota",
+        ]);
+        assert_eq!(code, 4, "stderr: {err}");
+        assert!(out.contains("quota: 105.00 GiB / 100.00 GiB"), "{out}");
+
+        // 5. Update eth0 to 85 GiB -> warning (exit 3) for both alert and status --check-quota
+        let lock = store.lock_exclusive().unwrap();
+        let mut warn_bucket = DayBucket::new(today);
+        warn_bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(40 * BYTES_PER_GIB, 45 * BYTES_PER_GIB),
+        );
+        state.seq = 2;
+        state.active_day = Some(warn_bucket);
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let (code, out, err) = run_cli(&["alert", "-c", cfg_path.to_str().unwrap()]);
+        assert_eq!(code, 3, "stderr: {err}");
+        assert!(out.contains("-> WARNING"), "{out}");
+
+        let (code, out, err) = run_cli(&[
+            "status",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--compact",
+            "--check-quota",
+        ]);
+        assert_eq!(code, 3, "stderr: {err}");
+        assert!(
+            out.contains("quota=85.00 GiB/100.00 GiB (85.0%, warning)"),
+            "{out}"
+        );
+
+        // 6. Unconfigured quota -> exit 1 for both alert and status --check-quota
+        let (code, _, err) = run_cli(&["alert", "-c", no_quota_cfg_path.to_str().unwrap()]);
+        assert_eq!(code, 1);
+        assert!(err.contains("monthly_quota_gib"), "{err}");
+
+        let (code, _, err) = run_cli(&[
+            "status",
+            "-c",
+            no_quota_cfg_path.to_str().unwrap(),
+            "--check-quota",
+        ]);
+        assert_eq!(code, 1);
+        assert!(err.contains("monthly_quota_gib"), "{err}");
+
+        // 7. Invalid CLI combinations -> exit 2
+        let (code, _, _) = run_cli(&["alert", "--quiet", "--json"]);
+        assert_eq!(code, 2);
+        let (code, _, _) = run_cli(&["status", "--all", "--check-quota"]);
+        assert_eq!(code, 2);
+
+        // 8. Help text for alert
+        let (code, out, err) = run_cli(&["help", "alert"]);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("netledger alert"), "{out}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

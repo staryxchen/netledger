@@ -561,12 +561,23 @@ pub struct ServicesSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BillingSummary {
+    pub reset_day: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_quota_gib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warn_percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigSummary {
     pub data_dir: String,
     pub timezone: String,
     pub primary_interface: String,
     pub interfaces: Vec<String>,
     pub services: ServicesSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub billing: Option<BillingSummary>,
 }
 
 pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
@@ -654,6 +665,15 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
         )),
     }
 
+    let billing = if cfg.billing.is_default() {
+        None
+    } else {
+        Some(BillingSummary {
+            reset_day: cfg.billing.reset_day,
+            monthly_quota_gib: cfg.billing.monthly_quota_gib,
+            warn_percent: cfg.billing.warn_percent,
+        })
+    };
     let summary = ConfigSummary {
         data_dir: cfg.general.data_dir.display().to_string(),
         timezone: cfg.general.timezone.clone(),
@@ -663,6 +683,7 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
             enabled: cfg.services.enabled,
             units: cfg.services.units.clone(),
         },
+        billing,
     };
     let (attribution, notes) = attribution_check(&cfg, probe, &mut warnings);
 
@@ -885,6 +906,24 @@ impl CheckReport {
                 format!("disabled ({})", summary.services.units.join(", "))
             };
             let _ = writeln!(out, "services: {services_line}");
+            if let Some(billing) = &summary.billing {
+                match (billing.monthly_quota_gib, billing.warn_percent) {
+                    (Some(quota_gib), Some(warn_percent)) => {
+                        let _ = writeln!(
+                            out,
+                            "billing: reset_day={}, monthly_quota={quota_gib} GiB, warn_percent={warn_percent}%",
+                            billing.reset_day
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            out,
+                            "billing: reset_day={}, monthly_quota=none",
+                            billing.reset_day
+                        );
+                    }
+                }
+            }
         }
         if let Some(attr) = &self.attribution {
             let cgroup = if attr.cgroup_v2 {
@@ -1939,5 +1978,71 @@ eth1\t00000000\t0100A8C0\t0003\t0\t0\t10
         assert_eq!(detect_timezone_from_paths(&localtime, &etc_tz), None);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_config_reports_valid_billing_and_rejects_invalid_billing() {
+        let probe = MockProbe {
+            proc_ok: Ok(()),
+            existing_ifaces: HashSet::from(["eth0".to_string()]),
+            data_dir_status: DataDirStatus::Writable,
+        };
+
+        let valid_path = write_temp_config(
+            "billing-valid",
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "Asia/Shanghai"
+
+            [[interfaces]]
+            name = "eth0"
+
+            [billing]
+            reset_day = 14
+            monthly_quota_gib = 1000
+            warn_percent = 80
+            "#,
+        );
+        let report = run_check(&valid_path, &probe);
+        let _ = fs::remove_file(&valid_path);
+        assert!(report.ok);
+        let text = report.render_text();
+        assert!(
+            text.contains("billing: reset_day=14, monthly_quota=1000 GiB, warn_percent=80%"),
+            "{text}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(parsed["summary"]["billing"]["reset_day"], 14);
+        assert_eq!(parsed["summary"]["billing"]["monthly_quota_gib"], 1000);
+        assert_eq!(parsed["summary"]["billing"]["warn_percent"], 80);
+
+        for (name, body, needle) in [
+            (
+                "billing-bad-day",
+                "[[interfaces]]\nname = \"eth0\"\n[billing]\nreset_day = 29\n",
+                "reset_day",
+            ),
+            (
+                "billing-warn-no-quota",
+                "[[interfaces]]\nname = \"eth0\"\n[billing]\nwarn_percent = 80\n",
+                "monthly_quota_gib",
+            ),
+            (
+                "billing-unknown-key",
+                "[[interfaces]]\nname = \"eth0\"\n[billing]\nfoo = 1\n",
+                "unknown field",
+            ),
+        ] {
+            let bad_path = write_temp_config(name, body);
+            let bad_report = run_check(&bad_path, &probe);
+            let _ = fs::remove_file(&bad_path);
+            assert!(!bad_report.ok, "expected failure for {name}");
+            assert!(
+                bad_report.errors.iter().any(|e| e.contains(needle)),
+                "expected '{needle}' in {:?}",
+                bad_report.errors
+            );
+        }
     }
 }

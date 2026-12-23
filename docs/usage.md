@@ -26,9 +26,17 @@ primary = true
 # [services]
 # enabled = false
 # units = ["edge-proxy.service", "ssh.socket"]
+
+# 可选：自定义账单重置日与月度配额（IEC GiB，1024^3 字节）。
+# [billing]
+# reset_day = 14
+# monthly_quota_gib = 1000
+# warn_percent = 80
 ```
 
-`general.timezone` 必须是合法的 IANA 时区名，例如 `UTC` 或 `Asia/Shanghai`。自然日和自然月按这个时区切分。
+`general.timezone` 必须是合法的 IANA 时区名，例如 `UTC` 或 `Asia/Shanghai`。自然日、自然月和自定义账单周期按这个时区切分。
+
+`[billing]` 段可选：省略时默认 `reset_day = 1` 且不启用配额检查。`reset_day` 接受 `1..=28`；`monthly_quota_gib` 为正整数（按 `1024^3` 字节换算）；`warn_percent` 接受 `1..=100`，配置了 `monthly_quota_gib` 时默认为 `80`，未配置 `monthly_quota_gib` 时单独设置 `warn_percent` 会被拒绝。
 
 只配置一块网卡时可以不写 `primary`。配置多块网卡时，必须有且只有一块 `primary = true`。未知字段会被拒绝，键名写错会在检查配置时失败。
 
@@ -61,7 +69,7 @@ netledger -c /path/to/config.toml check-config --json
 
 配置解析失败、时区不合法或 unit 名不合法时，退出码是 1。`/proc/net/dev` 读不到也是 1。`data_dir` 已经存在，但不是目录、不能写，或者是悬空符号链接，同样是 1。
 
-摘要部分会同时展示 `data_dir`、`timezone`、`interfaces` 和 `services`（开关状态与已配置 unit 列表）。`--json` 输出中的 `summary.services` 包含 `enabled` 和 `units` 字段，`schema_version` 保持为 1。
+摘要部分会同时展示 `data_dir`、`timezone`、`interfaces` 和 `services`（开关状态与已配置 unit 列表）；配置了非默认 `[billing]` 时也会展示 `billing` 摘要。`--json` 输出中的 `summary.services` 包含 `enabled` 和 `units` 字段，非默认账单配置时附带 `summary.billing`，`schema_version` 保持为 1。
 
 网卡还没出现在 `/sys/class/net` 下，只记警告；如果 `/sys/class/net` 下探测到可用网卡，警告中会附带排序后的可用网卡列表。`general.data_dir` 写成相对路径时，会先按当前工作目录解析再检查可写性，同时发出警告，标出解析后的绝对路径并提醒 `netledger.service` 不会继承交互式 shell 的工作目录。`data_dir` 尚不存在，但最近的已存在上级目录可写、能够创建该目录，也只记警告。退出码仍是 0，状态行是 `status: OK (with warnings)`。
 
@@ -121,9 +129,10 @@ netledger status --all --compact
 netledger status --all --json
 netledger status --compact
 netledger status --json
+netledger status --check-quota
 ```
 
-默认是按列对齐的文本，风格接近 `vnstat`。`estimated` 取这块网卡最后一次观测的时刻，按当天或当月已经过的秒数，把当前累计流量线性推算到期末。下面例子的观测时刻是 2026-12-04 15:45:00（`Asia/Shanghai`）。屏幕上的时间只写到分钟。`--compact` 里的 `avg` 是把本月到目前为止的字节摊到一天。
+默认是按列对齐的文本，风格接近 `vnstat`。`estimated` 取这块网卡最后一次观测的时刻，按当天或当前周期已经过的秒数，把当前累计流量线性推算到期末。配置了 `[billing]` 且 `reset_day > 1` 时，周期标签显示为 `YYYY-MM-DD..YYYY-MM-DD`；配置了 `monthly_quota_gib` 时，表格、紧凑和 JSON 输出会额外展示配额使用情况、剩余或超出字节及预估状态（JSON 中的可选字段 `quota`）。加上 `--check-quota` 时，在正常输出状态的同时返回与 `alert` 一致的配额退出码（`0`、`3` 或 `4`；未配置 `monthly_quota_gib` 时退出码为 `1`，与 `--all` 互斥并返回退出码 `2`）。下面例子的观测时刻是 2026-12-04 15:45:00（`Asia/Shanghai`）。屏幕上的时间只写到分钟。`--compact` 里的 `avg` 是把本月到目前为止的字节摊到一天。
 
 `-i`/`--interface` 支持用 `+` 合并查询多块已配置网卡（例如 `-i eth0+wg0`），会将所选网卡的今日与本月流量累加输出。解析时会先按精确名称匹配已配置网卡（以兼容名称本身包含 `+` 的网卡），再按 `+` 拆分并拒绝空分段、重复网卡或未配置网卡（退出码 1）。合并查询中，只要任一所选网卡当前缺失就会标记 `missing = true`，线性估算以所选网卡中最新的游标时刻为锚点，且不展示服务核对段（服务归属仍仅限单个主网卡）。
 
@@ -159,7 +168,7 @@ services (primary eth0):
 
 今天和本月共用同一套列宽。`--compact` 在行尾追加 `svc=<服务数> unattributed=<流量>`。这里的 `unattributed=` 只表示今天的差额。今天还没有服务数据时，不追加 `svc=` 和 `unattributed=`。
 
-`--json` 可以多出 `services`、`unattributed`、`stale_age_seconds` 和 `collect_health`。这些可选字段在不需要时不出现，`stale` 始终输出布尔值，`schema_version` 仍是 1。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，`services` 和 `unattributed` 不会出现。
+`--json` 可以多出 `quota`、`services`、`unattributed`、`stale_age_seconds` 和 `collect_health`。这些可选字段在不需要时不出现，`stale` 始终输出布尔值，`schema_version` 仍是 1。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，`services` 和 `unattributed` 不会出现。
 
 如果 `current.json` 的最后更新时间距今超过 3 个采集周期（180 秒），`status` 标题会在更新时间后标出 `stale <时长>`，`--compact` 会在行尾追加 `[stale <时长>]`，`--json` 会将 `stale` 设为 `true` 并附带 `stale_age_seconds`。还没有任何样本，或时间戳超前于当前系统时间时，不会误报过期。
 
@@ -194,7 +203,7 @@ netledger history --days 30 --by-service --json
 - `--top <N>`（`1..=3650`）按 `total_bytes` 降序返回流量最高的前 `N` 天（总字节相同时按日期降序排列），可单独使用，也可与 `--begin`、`--end`、`--by-service`、`--json` 组合。使用 `--top <N>` 时，表格末尾的 `total` 行与 JSON 的 `total` 字段只汇总实际返回的前 `N` 天（而非整个扫描区间）。
 - `--json` 输出的 `schema_version` 仍为 1，包含 `total` 字段，并在查询存在明确起止边界时附带 `window_start`、`window_end`（例如 `--days`、`--months`、`--begin`/`--end`，以及省略 `--end` 时默认截止到当天的 `--begin`）；对于未指定起始或结束边界的开放式查询（如单独使用 `--top <N>`，或只指定 `--end` 而不指定 `--begin`），未界定的一侧省略对应的 `window_start`/`window_end`。仅在指定对应选项时附带可选字段 `begin`、`end`、`top`。使用 `--begin` 或 `--end` 且未指定 `--top` 时，`limit` 反映实际返回的行数（范围内无数据时为 `0`），以保持 `schema_version` 1 的字段结构兼容。
 
-默认只显示网卡。标题行会标出查询窗口范围（例如 `eth0 daily 2026-12-16..2026-12-22 (UTC)`、`eth0 monthly 2026-07..2026-12 (UTC)`、`eth0 daily 2026-01-01..2026-01-31 (UTC, top 5)` 或仅指定 `--end` 时的 `eth0 daily through 2026-01-31 (UTC)`；未指定日期范围的 `--top <N>` 则显示为 `eth0 daily (UTC, top 5)`），即使窗口内没有记录而显示 `(no data)` 也会保留标题。至少有一行数据时，表格末尾会输出分隔线和 `total` 汇总行，汇总实际返回行中网卡级别的 `rx`、`tx` 和 `total`（搭配 `--begin`/`--end` 时汇总区间内返回的所有天，搭配 `--top <N>` 时汇总返回的前 `N` 天）。`--by-service` 可以和 `--days`、`--months`、`--begin`、`--end`、`--top` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`，末尾的 `total` 仍只累加各周期的主网卡流量，不重复计算服务行。某一期没有服务数据时，这一期只保留网卡行。数据文件过期时，标题下面会输出过期警告行，`--json` 也会带出 `stale` 和 `stale_age_seconds`。加上 `--by-service` 时，如果 `collect-health.json` 存在非空的 `ok` 警告，或者 `bpf` 是 `degraded`、`off`，状态行也会打在标题下面、列名上面，内容和 `status` 相同。
+默认只显示网卡。配置了 `[billing]` 且 `reset_day > 1` 时，`--months` 会按 `reset_day` 对应的账单周期窗口分组并输出 `YYYY-MM-DD..YYYY-MM-DD` 标签；`reset_day = 1` 时保持 `YYYY-MM` 标签。标题行会标出查询窗口范围（例如 `eth0 daily 2026-12-16..2026-12-22 (UTC)`、`eth0 monthly 2026-07..2026-12 (UTC)`、`eth0 daily 2026-01-01..2026-01-31 (UTC, top 5)` 或仅指定 `--end` 时的 `eth0 daily through 2026-01-31 (UTC)`；未指定日期范围的 `--top <N>` 则显示为 `eth0 daily (UTC, top 5)`），即使窗口内没有记录而显示 `(no data)` 也会保留标题。至少有一行数据时，表格末尾会输出分隔线和 `total` 汇总行，汇总实际返回行中网卡级别的 `rx`、`tx` 和 `total`（搭配 `--begin`/`--end` 时汇总区间内返回的所有天，搭配 `--top <N>` 时汇总返回的前 `N` 天）。`--by-service` 可以和 `--days`、`--months`、`--begin`、`--end`、`--top` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`，末尾的 `total` 仍只累加各周期的主网卡流量，不重复计算服务行。某一期没有服务数据时，这一期只保留网卡行。数据文件过期时，标题下面会输出过期警告行，`--json` 也会带出 `stale` 和 `stale_age_seconds`。加上 `--by-service` 时，如果 `collect-health.json` 存在非空的 `ok` 警告，或者 `bpf` 是 `degraded`、`off`，状态行也会打在标题下面、列名上面，内容和 `status` 相同。
 
 服务统计关闭时，`--by-service` 的退出码是 1，并说明服务统计没打开。`-i` 指向非主网卡时，这个选项也会失败。服务字节只和主网卡核对。
 
@@ -217,10 +226,32 @@ netledger live --duration 3 --json
 
 交互模式下收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 会平稳退出，并输出本次会话 RX、TX 与总流量的最小值、平均值、最大值和累计字节。单位固定为 IEC 1024（`B/s`、`KiB/s`、`MiB/s`、`GiB/s`、`TiB/s`）。如果监控期间网卡短暂消失、`ifindex` 变化或计数器重置，`live` 会显示等待或重置状态并重建基线，避免报告虚假尖峰。
 
+### 2.7 `alert`
+
+根据 `[billing]` 中配置的月度配额和预警阈值，评估主网卡或 `-i` 指定网卡在当前账单周期内的实际流量或线性预估流量，供 cron 或 systemd timer 巡检脚本使用。`alert` 只读数据文件，无需提权，也不调用 `bpf(2)`。
+
+```sh
+netledger alert
+netledger alert --quiet
+netledger alert --estimate --json
+netledger alert -i wg0
+```
+
+- `-i, --interface <NAME>` 指定已配置网卡（支持 `iface1+iface2` 合并），默认主网卡。
+- `--estimate` 评估当前周期的线性预估期末流量（周期内尚无样本无法预估时回退到当前实际流量）。
+- `--quiet` 静默输出，仅通过退出码返回结果（不能与 `--json` 同时使用，退出码 `2`）。
+- `--json` 输出结构化 JSON 报告（`schema_version` 为 `1`）。
+
+未配置 `[billing] monthly_quota_gib` 时，`alert` 以退出码 `1` 报错退出。
+
 ## 3. 退出码
 
-退出码 0 表示成功。`check-config` 只有警告时也是 0。网卡还没出现在 `/sys/class/net`、相对路径 `data_dir`、`data_dir` 尚不存在但最近的已存在上级目录可写、`services.units` 为空，以及 unit 暂未出现在 `/sys/fs/cgroup` 中，都属于这种情况。
+退出码 0 表示成功，或在 `alert` / `status --check-quota` 中表示流量低于预警阈值。`check-config` 只有警告时也是 0。网卡还没出现在 `/sys/class/net`、相对路径 `data_dir`、`data_dir` 尚不存在但最近的已存在上级目录可写、`services.units` 为空，以及 unit 暂未出现在 `/sys/fs/cgroup` 中，都属于这种情况。
 
-退出码 1 表示失败。常见原因是配置错误、读写或权限失败、`/proc/net/dev` 不可读、`data_dir` 已存在但不能写、指定了未配置的网卡，或者在服务统计关闭、非主网卡上使用 `--by-service`。数据文件损坏、无法解析，或者 `schema_version` 不受支持时，`status`、`history`、`sample` 和 `collect` 也会以 1 退出。程序不会跳过这个文件，也不会自动重建。
+退出码 1 表示失败。常见原因是配置错误、读写或权限失败、`/proc/net/dev` 不可读、`data_dir` 已存在但不能写、指定了未配置的网卡、未配置 `monthly_quota_gib` 时调用 `alert` 或 `status --check-quota`，或者在服务统计关闭、非主网卡上使用 `--by-service`。数据文件损坏、无法解析，或者 `schema_version` 不受支持时，`status`、`history`、`alert`、`sample` 和 `collect` 也会以 1 退出。程序不会跳过这个文件，也不会自动重建。
 
 退出码 2 表示命令行参数或选项组合不合法。
+
+退出码 3 表示在 `alert` 或 `status --check-quota` 中流量达到或超过配置的预警阈值（`warn_percent`），但尚未达到配额上限。
+
+退出码 4 表示在 `alert` 或 `status --check-quota` 中流量达到或超过配置的月度配额上限（`monthly_quota_gib`）。

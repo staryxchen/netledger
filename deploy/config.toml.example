@@ -18,3 +18,11 @@ primary = true
 # [services]
 # enabled = false
 # units = ["edge-proxy.service", "ssh.socket"]
+
+# Optional billing cycle and monthly quota (IEC GiB, 1024^3 bytes).
+# reset_day accepts 1..=28 (default: 1, calendar month).
+# warn_percent accepts 1..=100 (default: 80 when monthly_quota_gib is set).
+# [billing]
+# reset_day = 14
+# monthly_quota_gib = 1000
+# warn_percent = 80

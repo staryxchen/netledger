@@ -9,12 +9,13 @@ mod format;
 #[cfg(test)]
 pub use aggregate::build_history;
 pub use aggregate::{
-    AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport, ByteCount,
-    DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface, HistoryGranularity, HistoryQuery,
+    AlertMode, AlertReport, AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport,
+    ByteCount, DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface, HistoryGranularity, HistoryQuery,
     HistoryReport, HistoryRow, HistoryServiceRow, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS,
-    MonthStatus, REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS, ServiceStatusRow,
-    SignedByteCount, StatusReport, UnattributedStatus, build_all_history_with_query,
-    build_all_status, build_history_with_query, build_status, resolve_interface,
+    MonthStatus, QuotaLevel, QuotaStatus, REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS,
+    ServiceStatusRow, SignedByteCount, StatusReport, UnattributedStatus, build_alert,
+    build_all_history_with_query, build_all_status, build_history_with_query, build_status,
+    resolve_interface,
 };
 pub use format::{format_local_minute, format_stale_age};
 
@@ -2350,6 +2351,296 @@ mod tests {
         )
         .unwrap_err();
         assert!(err_all_svc.to_string().contains("--by-service"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn billing_status_handles_cross_year_dst_and_quota_rendering() {
+        let dir = temp_dir("billing-status");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [billing]
+            reset_day = 14
+            monthly_quota_gib = 100
+            warn_percent = 80
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let gib = crate::config::BYTES_PER_GIB;
+
+        // Dec 13 belongs to previous cycle (2026-11-14..2026-12-13) and must be excluded.
+        let mut dec13 = DayBucket::new(Date::constant(2026, 12, 13));
+        dec13.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(50 * gib, 0),
+        );
+        // Dec 14 and Jan 5 belong to active cross-year cycle (2026-12-14..2027-01-13).
+        let mut dec14 = DayBucket::new(Date::constant(2026, 12, 14));
+        dec14.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(30 * gib, 30 * gib),
+        );
+        let mut jan5 = DayBucket::new(Date::constant(2027, 1, 5));
+        jan5.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(10 * gib, 10 * gib),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2027-01-05T12:00:00Z".to_string());
+        state.active_day = Some(jan5);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 2,
+                boot_time_ns: 10,
+                wall_time: "2027-01-05T12:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        store
+            .commit(
+                &lock,
+                &BTreeMap::from([
+                    (Date::constant(2026, 12, 13), dec13),
+                    (Date::constant(2026, 12, 14), dec14),
+                ]),
+                &state,
+            )
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2027-01-05T12:00:00Z".parse().unwrap();
+        let report = build_status(&cfg, None, now, &store).unwrap();
+        assert_eq!(report.month.month, "2026-12-14..2027-01-13");
+        // Dec 14..31 = 18 days, Jan 1..5 = 5 days -> day 23 of 31
+        assert_eq!(report.month.day_of_month, 23);
+        assert_eq!(report.month.days_in_month, 31);
+        // 60 GiB (Dec 14) + 20 GiB (Jan 5) = 80 GiB (Dec 13's 50 GiB excluded)
+        assert_eq!(report.month.total_bytes, 80 * gib);
+
+        let quota = report.quota.as_ref().unwrap();
+        assert_eq!(quota.period, "2026-12-14..2027-01-13");
+        assert_eq!(quota.reset_day, 14);
+        assert_eq!(quota.limit_gib, 100);
+        assert_eq!(quota.limit_bytes, 100 * gib);
+        assert_eq!(quota.warn_percent, 80);
+        assert_eq!(quota.used_bytes, 80 * gib);
+        assert_eq!(quota.remaining_bytes, 20 * gib);
+        assert_eq!(quota.overage_bytes, 0);
+        assert_eq!(quota.state, QuotaLevel::Warning);
+        // 80 GiB over 22.5 days of 31 -> ~110.22 GiB estimated -> Exceeded
+        assert_eq!(quota.estimated_state, Some(QuotaLevel::Exceeded));
+
+        let table = report.render_table(&cfg.timezone());
+        assert!(table.contains("2026-12-14..2027-01-13:"), "{table}");
+        assert!(
+            table.contains(
+                "quota: 80.00 GiB / 100.00 GiB (80.0%, 20.00 GiB remaining, status: warning"
+            ),
+            "{table}"
+        );
+
+        let compact = report.render_compact();
+        assert!(
+            compact.contains("period=2026-12-14..2027-01-13"),
+            "{compact}"
+        );
+        assert!(
+            compact.contains("quota=80.00 GiB/100.00 GiB (80.0%, warning)"),
+            "{compact}"
+        );
+        assert!(compact.contains("rem=20.00 GiB"), "{compact}");
+
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["month"]["month"], "2026-12-14..2027-01-13");
+        assert_eq!(json["quota"]["state"], "warning");
+        assert_eq!(json["quota"]["estimated_state"], "exceeded");
+        assert_eq!(json["quota"]["limit_gib"], 100);
+
+        // Actual alert -> Warning (exit 3), Estimate alert -> Exceeded (exit 4)
+        let actual_alert = build_alert(&cfg, None, AlertMode::Actual, now, &store).unwrap();
+        assert_eq!(actual_alert.status, QuotaLevel::Warning);
+        assert_eq!(actual_alert.exit_code, 3);
+        assert!(actual_alert.render_text().contains("actual:"));
+        assert!(actual_alert.render_text().contains("-> WARNING"));
+
+        let est_alert = build_alert(&cfg, None, AlertMode::Estimate, now, &store).unwrap();
+        assert_eq!(est_alert.status, QuotaLevel::Exceeded);
+        assert_eq!(est_alert.exit_code, 4);
+        assert!(est_alert.render_text().contains("estimate:"));
+        assert!(est_alert.render_text().contains("-> EXCEEDED"));
+
+        // DST spring-forward in America/New_York across 2026-02-14..2026-03-13 (28 days - 1h)
+        let dst_dir = temp_dir("billing-dst");
+        let dst_cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "America/New_York"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [billing]
+            reset_day = 14
+            "#,
+            dst_dir.display()
+        ))
+        .unwrap();
+        let dst_store = LedgerStore::new(&dst_dir);
+        let lock = dst_store.lock_exclusive().unwrap();
+        let mut mar10 = DayBucket::new(Date::constant(2026, 3, 10));
+        mar10.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000_000, 0),
+        );
+        let mut dst_state = CurrentState::empty();
+        dst_state.seq = 1;
+        dst_state.active_day = Some(mar10);
+        // 2026-03-10 00:00:00 EDT = 2026-03-10T04:00:00Z (24 days - 1h since Feb 14 00:00 EST)
+        dst_state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 2,
+                boot_time_ns: 10,
+                wall_time: "2026-03-10T04:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        dst_store
+            .commit(&lock, &BTreeMap::new(), &dst_state)
+            .unwrap();
+        drop(lock);
+
+        let dst_now: Timestamp = "2026-03-10T04:00:00Z".parse().unwrap();
+        let dst_report = build_status(&dst_cfg, None, dst_now, &dst_store).unwrap();
+        assert_eq!(dst_report.month.month, "2026-02-14..2026-03-13");
+        assert_eq!(dst_report.month.days_in_month, 28);
+        assert_eq!(dst_report.month.day_of_month, 25);
+        // Elapsed = 24 * 86400 - 3600 = 2_070_000; Total = 28 * 86400 - 3600 = 2_415_600
+        let expected_est = (1_000_000_u128 * 2_415_600_u128 / 2_070_000_u128) as u64;
+        assert_eq!(dst_report.month.estimated_bytes, Some(expected_est));
+        assert!(dst_report.quota.is_none());
+        // No quota configured -> build_alert returns error
+        let alert_err =
+            build_alert(&dst_cfg, None, AlertMode::Actual, dst_now, &dst_store).unwrap_err();
+        assert!(alert_err.to_string().contains("monthly_quota_gib"));
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn billing_history_groups_months_by_reset_day_and_preserves_calendar_months() {
+        let dir = temp_dir("billing-history");
+        let cfg_custom = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [billing]
+            reset_day = 14
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let cfg_default = test_config(&dir, "UTC");
+
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let mut flushed = BTreeMap::new();
+        for (date, rx, tx) in [
+            (Date::constant(2026, 11, 20), 100, 50),
+            (Date::constant(2026, 12, 13), 200, 100),
+            (Date::constant(2026, 12, 14), 300, 150),
+        ] {
+            let mut b = DayBucket::new(date);
+            b.add_traffic(
+                &EntityKey::Interface("eth0".to_string()),
+                TrafficBytes::new(rx, tx),
+            );
+            flushed.insert(date, b);
+        }
+        let mut active = DayBucket::new(Date::constant(2027, 1, 5));
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(400, 200),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.active_day = Some(active);
+        store.commit(&lock, &flushed, &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2027-01-05T12:00:00Z".parse().unwrap();
+
+        // reset_day = 14: 2 billing cycles
+        let custom_hist = build_history(
+            &cfg_custom,
+            None,
+            HistoryGranularity::Monthly,
+            2,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert_eq!(custom_hist.window_start.as_deref(), Some("2026-11-14"));
+        assert_eq!(custom_hist.window_end.as_deref(), Some("2027-01-13"));
+        assert_eq!(custom_hist.rows.len(), 2);
+        assert_eq!(custom_hist.rows[0].period, "2026-11-14..2026-12-13");
+        assert_eq!(custom_hist.rows[0].rx_bytes, 300);
+        assert_eq!(custom_hist.rows[0].tx_bytes, 150);
+        assert_eq!(custom_hist.rows[1].period, "2026-12-14..2027-01-13");
+        assert_eq!(custom_hist.rows[1].rx_bytes, 700);
+        assert_eq!(custom_hist.rows[1].tx_bytes, 350);
+
+        // reset_day = 1: calendar months YYYY-MM
+        let default_hist = build_history(
+            &cfg_default,
+            None,
+            HistoryGranularity::Monthly,
+            3,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert_eq!(default_hist.window_start.as_deref(), Some("2026-11"));
+        assert_eq!(default_hist.window_end.as_deref(), Some("2027-01"));
+        assert_eq!(default_hist.rows.len(), 3);
+        assert_eq!(default_hist.rows[0].period, "2026-11");
+        assert_eq!(default_hist.rows[1].period, "2026-12");
+        assert_eq!(default_hist.rows[1].rx_bytes, 500);
+        assert_eq!(default_hist.rows[2].period, "2027-01");
 
         let _ = fs::remove_dir_all(&dir);
     }

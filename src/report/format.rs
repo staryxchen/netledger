@@ -4,9 +4,9 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use super::aggregate::{
-    AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport, ByteCount, DayStatus,
-    HealthSurface, HistoryGranularity, HistoryReport, HistoryRow, MonthStatus, ServiceStatusRow,
-    SignedByteCount, StatusReport, UnattributedStatus,
+    AlertMode, AlertReport, AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport,
+    ByteCount, DayStatus, HealthSurface, HistoryGranularity, HistoryReport, HistoryRow,
+    MonthStatus, QuotaStatus, ServiceStatusRow, SignedByteCount, StatusReport, UnattributedStatus,
 };
 use crate::ledger::AnomalyCounts;
 use crate::units::{format_bytes, format_rate_per_day, format_signed_bytes};
@@ -22,6 +22,7 @@ struct StatusSection<'a> {
     stale_age_seconds: Option<u64>,
     today: &'a DayStatus,
     month: &'a MonthStatus,
+    quota: Option<&'a QuotaStatus>,
     services: Option<&'a [ServiceStatusRow]>,
     unattributed: Option<UnattributedStatus>,
     collect_health: Option<&'a HealthSurface>,
@@ -68,25 +69,28 @@ impl StatusSection<'_> {
                 self.interface, self.timezone
             );
         }
+        let month_label = format!("{}:", self.month.month);
+        let label_width = 8.max(month_label.len());
+        let header_pad = label_width + 2;
         let _ = writeln!(
             out,
-            "{:<10} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
+            "{:<header_pad$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
             "", "rx", "tx", "total", "estimated"
         );
         let _ = writeln!(
             out,
-            "  {:<8} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
+            "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
             "today:", cells.today[0], cells.today[1], cells.today[2], cells.today[3],
         );
         let _ = writeln!(
             out,
-            "  {:<8} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
-            format!("{}:", self.month.month),
-            cells.month[0],
-            cells.month[1],
-            cells.month[2],
-            cells.month[3],
+            "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
+            month_label, cells.month[0], cells.month[1], cells.month[2], cells.month[3],
         );
+
+        if let Some(quota) = self.quota {
+            let _ = writeln!(out, "{}", format_quota_table_line(quota));
+        }
 
         self.append_services(out);
         if self.missing {
@@ -109,6 +113,11 @@ impl StatusSection<'_> {
             format_rate_per_day(self.month.daily_avg_bytes),
             format_optional_bytes(self.month.estimated_bytes),
         );
+        if let Some(quota) = self.quota {
+            let _ = write!(line, " {}", format_quota_compact(quota));
+        } else if self.month.month.contains("..") {
+            let _ = write!(line, " period={}", self.month.month);
+        }
         if let Some(suffix) = self.service_compact_suffix() {
             line.push(' ');
             line.push_str(&suffix);
@@ -208,6 +217,7 @@ impl StatusReport {
             stale_age_seconds: self.stale_age_seconds,
             today: &self.today,
             month: &self.month,
+            quota: self.quota.as_ref(),
             services: self.services.as_deref(),
             unattributed: self.unattributed,
             collect_health: self.collect_health.as_ref(),
@@ -252,6 +262,7 @@ impl AllStatusReport {
             stale_age_seconds: self.stale_age_seconds,
             today: &entry.today,
             month: &entry.month,
+            quota: entry.quota.as_ref(),
             services: entry.services.as_deref(),
             unattributed: entry.unattributed,
             collect_health: entry.collect_health.as_ref(),
@@ -304,6 +315,87 @@ impl AllStatusReport {
     pub fn render_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("AllStatusReport serialization never fails")
     }
+}
+
+impl AlertReport {
+    pub fn render_text(&self) -> String {
+        let status_upper = self.status.as_str().to_ascii_uppercase();
+        let mut line = match (self.mode, self.estimated_bytes) {
+            (AlertMode::Estimate, None) => format!(
+                "{} {} estimate: unavailable (actual {} / {}, {:.1}%, warn {}%) -> {status_upper}",
+                self.interface,
+                self.period,
+                format_bytes(self.used_bytes),
+                format_bytes(self.limit_bytes),
+                self.used_percent,
+                self.warn_percent,
+            ),
+            _ => format!(
+                "{} {} {}: {} / {} ({:.1}%, warn {}%) -> {status_upper}",
+                self.interface,
+                self.period,
+                self.mode.as_str(),
+                format_bytes(self.evaluated_bytes),
+                format_bytes(self.limit_bytes),
+                self.evaluated_percent,
+                self.warn_percent,
+            ),
+        };
+        if self.stale {
+            match self.stale_age_seconds {
+                Some(age) => {
+                    let _ = write!(line, " [stale {}]", format_stale_age(age));
+                }
+                None => line.push_str(" [stale]"),
+            }
+        }
+        line.push('\n');
+        line
+    }
+
+    pub fn render_json(&self) -> String {
+        serde_json::to_string_pretty(self).expect("AlertReport serialization never fails")
+    }
+}
+
+fn format_quota_table_line(quota: &QuotaStatus) -> String {
+    let delta = if quota.overage_bytes > 0 {
+        format!("{} over", format_bytes(quota.overage_bytes))
+    } else {
+        format!("{} remaining", format_bytes(quota.remaining_bytes))
+    };
+    let mut line = format!(
+        "  quota: {} / {} ({:.1}%, {delta}, status: {}",
+        format_bytes(quota.used_bytes),
+        format_bytes(quota.limit_bytes),
+        quota.used_percent,
+        quota.state.as_str(),
+    );
+    if let (Some(est_pct), Some(est_state)) = (quota.estimated_percent, quota.estimated_state) {
+        let _ = write!(line, ", est: {est_pct:.1}% {}", est_state.as_str());
+    }
+    line.push(')');
+    line
+}
+
+fn format_quota_compact(quota: &QuotaStatus) -> String {
+    let delta = if quota.overage_bytes > 0 {
+        format!("over={}", format_bytes(quota.overage_bytes))
+    } else {
+        format!("rem={}", format_bytes(quota.remaining_bytes))
+    };
+    let mut out = format!(
+        "period={} quota={}/{} ({:.1}%, {}) {delta}",
+        quota.period,
+        format_bytes(quota.used_bytes),
+        format_bytes(quota.limit_bytes),
+        quota.used_percent,
+        quota.state.as_str(),
+    );
+    if let (Some(est_pct), Some(est_state)) = (quota.estimated_percent, quota.estimated_state) {
+        let _ = write!(out, " est_quota={est_pct:.1}% ({})", est_state.as_str());
+    }
+    out
 }
 
 struct StatusSummaryCells {
