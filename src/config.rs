@@ -337,7 +337,7 @@ fn validate_cycle(raw: RawCycleConfig) -> Result<CycleConfig, ConfigError> {
     })
 }
 
-fn validate_interface_name(name: &str) -> Result<(), ConfigError> {
+pub(crate) fn validate_interface_name(name: &str) -> Result<(), ConfigError> {
     if name.is_empty() || name.len() > LINUX_IFNAMSIZ_MAX {
         return Err(ConfigError::Validation(format!(
             "interface name '{name}' must be 1..={LINUX_IFNAMSIZ_MAX} bytes"

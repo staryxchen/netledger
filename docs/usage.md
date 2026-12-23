@@ -213,18 +213,23 @@ netledger history --days 30 --by-service --json
 
 ```sh
 netledger live
-netledger live -i wg0 --interval 2 --duration 6
+netledger live -i eth0
+netledger live -i eth0+wg0 --interval 2 --duration 6
+netledger live --duration 300 --stream > live.log
 netledger live --duration 3 --json
 ```
 
 `live` 直接读取 `/proc/net/dev`、`/sys/class/net/<iface>/ifindex` 和 `CLOCK_BOOTTIME`，无需提权，不获取 `netledger.lock`，也不读写任何统计数据文件（即使 `data_dir` 尚无历史采样也能运行）。
 
-- `-i, --interface <NAME>` 指定配置里的网卡，默认使用主网卡。
+- `-i, --interface <NAME>` 指定监控网卡，支持用 `+` 合并多块网卡（例如 `-i eth0+wg0`）。未指定时加载 `config.toml` 并使用主网卡；显式指定 `-i` 时允许脱离 `config.toml` 即席运行，也不要求网卡预先写入配置（未显式传入 `-c` 且默认配置存在时可选读取其时区，否则回退到系统时区或 UTC）。
 - `--interval <SECS>` 采样间隔秒数，默认 `1`，范围 `1..=60`。
 - `--duration <SECS>` 可选固定测量窗口秒数；到达后自动打印会话汇总并退出。
+- `--stream` 强制按行输出带本地时间戳的纯文本，关闭交互式 TTY 的单行原地刷新（不能与 `--json` 同时使用，退出码 `2`）。
 - `--json` 输出换行分隔 JSON（NDJSON），每个采样周期输出一条 `type = "sample"` 记录，退出时输出一条 `type = "summary"` 汇总记录，`schema_version` 为 `1`。
 
-交互模式下收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 会平稳退出，并输出本次会话 RX、TX 与总流量的最小值、平均值、最大值和累计字节。单位固定为 IEC 1024（`B/s`、`KiB/s`、`MiB/s`、`GiB/s`、`TiB/s`）。如果监控期间网卡短暂消失、`ifindex` 变化或计数器重置，`live` 会显示等待或重置状态并重建基线，避免报告虚假尖峰。
+在交互式终端（TTY）下，文本模式先打印标题行，随后在单行内原地刷新最新速率或状态，退出时换行并保留会话汇总；重定向到管道/文件或指定 `--stream` 时，不输出 ANSI 控制符，每条样本与状态行首均附带时间戳（`YYYY-MM-DD HH:MM:SS`）。
+
+交互模式下收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 会平稳退出，并输出本次会话 RX、TX 与总流量的最小值、平均值、最大值和累计字节；若在采集到首个有效样本前退出，文本汇总会明确提示未采集到有效样本，而不输出全 `0 B/s` 表格。单位固定为 IEC 1024（`B/s`、`KiB/s`、`MiB/s`、`GiB/s`、`TiB/s`）。如果启动时或监控期间目标网卡缺失、`ifindex` 变化或计数器重置，`live` 会立即显示等待或重置状态并重建基线，避免静默等待或报告虚假尖峰。
 
 ### 2.7 `alert`
 
