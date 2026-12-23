@@ -681,7 +681,7 @@ fn build_status_from_snapshot(
         (None, None)
     };
     let collect_health = if show_services {
-        health_surface(&config.general.data_dir)
+        health_surface(&config.general.data_dir, config.services.enabled)
     } else {
         None
     };
@@ -953,7 +953,7 @@ pub fn build_history_with_query(
     let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
 
     let collect_health = if by_service {
-        health_surface(&config.general.data_dir)
+        health_surface(&config.general.data_dir, config.services.enabled)
     } else {
         None
     };
@@ -1262,7 +1262,10 @@ fn compute_staleness(
     }
 }
 
-fn health_surface(data_dir: &Path) -> Option<HealthSurface> {
+const SERVICES_RESTART_HINT: &str =
+    "services enabled in config; run 'systemctl restart netledger.service'";
+
+fn health_surface(data_dir: &Path, services_enabled: bool) -> Option<HealthSurface> {
     if !collect::health_path(data_dir).exists() {
         return None;
     }
@@ -1284,7 +1287,11 @@ fn health_surface(data_dir: &Path) -> Option<HealthSurface> {
             }),
             BpfHealth::Off => Some(HealthSurface {
                 bpf: "off".to_string(),
-                reason: health.reason,
+                reason: if services_enabled {
+                    SERVICES_RESTART_HINT.to_string()
+                } else {
+                    health.reason
+                },
             }),
         },
         Err(err) => Some(HealthSurface {
@@ -1623,5 +1630,73 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&clamp_dir);
+    }
+
+    #[test]
+    fn health_surface_infers_restart_hint_on_services_enabled_drift() {
+        let dir = temp_dir("health-surface-drift");
+        fs::create_dir_all(&dir).unwrap();
+
+        collect::write_health(
+            &dir,
+            &collect::CollectHealth::new(
+                BpfHealth::Off,
+                "services disabled",
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+
+        let drifted = health_surface(&dir, true).unwrap();
+        assert_eq!(drifted.bpf, "off");
+        assert!(
+            drifted
+                .reason
+                .contains("systemctl restart netledger.service")
+        );
+        assert_eq!(drifted.reason, SERVICES_RESTART_HINT);
+
+        let disabled = health_surface(&dir, false).unwrap();
+        assert_eq!(disabled.bpf, "off");
+        assert_eq!(disabled.reason, "services disabled");
+
+        // BpfHealth::Ok and BpfHealth::Degraded are unchanged when services are enabled.
+        collect::write_health(
+            &dir,
+            &collect::CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T12:01:00Z"),
+        )
+        .unwrap();
+        assert!(health_surface(&dir, true).is_none());
+
+        collect::write_health(
+            &dir,
+            &collect::CollectHealth::new(
+                BpfHealth::Ok,
+                "cgroup map cap (256) exceeded (2 dropped): app.service",
+                "2026-12-04T12:02:00Z",
+            ),
+        )
+        .unwrap();
+        let ok_warn = health_surface(&dir, true).unwrap();
+        assert_eq!(ok_warn.bpf, "ok");
+        assert_eq!(
+            ok_warn.reason,
+            "cgroup map cap (256) exceeded (2 dropped): app.service"
+        );
+
+        collect::write_health(
+            &dir,
+            &collect::CollectHealth::new(
+                BpfHealth::Degraded,
+                "attach failed: clsact",
+                "2026-12-04T12:03:00Z",
+            ),
+        )
+        .unwrap();
+        let degraded = health_surface(&dir, true).unwrap();
+        assert_eq!(degraded.bpf, "degraded");
+        assert_eq!(degraded.reason, "attach failed: clsact");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

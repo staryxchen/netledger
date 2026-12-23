@@ -82,6 +82,46 @@ fn format_reload_applied_log(path: &Path) -> String {
     format!("info: reloaded config from '{}'", path.display())
 }
 
+fn format_reload_skipped_log(path: &Path, has_restart_warnings: bool) -> String {
+    if has_restart_warnings {
+        format!(
+            "info: no hot-reloadable changes in '{}'; run 'systemctl restart netledger.service' to apply restart-only changes",
+            path.display()
+        )
+    } else {
+        format!(
+            "info: no config changes to reload from '{}'",
+            path.display()
+        )
+    }
+}
+
+fn dispatch_reload_plan<W, F>(
+    config_path: &Path,
+    plan: ReloadPlan,
+    mut err_out: W,
+    apply_hot_reload: F,
+) -> Result<bool, CollectError>
+where
+    W: Write,
+    F: FnOnce(ReloadPlan) -> Result<(), CollectError>,
+{
+    for warning in &plan.warnings {
+        let _ = writeln!(err_out, "{warning}");
+    }
+    if !plan.has_hot_changes() {
+        let _ = writeln!(
+            err_out,
+            "{}",
+            format_reload_skipped_log(config_path, !plan.warnings.is_empty())
+        );
+        return Ok(false);
+    }
+    apply_hot_reload(plan)?;
+    let _ = writeln!(err_out, "{}", format_reload_applied_log(config_path));
+    Ok(true)
+}
+
 fn interface_names(config: &Config) -> Vec<String> {
     config
         .interfaces
@@ -296,107 +336,108 @@ pub fn run(
                         continue;
                     }
                 };
-                for warning in &plan.warnings {
-                    let _ = writeln!(io::stderr(), "{warning}");
-                }
-                {
-                    let env = FlushEnv {
-                        config: &config,
-                        clock,
-                        nic: &nic,
-                        store: &store,
-                        quiet,
-                    };
-                    flush_best_effort(
-                        &env,
-                        &mut link,
-                        &mut tracked,
-                        &mut pending_zero_slots,
-                        &mut health,
-                        &mut scan_cache,
-                        CollectWake::Tick,
-                    )?;
-                }
-
-                config = plan.next_config.clone();
-                nic = ProcNetDevSource::new(interface_names(&config));
-                scan_cache.clear();
-                let prepared =
-                    load_service_rollup_with_cache(&config, &FsCgroupTree, &mut scan_cache, true);
-                if let Some(watch) = watches.as_mut() {
-                    sync_watches(watch, &prepared);
-                }
-
-                if config.services.enabled {
-                    if plan.primary_changed {
-                        if link.is_live() {
-                            link.shutdown();
-                            tracked.clear();
-                            pending_zero_slots.clear();
-                        }
-                        match open_enabled(&config, &prepared) {
-                            Opened::Ready {
-                                link: opened,
-                                reason,
-                            } => {
-                                link = opened;
-                                tracked.clear();
-                                pending_zero_slots.clear();
-                                baseline = true;
-                                let _ = writeln!(
-                                    io::stderr(),
-                                    "{}",
-                                    format_reattach_recovery_log(
-                                        &config.primary_interface().name,
-                                        &reason
-                                    )
-                                );
-                                let next = fresh_health(clock, BpfHealth::Ok, &reason)?;
-                                health.update_and_persist(&config.general.data_dir, next);
-                            }
-                            Opened::Degraded(reason) => {
-                                baseline = false;
-                                let _ = writeln!(io::stderr(), "{}", format_degraded_log(&reason));
-                                let next = fresh_health(clock, BpfHealth::Degraded, &reason)?;
-                                health.update_and_persist(&config.general.data_dir, next);
-                            }
-                        }
-                    } else if link.is_live() {
-                        reconcile_tracked_slots_for_reload(
+                dispatch_reload_plan(config_path, plan, io::stderr(), |plan| {
+                    {
+                        let env = FlushEnv {
+                            config: &config,
+                            clock,
+                            nic: &nic,
+                            store: &store,
+                            quiet,
+                        };
+                        flush_best_effort(
+                            &env,
+                            &mut link,
                             &mut tracked,
                             &mut pending_zero_slots,
-                            &config.services.units,
-                        );
-                        link.set_slot_count(config.services.units.len());
+                            &mut health,
+                            &mut scan_cache,
+                            CollectWake::Tick,
+                        )?;
                     }
-                }
 
-                if baseline || plan.has_hot_changes() {
-                    baseline = false;
-                    let env = FlushEnv {
-                        config: &config,
-                        clock,
-                        nic: &nic,
-                        store: &store,
-                        quiet,
-                    };
-                    flush_with(
-                        &env,
+                    config = plan.next_config.clone();
+                    nic = ProcNetDevSource::new(interface_names(&config));
+                    scan_cache.clear();
+                    let prepared = load_service_rollup_with_cache(
+                        &config,
                         &FsCgroupTree,
-                        &mut link,
-                        &mut tracked,
-                        &mut pending_zero_slots,
-                        &mut health,
-                        CollectWake::Tick,
-                        RollupInput::Prepared(&prepared),
-                    )?;
-                }
+                        &mut scan_cache,
+                        true,
+                    );
+                    if let Some(watch) = watches.as_mut() {
+                        sync_watches(watch, &prepared);
+                    }
 
-                let done = Instant::now();
-                next_tick = done + FLUSH_INTERVAL;
-                next_rescan = done + RESCAN_INTERVAL;
-                throttle.record_rescan(done);
-                let _ = writeln!(io::stderr(), "{}", format_reload_applied_log(config_path));
+                    if config.services.enabled {
+                        if plan.primary_changed {
+                            if link.is_live() {
+                                link.shutdown();
+                                tracked.clear();
+                                pending_zero_slots.clear();
+                            }
+                            match open_enabled(&config, &prepared) {
+                                Opened::Ready {
+                                    link: opened,
+                                    reason,
+                                } => {
+                                    link = opened;
+                                    tracked.clear();
+                                    pending_zero_slots.clear();
+                                    let _ = writeln!(
+                                        io::stderr(),
+                                        "{}",
+                                        format_reattach_recovery_log(
+                                            &config.primary_interface().name,
+                                            &reason
+                                        )
+                                    );
+                                    let next = fresh_health(clock, BpfHealth::Ok, &reason)?;
+                                    health.update_and_persist(&config.general.data_dir, next);
+                                }
+                                Opened::Degraded(reason) => {
+                                    let _ =
+                                        writeln!(io::stderr(), "{}", format_degraded_log(&reason));
+                                    let next = fresh_health(clock, BpfHealth::Degraded, &reason)?;
+                                    health.update_and_persist(&config.general.data_dir, next);
+                                }
+                            }
+                        } else if link.is_live() {
+                            reconcile_tracked_slots_for_reload(
+                                &mut tracked,
+                                &mut pending_zero_slots,
+                                &config.services.units,
+                            );
+                            link.set_slot_count(config.services.units.len());
+                        }
+                    }
+
+                    {
+                        let env = FlushEnv {
+                            config: &config,
+                            clock,
+                            nic: &nic,
+                            store: &store,
+                            quiet,
+                        };
+                        flush_with(
+                            &env,
+                            &FsCgroupTree,
+                            &mut link,
+                            &mut tracked,
+                            &mut pending_zero_slots,
+                            &mut health,
+                            CollectWake::Tick,
+                            RollupInput::Prepared(&prepared),
+                        )?;
+                    }
+
+                    let done = Instant::now();
+                    next_tick = done + FLUSH_INTERVAL;
+                    next_rescan = done + RESCAN_INTERVAL;
+                    throttle.record_rescan(done);
+                    Ok(())
+                })?;
                 continue;
             }
             None => {}
@@ -795,6 +836,14 @@ mod tests {
             format_reload_applied_log(Path::new("/etc/netledger/config.toml")),
             "info: reloaded config from '/etc/netledger/config.toml'"
         );
+        assert_eq!(
+            format_reload_skipped_log(Path::new("/etc/netledger/config.toml"), true),
+            "info: no hot-reloadable changes in '/etc/netledger/config.toml'; run 'systemctl restart netledger.service' to apply restart-only changes"
+        );
+        assert_eq!(
+            format_reload_skipped_log(Path::new("/etc/netledger/config.toml"), false),
+            "info: no config changes to reload from '/etc/netledger/config.toml'"
+        );
     }
 
     fn parse_cfg(toml_str: &str) -> Config {
@@ -907,6 +956,111 @@ mod tests {
         assert!(plan.interfaces_changed);
         assert!(plan.units_changed);
         assert!(plan.timezone_changed);
+    }
+
+    #[test]
+    fn dispatch_reload_plan_short_circuits_when_only_restart_only_fields_or_nothing_changed() {
+        let active = parse_cfg(
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [services]
+            enabled = false
+            units = ["ssh.socket"]
+            "#,
+        );
+        let path = Path::new("/etc/netledger/config.toml");
+
+        // Case 1: Only services.enabled changed.
+        let mut only_enabled = active.clone();
+        only_enabled.services.enabled = true;
+        let plan = plan_config_reload(&active, only_enabled);
+        assert!(!plan.has_hot_changes());
+        assert_eq!(plan.warnings.len(), 1);
+        let mut applied = false;
+        let mut log = Vec::new();
+        let ran = dispatch_reload_plan(path, plan, &mut log, |_| {
+            applied = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!ran);
+        assert!(!applied);
+        let log_str = String::from_utf8(log).unwrap();
+        assert!(log_str.contains("warning: services.enabled changed (false -> true)"));
+        assert!(log_str.contains("no hot-reloadable changes"));
+        assert!(log_str.contains("systemctl restart netledger.service"));
+        assert!(!log_str.contains("info: reloaded config"));
+
+        // Case 2: Only general.data_dir changed.
+        let mut only_data_dir = active.clone();
+        only_data_dir.general.data_dir = std::path::PathBuf::from("/srv/netledger");
+        let plan = plan_config_reload(&active, only_data_dir);
+        assert!(!plan.has_hot_changes());
+        assert_eq!(plan.warnings.len(), 1);
+        let mut applied = false;
+        let mut log = Vec::new();
+        let ran = dispatch_reload_plan(path, plan, &mut log, |_| {
+            applied = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!ran);
+        assert!(!applied);
+        let log_str = String::from_utf8(log).unwrap();
+        assert!(log_str.contains("warning: general.data_dir changed"));
+        assert!(log_str.contains("no hot-reloadable changes"));
+        assert!(log_str.contains("systemctl restart netledger.service"));
+        assert!(!log_str.contains("info: reloaded config"));
+
+        // Case 3: No changes at all.
+        let plan = plan_config_reload(&active, active.clone());
+        assert!(!plan.has_hot_changes());
+        assert!(plan.warnings.is_empty());
+        let mut applied = false;
+        let mut log = Vec::new();
+        let ran = dispatch_reload_plan(path, plan, &mut log, |_| {
+            applied = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!ran);
+        assert!(!applied);
+        let log_str = String::from_utf8(log).unwrap();
+        assert!(log_str.contains("info: no config changes to reload"));
+        assert!(!log_str.contains("warning:"));
+        assert!(!log_str.contains("info: reloaded config"));
+
+        // Case 4: Mixed restart-only (services.enabled) + hot-reloadable (services.units) changes.
+        let mut mixed = active.clone();
+        mixed.services.enabled = true;
+        mixed.services.units.push("edge-proxy.service".to_string());
+        let plan = plan_config_reload(&active, mixed);
+        assert!(plan.has_hot_changes());
+        assert_eq!(plan.warnings.len(), 1);
+        let mut captured_plan: Option<ReloadPlan> = None;
+        let mut log = Vec::new();
+        let ran = dispatch_reload_plan(path, plan, &mut log, |p| {
+            captured_plan = Some(p);
+            Ok(())
+        })
+        .unwrap();
+        assert!(ran);
+        let applied_plan = captured_plan.expect("hot reload callback must run");
+        assert!(!applied_plan.next_config.services.enabled);
+        assert_eq!(
+            applied_plan.next_config.services.units,
+            vec!["ssh.socket", "edge-proxy.service"]
+        );
+        let log_str = String::from_utf8(log).unwrap();
+        assert!(log_str.contains("warning: services.enabled changed (false -> true)"));
+        assert!(log_str.contains("info: reloaded config from '/etc/netledger/config.toml'"));
     }
 
     #[test]

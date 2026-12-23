@@ -625,7 +625,7 @@ mod tests {
         crate::collect::write_health(
             &empty_dir,
             &crate::collect::CollectHealth::new(
-                crate::collect::BpfHealth::Off,
+                crate::collect::BpfHealth::Degraded,
                 "   \n\t",
                 "2026-12-04T12:00:00Z",
             ),
@@ -633,19 +633,66 @@ mod tests {
         .unwrap();
         let blank = build_status(&empty_cfg, None, now, &empty_store).unwrap();
         let blank_compact = blank.render_compact();
-        assert!(blank_compact.contains("bpf=off"));
-        assert!(!blank_compact.contains("bpf=off ("));
+        assert!(blank_compact.contains("bpf=degraded"));
+        assert!(!blank_compact.contains("bpf=degraded ("));
         assert!(
             blank
                 .render_table(&empty_cfg.timezone())
-                .contains("collect: off\n")
+                .contains("collect: degraded\n")
         );
         assert!(
             !blank
                 .render_table(&empty_cfg.timezone())
-                .contains("collect: off (")
+                .contains("collect: degraded (")
         );
         assert_eq!(blank_compact.lines().count(), 1);
+
+        // Config drift: services.enabled = true while collect-health.json still reports BpfHealth::Off.
+        crate::collect::write_health(
+            &empty_dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Off,
+                "services disabled",
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+        let drifted = build_status(&empty_cfg, None, now, &empty_store).unwrap();
+        let drifted_table = drifted.render_table(&empty_cfg.timezone());
+        assert!(drifted_table.contains(
+            "collect: off (services enabled in config; run 'systemctl restart netledger.service')"
+        ));
+        let drifted_compact = drifted.render_compact();
+        assert!(drifted_compact.contains(
+            "bpf=off (services enabled in config; run 'systemctl restart netledger.service')"
+        ));
+        assert_eq!(drifted_compact.lines().count(), 1);
+        let drifted_json: serde_json::Value = serde_json::from_str(&drifted.render_json()).unwrap();
+        assert_eq!(drifted_json["collect_health"]["bpf"], "off");
+        assert_eq!(
+            drifted_json["collect_health"]["reason"],
+            "services enabled in config; run 'systemctl restart netledger.service'"
+        );
+        let drifted_hist = build_history(
+            &empty_cfg,
+            None,
+            HistoryGranularity::Daily,
+            7,
+            now,
+            &empty_store,
+            true,
+        )
+        .unwrap();
+        assert!(drifted_hist.render_table().contains(
+            "collect: off (services enabled in config; run 'systemctl restart netledger.service')"
+        ));
+        let drifted_hist_json: serde_json::Value =
+            serde_json::from_str(&drifted_hist.render_json()).unwrap();
+        assert_eq!(drifted_hist_json["collect_health"]["bpf"], "off");
+        assert_eq!(
+            drifted_hist_json["collect_health"]["reason"],
+            "services enabled in config; run 'systemctl restart netledger.service'"
+        );
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&empty_dir);
