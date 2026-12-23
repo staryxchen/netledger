@@ -1037,7 +1037,7 @@ where
                     return 1;
                 }
             };
-            if check_quota && cfg.billing.monthly_quota_gib.is_none() {
+            if check_quota && cfg.cycle.monthly_quota_gib.is_none() {
                 let _ = writeln!(
                     err,
                     "error: billing.monthly_quota_gib is not configured (set [billing] monthly_quota_gib in config to use --check-quota)"

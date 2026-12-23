@@ -454,7 +454,7 @@ pub fn build_status(
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz.clone()).date();
 
-    let period = billing_period_for_date(today, config.billing.reset_day)?;
+    let period = cycle_period_for_date(today, config.cycle.reset_day)?;
     let snapshot = store.read_range_with_state(period.start, today)?;
     let updated_at = snapshot
         .state
@@ -482,7 +482,7 @@ pub fn build_alert(
     now_ts: Timestamp,
     store: &LedgerStore,
 ) -> Result<AlertReport, ReportError> {
-    if config.billing.monthly_quota_gib.is_none() {
+    if config.cycle.monthly_quota_gib.is_none() {
         return Err(ReportError::new(
             "billing.monthly_quota_gib is not configured (set [billing] monthly_quota_gib in config to enable quota alerts)",
         ));
@@ -540,7 +540,7 @@ pub fn build_all_status(
     let tz = config.timezone();
     let today = now_ts.to_zoned(tz.clone()).date();
 
-    let period = billing_period_for_date(today, config.billing.reset_day)?;
+    let period = cycle_period_for_date(today, config.cycle.reset_day)?;
     let snapshot = store.read_range_with_state(period.start, today)?;
     let updated_at = snapshot.state.as_ref().and_then(|s| s.updated_at.clone());
     let anomalies = snapshot
@@ -594,7 +594,7 @@ fn build_status_from_snapshot(
     label: &str,
     ifaces: &[&str],
     today: Date,
-    period: BillingPeriod,
+    period: CyclePeriod,
     tz: &TimeZone,
     snapshot: &crate::ledger::RangeSnapshot,
     stale: bool,
@@ -686,7 +686,7 @@ fn build_status_from_snapshot(
         None
     };
 
-    let period_label = period.label(config.billing.reset_day);
+    let period_label = period.label(config.cycle.reset_day);
     let day_of_month = period.day_of_period(today)?;
     let days_in_month = period.days_in_period()?;
     let quota = build_quota_status(config, &period_label, month_bytes.total(), month_est);
@@ -848,8 +848,8 @@ fn load_history_snapshot(
                         "--months must be between 1 and {MAX_HISTORY_MONTHS}"
                     )));
                 }
-                let reset_day = config.billing.reset_day;
-                let current_period = billing_period_for_date(today, reset_day)?;
+                let reset_day = config.cycle.reset_day;
+                let current_period = cycle_period_for_date(today, reset_day)?;
                 let start = subtract_months_preserving_day(current_period.start, query.limit - 1)?;
                 let snapshot = store.read_range_with_state(start, today)?;
                 let (window_start, window_end) = if reset_day == 1 {
@@ -945,7 +945,7 @@ pub fn build_history_with_query(
         &selection.interfaces,
         configured,
         query,
-        config.billing.reset_day,
+        config.cycle.reset_day,
         loaded.has_range_or_top,
     )?;
 
@@ -1001,7 +1001,7 @@ pub fn build_all_history_with_query(
             &single,
             &[],
             query,
-            config.billing.reset_day,
+            config.cycle.reset_day,
             loaded.has_range_or_top,
         )?;
         interfaces.push(AllHistoryEntry {
@@ -1070,11 +1070,11 @@ fn collect_monthly_rows(
     reset_day: u8,
     by_service: bool,
 ) -> Result<Vec<HistoryRow>, ReportError> {
-    let mut by_period: BTreeMap<BillingPeriod, TrafficBytes> = BTreeMap::new();
-    let mut by_period_services: BTreeMap<BillingPeriod, BTreeMap<String, TrafficBytes>> =
+    let mut by_period: BTreeMap<CyclePeriod, TrafficBytes> = BTreeMap::new();
+    let mut by_period_services: BTreeMap<CyclePeriod, BTreeMap<String, TrafficBytes>> =
         BTreeMap::new();
     for (date, bucket) in days {
-        let key = billing_period_for_date(*date, reset_day)?;
+        let key = cycle_period_for_date(*date, reset_day)?;
         for iface in ifaces {
             if let Some(bytes) = bucket.interfaces.get(*iface) {
                 by_period.entry(key).or_default().add_assign(*bytes);
@@ -1084,7 +1084,7 @@ fn collect_monthly_rows(
             add_service_map(by_period_services.entry(key).or_default(), &bucket.services);
         }
     }
-    let mut keys: BTreeSet<BillingPeriod> = by_period.keys().copied().collect();
+    let mut keys: BTreeSet<CyclePeriod> = by_period.keys().copied().collect();
     if by_service {
         keys.extend(by_period_services.keys().copied());
     }
@@ -1346,13 +1346,13 @@ fn day_elapsed_secs(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct BillingPeriod {
+struct CyclePeriod {
     start: Date,
     end: Date,
     next_start: Date,
 }
 
-impl BillingPeriod {
+impl CyclePeriod {
     fn label(self, reset_day: u8) -> String {
         if reset_day == 1 {
             format!("{:04}-{:02}", self.start.year(), self.start.month())
@@ -1385,7 +1385,7 @@ impl BillingPeriod {
     }
 }
 
-fn billing_period_for_date(date: Date, reset_day: u8) -> Result<BillingPeriod, ReportError> {
+fn cycle_period_for_date(date: Date, reset_day: u8) -> Result<CyclePeriod, ReportError> {
     let reset_day_i8 = i8::try_from(reset_day)
         .map_err(|_| ReportError::new(format!("invalid billing reset_day {reset_day}")))?;
     let (start, next_start) = if date.day() >= reset_day_i8 {
@@ -1412,7 +1412,7 @@ fn billing_period_for_date(date: Date, reset_day: u8) -> Result<BillingPeriod, R
     let end = next_start
         .yesterday()
         .map_err(|err| ReportError::new(format!("invalid billing period end: {err}")))?;
-    Ok(BillingPeriod {
+    Ok(CyclePeriod {
         start,
         end,
         next_start,
@@ -1442,12 +1442,12 @@ fn build_quota_status(
     used_bytes: u64,
     estimated_bytes: Option<u64>,
 ) -> Option<QuotaStatus> {
-    let limit_gib = config.billing.monthly_quota_gib?;
-    let limit_bytes = config.billing.monthly_quota_bytes()?;
+    let limit_gib = config.cycle.monthly_quota_gib?;
+    let limit_bytes = config.cycle.monthly_quota_bytes()?;
     let warn_percent = config
-        .billing
+        .cycle
         .warn_percent
-        .unwrap_or(crate::config::DEFAULT_BILLING_WARN_PERCENT);
+        .unwrap_or(crate::config::DEFAULT_CYCLE_WARN_PERCENT);
     let used_percent = percent_of(used_bytes, limit_bytes);
     let state = evaluate_quota_level(used_bytes, limit_bytes, warn_percent);
     let estimated_percent = estimated_bytes.map(|est| percent_of(est, limit_bytes));
@@ -1456,7 +1456,7 @@ fn build_quota_status(
 
     Some(QuotaStatus {
         period: period_label.to_string(),
-        reset_day: config.billing.reset_day,
+        reset_day: config.cycle.reset_day,
         limit_gib,
         limit_bytes,
         warn_percent,
@@ -1472,7 +1472,7 @@ fn build_quota_status(
 }
 
 fn month_elapsed_secs(
-    period: BillingPeriod,
+    period: CyclePeriod,
     obs_ts: Option<Timestamp>,
     tz: &TimeZone,
 ) -> Result<Option<(u64, u64)>, ReportError> {

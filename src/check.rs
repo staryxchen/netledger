@@ -561,7 +561,7 @@ pub struct ServicesSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct BillingSummary {
+pub struct CycleSummary {
     pub reset_day: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monthly_quota_gib: Option<u64>,
@@ -576,8 +576,8 @@ pub struct ConfigSummary {
     pub primary_interface: String,
     pub interfaces: Vec<String>,
     pub services: ServicesSummary,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub billing: Option<BillingSummary>,
+    #[serde(rename = "billing", skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<CycleSummary>,
 }
 
 pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
@@ -665,13 +665,13 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
         )),
     }
 
-    let billing = if cfg.billing.is_default() {
+    let cycle = if cfg.cycle.is_default() {
         None
     } else {
-        Some(BillingSummary {
-            reset_day: cfg.billing.reset_day,
-            monthly_quota_gib: cfg.billing.monthly_quota_gib,
-            warn_percent: cfg.billing.warn_percent,
+        Some(CycleSummary {
+            reset_day: cfg.cycle.reset_day,
+            monthly_quota_gib: cfg.cycle.monthly_quota_gib,
+            warn_percent: cfg.cycle.warn_percent,
         })
     };
     let summary = ConfigSummary {
@@ -683,7 +683,7 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
             enabled: cfg.services.enabled,
             units: cfg.services.units.clone(),
         },
-        billing,
+        cycle,
     };
     let (attribution, notes) = attribution_check(&cfg, probe, &mut warnings);
 
@@ -906,20 +906,20 @@ impl CheckReport {
                 format!("disabled ({})", summary.services.units.join(", "))
             };
             let _ = writeln!(out, "services: {services_line}");
-            if let Some(billing) = &summary.billing {
-                match (billing.monthly_quota_gib, billing.warn_percent) {
+            if let Some(cycle) = &summary.cycle {
+                match (cycle.monthly_quota_gib, cycle.warn_percent) {
                     (Some(quota_gib), Some(warn_percent)) => {
                         let _ = writeln!(
                             out,
                             "billing: reset_day={}, monthly_quota={quota_gib} GiB, warn_percent={warn_percent}%",
-                            billing.reset_day
+                            cycle.reset_day
                         );
                     }
                     _ => {
                         let _ = writeln!(
                             out,
                             "billing: reset_day={}, monthly_quota=none",
-                            billing.reset_day
+                            cycle.reset_day
                         );
                     }
                 }
