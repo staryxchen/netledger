@@ -15,7 +15,7 @@ use crate::cgroup::{
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::ledger::LedgerStore;
-use crate::sampler::{SamplePurpose, sample_once_with};
+use crate::sampler::{SamplePurpose, SamplerError, sample_once_with};
 use crate::source::{CounterSource, RawCounterSample};
 
 const MAX_REASON_UNITS: usize = 3;
@@ -304,6 +304,16 @@ fn service_rollup(config: &Config, tree: &dyn CgroupTree) -> Result<CgroupRollup
     Ok(rollup_units(tree, &units)?)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushErrorPolicy {
+    BestEffort,
+    FailFastOnFatal,
+}
+
+fn is_fatal_startup_sampler_error(err: &SamplerError) -> bool {
+    matches!(err, SamplerError::Ledger(_) | SamplerError::State(_))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn flush_with(
     env: &FlushEnv<'_>,
@@ -316,7 +326,7 @@ pub(super) fn flush_with(
     rollup: RollupInput<'_>,
 ) -> Result<(), CollectError> {
     let mut stderr = io::stderr();
-    flush_with_stderr(
+    flush_with_stderr_and_policy(
         env,
         tree,
         link,
@@ -325,10 +335,38 @@ pub(super) fn flush_with(
         health,
         wake,
         rollup,
+        FlushErrorPolicy::BestEffort,
         &mut stderr,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn flush_startup_with(
+    env: &FlushEnv<'_>,
+    tree: &dyn CgroupTree,
+    link: &mut dyn SlotOps,
+    tracked: &mut Vec<Tracked>,
+    pending_zero_slots: &mut BTreeSet<u32>,
+    health: &mut HealthState,
+    wake: CollectWake,
+    rollup: RollupInput<'_>,
+) -> Result<(), CollectError> {
+    let mut stderr = io::stderr();
+    flush_with_stderr_and_policy(
+        env,
+        tree,
+        link,
+        tracked,
+        pending_zero_slots,
+        health,
+        wake,
+        rollup,
+        FlushErrorPolicy::FailFastOnFatal,
+        &mut stderr,
+    )
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn flush_with_stderr(
     env: &FlushEnv<'_>,
@@ -339,6 +377,33 @@ fn flush_with_stderr(
     health: &mut HealthState,
     wake: CollectWake,
     rollup: RollupInput<'_>,
+    stderr: &mut dyn Write,
+) -> Result<(), CollectError> {
+    flush_with_stderr_and_policy(
+        env,
+        tree,
+        link,
+        tracked,
+        pending_zero_slots,
+        health,
+        wake,
+        rollup,
+        FlushErrorPolicy::BestEffort,
+        stderr,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_with_stderr_and_policy(
+    env: &FlushEnv<'_>,
+    tree: &dyn CgroupTree,
+    link: &mut dyn SlotOps,
+    tracked: &mut Vec<Tracked>,
+    pending_zero_slots: &mut BTreeSet<u32>,
+    health: &mut HealthState,
+    wake: CollectWake,
+    rollup: RollupInput<'_>,
+    policy: FlushErrorPolicy,
     stderr: &mut dyn Write,
 ) -> Result<(), CollectError> {
     let (mut snapshot, nic_only, rollup_error) = match rollup {
@@ -380,6 +445,7 @@ fn flush_with_stderr(
         &mut snapshot,
         nic_only,
         rollup_error,
+        policy,
         stderr,
     )
 }
@@ -536,6 +602,7 @@ fn finish_flush(
     snapshot: &mut ObservedSnapshot,
     nic_only: bool,
     rollup_error: Option<String>,
+    policy: FlushErrorPolicy,
     stderr: &mut dyn Write,
 ) -> Result<(), CollectError> {
     let mut attached = link.is_live() && !nic_only;
@@ -750,6 +817,9 @@ fn finish_flush(
             }
         }
         Err(err) => {
+            if policy == FlushErrorPolicy::FailFastOnFatal && is_fatal_startup_sampler_error(&err) {
+                return Err(CollectError::new(err.to_string()));
+            }
             let _ = writeln!(stderr, "error: {err}");
             update_live_health(
                 link,
@@ -3157,5 +3227,448 @@ mod tests {
         assert_eq!(after_rollup.units[1].generation_id, Some(52));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn disabled_config(dir: &Path) -> Config {
+        Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+            "#,
+            dir.display()
+        ))
+        .unwrap()
+    }
+
+    struct FailingSource(&'static str);
+
+    impl CounterSource for FailingSource {
+        fn read_counters(&self) -> Result<Vec<RawCounterSample>, crate::source::SourceError> {
+            Err(crate::source::SourceError::new(self.0))
+        }
+    }
+
+    #[test]
+    fn startup_baseline_off_mode_writes_initial_cursor_and_first_tick_counts_first_minute_delta() {
+        let dir = temp_dir("startup-baseline-off");
+        let cfg = disabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let tree = crate::cgroup::MemoryCgroupTree::default();
+        let mut link = Link::empty();
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Off,
+            "services disabled",
+            "2026-12-04T00:00:00Z",
+        ));
+        let mut log = Vec::new();
+
+        // T=0s: startup baseline flush writes current.json with initial cursor and updated_at.
+        let start_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+        let start_env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &start_src,
+            store: &store,
+            quiet: true,
+        };
+        flush_with_stderr_and_policy(
+            &start_env,
+            &tree,
+            &mut link,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&ServiceRollup::Off),
+            FlushErrorPolicy::FailFastOnFatal,
+            &mut log,
+        )
+        .unwrap();
+        assert!(log.is_empty());
+
+        let baseline = store.read_current().unwrap().expect("baseline written");
+        assert_eq!(baseline.seq, 1);
+        assert_eq!(baseline.updated_at.as_deref(), Some("2026-12-04T00:00:00Z"));
+        assert_eq!(baseline.cursors.interfaces["eth0"].rx_bytes, 1_000);
+        assert_eq!(baseline.cursors.interfaces["eth0"].tx_bytes, 2_000);
+        assert!(
+            !baseline
+                .active_day
+                .as_ref()
+                .unwrap()
+                .interfaces
+                .contains_key("eth0")
+        );
+
+        // T=60s: first periodic tick counts T=0s..T=60s delta into today's stats.
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        let tick_src = SliceSource(vec![nic("eth0", 1_600, 2_400)]);
+        let tick_env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &tick_src,
+            store: &store,
+            quiet: true,
+        };
+        flush_with_stderr(
+            &tick_env,
+            &tree,
+            &mut link,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&ServiceRollup::Off),
+            &mut log,
+        )
+        .unwrap();
+
+        let after_tick = store.read_current().unwrap().unwrap();
+        assert_eq!(after_tick.seq, 2);
+        let eth0_day = after_tick.active_day.as_ref().unwrap().interfaces["eth0"];
+        assert_eq!(eth0_day.rx_bytes, 600);
+        assert_eq!(eth0_day.tx_bytes, 400);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_baseline_degraded_mode_writes_initial_cursor_and_first_tick_counts_delta() {
+        let dir = temp_dir("startup-baseline-degraded");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let mut tree = crate::cgroup::MemoryCgroupTree::default();
+        tree.insert("system.slice/edge-proxy.service", 10).unwrap();
+        let mut cache = CgroupScanCache::default();
+        let startup = load_service_rollup_with_cache(&cfg, &tree, &mut cache, true);
+        let mut link = Link::empty();
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Degraded,
+            "kernel 5.4.0 is below 5.10",
+            "2026-12-04T00:00:00Z",
+        ));
+        let mut log = Vec::new();
+
+        // T=0s: degraded startup still writes NIC baseline without touching eBPF slots.
+        let start_src = SliceSource(vec![nic("eth0", 5_000, 7_000)]);
+        let start_env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &start_src,
+            store: &store,
+            quiet: true,
+        };
+        flush_with_stderr_and_policy(
+            &start_env,
+            &tree,
+            &mut link,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&startup),
+            FlushErrorPolicy::FailFastOnFatal,
+            &mut log,
+        )
+        .unwrap();
+        assert!(log.is_empty());
+        assert!(tracked.is_empty());
+
+        let baseline = store.read_current().unwrap().expect("baseline written");
+        assert_eq!(baseline.seq, 1);
+        assert_eq!(baseline.updated_at.as_deref(), Some("2026-12-04T00:00:00Z"));
+        assert_eq!(baseline.cursors.interfaces["eth0"].rx_bytes, 5_000);
+        assert_eq!(baseline.cursors.interfaces["eth0"].tx_bytes, 7_000);
+
+        // T=60s: first periodic tick counts first-minute NIC delta.
+        clock.set("2026-12-04T00:01:00Z", 1_060);
+        let tick_src = SliceSource(vec![nic("eth0", 5_800, 7_250)]);
+        let tick_env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &tick_src,
+            store: &store,
+            quiet: true,
+        };
+        flush_with_stderr(
+            &tick_env,
+            &tree,
+            &mut link,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&startup),
+            &mut log,
+        )
+        .unwrap();
+
+        let after_tick = store.read_current().unwrap().unwrap();
+        assert_eq!(after_tick.seq, 2);
+        let eth0_day = after_tick.active_day.as_ref().unwrap().interfaces["eth0"];
+        assert_eq!(eth0_day.rx_bytes, 800);
+        assert_eq!(eth0_day.tx_bytes, 250);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_baseline_fails_fast_on_fatal_ledger_and_state_errors_while_steady_state_tolerates() {
+        let tree = crate::cgroup::MemoryCgroupTree::default();
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
+
+        // 1. Corrupt current.json fails fast on startup.
+        let corrupt_dir = temp_dir("startup-corrupt-current");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join("current.json"), b"{corrupt json").unwrap();
+        let corrupt_cfg = disabled_config(&corrupt_dir);
+        let corrupt_store = LedgerStore::new(&corrupt_dir);
+        let env = FlushEnv {
+            config: &corrupt_cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &corrupt_store,
+            quiet: true,
+        };
+        let mut link = Link::empty();
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Off,
+            "services disabled",
+            "2026-12-04T00:00:00Z",
+        ));
+        let mut log = Vec::new();
+        let err = flush_with_stderr_and_policy(
+            &env,
+            &tree,
+            &mut link,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&ServiceRollup::Off),
+            FlushErrorPolicy::FailFastOnFatal,
+            &mut log,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ledger error"));
+        assert!(log.is_empty(), "caller prints fatal startup error once");
+
+        // Steady-state BestEffort flush logs and stays alive on the same error.
+        flush_with_stderr(
+            &env,
+            &tree,
+            &mut link,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&ServiceRollup::Off),
+            &mut log,
+        )
+        .unwrap();
+        assert!(String::from_utf8_lossy(&log).contains("error: ledger error"));
+        let _ = fs::remove_dir_all(&corrupt_dir);
+
+        // 2. Unsupported schema_version fails fast on startup.
+        let schema_dir = temp_dir("startup-bad-schema");
+        fs::create_dir_all(&schema_dir).unwrap();
+        fs::write(
+            schema_dir.join("current.json"),
+            br#"{"schema_version":2,"seq":1,"updated_at":null,"active_day":null,"cursors":{"interfaces":{},"services":{}},"missing_interfaces":[],"anomalies":{"reboots":0,"generation_changes":0,"counter_wraps":0,"counter_resets":0,"clock_jumps":0}}"#,
+        )
+        .unwrap();
+        let schema_cfg = disabled_config(&schema_dir);
+        let schema_store = LedgerStore::new(&schema_dir);
+        let env = FlushEnv {
+            config: &schema_cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &schema_store,
+            quiet: true,
+        };
+        let mut log = Vec::new();
+        let err = flush_with_stderr_and_policy(
+            &env,
+            &tree,
+            &mut link,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&ServiceRollup::Off),
+            FlushErrorPolicy::FailFastOnFatal,
+            &mut log,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("schema_version"));
+        let _ = fs::remove_dir_all(&schema_dir);
+
+        // 3. Unwritable / non-directory data_dir fails fast on startup.
+        let blocked_root = temp_dir("startup-blocked-dir");
+        fs::create_dir_all(&blocked_root).unwrap();
+        let blocker = blocked_root.join("not-a-dir");
+        fs::write(&blocker, b"x").unwrap();
+        let blocked_cfg = disabled_config(&blocker);
+        let blocked_store = LedgerStore::new(&blocker);
+        let env = FlushEnv {
+            config: &blocked_cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &blocked_store,
+            quiet: true,
+        };
+        let mut log = Vec::new();
+        let err = flush_with_stderr_and_policy(
+            &env,
+            &tree,
+            &mut link,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&ServiceRollup::Off),
+            FlushErrorPolicy::FailFastOnFatal,
+            &mut log,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("ledger error"));
+        let _ = fs::remove_dir_all(&blocked_root);
+
+        // 4. SamplerError::State (saturated seq = u64::MAX) fails fast on startup.
+        let state_dir = temp_dir("startup-saturated-seq");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            state_dir.join("current.json"),
+            format!(
+                r#"{{"schema_version":1,"seq":{},"updated_at":"2026-12-03T23:59:00Z","active_day":null,"cursors":{{"interfaces":{{}},"services":{{}}}},"missing_interfaces":[],"anomalies":{{"reboots":0,"generation_changes":0,"counter_wraps":0,"counter_resets":0,"clock_jumps":0}}}}"#,
+                u64::MAX
+            ),
+        )
+        .unwrap();
+        let state_cfg = disabled_config(&state_dir);
+        let state_store = LedgerStore::new(&state_dir);
+        let env = FlushEnv {
+            config: &state_cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &state_store,
+            quiet: true,
+        };
+        let mut log = Vec::new();
+        let err = flush_with_stderr_and_policy(
+            &env,
+            &tree,
+            &mut link,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&ServiceRollup::Off),
+            FlushErrorPolicy::FailFastOnFatal,
+            &mut log,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("sampler state error"));
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn startup_baseline_tolerates_source_error_and_missing_interface() {
+        let tree = crate::cgroup::MemoryCgroupTree::default();
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+
+        // 1. Transient SamplerError::Source logs error and returns Ok(()) so daemon stays resident.
+        let source_dir = temp_dir("startup-source-err");
+        let cfg = disabled_config(&source_dir);
+        let store = LedgerStore::new(&source_dir);
+        let failing_src = FailingSource("proc/net/dev temporarily unavailable");
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &failing_src,
+            store: &store,
+            quiet: true,
+        };
+        let mut link = Link::empty();
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Off,
+            "services disabled",
+            "2026-12-04T00:00:00Z",
+        ));
+        let mut log = Vec::new();
+        flush_with_stderr_and_policy(
+            &env,
+            &tree,
+            &mut link,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&ServiceRollup::Off),
+            FlushErrorPolicy::FailFastOnFatal,
+            &mut log,
+        )
+        .unwrap();
+        let log_text = String::from_utf8_lossy(&log);
+        assert!(
+            log_text.contains("error: counter source error: proc/net/dev temporarily unavailable")
+        );
+        assert!(store.read_current().unwrap().is_none());
+        let _ = fs::remove_dir_all(&source_dir);
+
+        // 2. Missing configured interface records missing_interfaces and writes baseline.
+        let missing_dir = temp_dir("startup-missing-iface");
+        let missing_cfg = disabled_config(&missing_dir);
+        let missing_store = LedgerStore::new(&missing_dir);
+        let empty_src = SliceSource(Vec::new());
+        let env = FlushEnv {
+            config: &missing_cfg,
+            clock: &clock,
+            nic: &empty_src,
+            store: &missing_store,
+            quiet: true,
+        };
+        let mut log = Vec::new();
+        flush_with_stderr_and_policy(
+            &env,
+            &tree,
+            &mut link,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&ServiceRollup::Off),
+            FlushErrorPolicy::FailFastOnFatal,
+            &mut log,
+        )
+        .unwrap();
+        assert!(log.is_empty());
+        let state = missing_store
+            .read_current()
+            .unwrap()
+            .expect("baseline written");
+        assert_eq!(state.seq, 1);
+        assert_eq!(state.updated_at.as_deref(), Some("2026-12-04T00:00:00Z"));
+        assert_eq!(
+            state.missing_interfaces,
+            BTreeSet::from(["eth0".to_string()])
+        );
+        let _ = fs::remove_dir_all(&missing_dir);
     }
 }

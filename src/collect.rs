@@ -34,8 +34,9 @@ use driver::{
     CgroupWatch, Link, Opened, SignalFd, SignalKind, open_enabled, read_ifindex, sync_watches,
 };
 use flush::{
-    CgroupScanCache, FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort, flush_with,
-    format_degraded_log, fresh_health, load_service_rollup_with_cache,
+    CgroupScanCache, FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort,
+    flush_startup_with, flush_with, format_degraded_log, fresh_health,
+    load_service_rollup_with_cache,
 };
 
 fn format_inotify_fallback_log(err: &dyn std::fmt::Display) -> String {
@@ -212,7 +213,6 @@ pub fn run(
                 reason,
             } => {
                 link = opened;
-                baseline = true;
                 if !reason.is_empty() {
                     let _ = writeln!(io::stderr(), "warning: {reason}");
                 }
@@ -227,7 +227,7 @@ pub fn run(
         fresh_health(clock, BpfHealth::Off, "services disabled")?
     });
     health.persist(&config.general.data_dir);
-    if baseline {
+    {
         let env = FlushEnv {
             config: &config,
             clock,
@@ -235,7 +235,7 @@ pub fn run(
             store: &store,
             quiet,
         };
-        flush_with(
+        flush_startup_with(
             &env,
             &FsCgroupTree,
             &mut link,
@@ -245,7 +245,6 @@ pub fn run(
             CollectWake::Tick,
             RollupInput::Prepared(&startup),
         )?;
-        baseline = false;
     }
 
     let started = Instant::now();

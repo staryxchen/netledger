@@ -104,6 +104,8 @@ netledger collect
 netledger collect --quiet
 ```
 
+无论 `services.enabled` 是关闭、eBPF 正常挂载还是降级，`collect` 都会在启动时先写入一次初始基线到 `current.json`（只记录当前游标、增量为 0），随后再进入每 60 秒写入一次的常驻循环。这样启动后立即执行 `netledger status` 就能看到基线时间，且首分钟的网卡流量会在第 60 秒准确计入当日统计。启动首采遇到 `current.json` 损坏、`schema_version` 不受支持、`data_dir` 不可写或持久化状态异常时，进程会立即向 stderr 报错并以退出码 1 退出；若启动瞬间计数器源读取失败或已配置网卡暂未就绪，则记录日志并继续常驻重试。
+
 平时每 60 秒把已配置网卡的计数写入数据文件。`services.enabled = true` 并且 eBPF 程序已经加载时，同一次写入也包含主网卡上的服务计数。在这种情况下，如果某个 unit 的 cgroup id 变了（例如目录被重建），会马上再写一次，不用等到下一个 60 秒。
 
 `services.enabled = false` 时，进程先丢掉全部 capabilities，只统计已配置网卡，不加载 eBPF。主进程的 `CapEff`、`CapPrm`、`CapAmb`、`CapInh` 都是空的。

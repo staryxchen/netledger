@@ -1,6 +1,6 @@
 # 部署与运维指南
 
-`netledger` 只安装一个常驻单元 `netledger.service`，由它运行 `netledger collect`。平时每 60 秒把已配置网卡的计数写入数据文件。eBPF 程序加载之后，如果某个 unit 的 cgroup id 变了，会马上再写一次。
+`netledger` 只安装一个常驻单元 `netledger.service`，由它运行 `netledger collect`。启动后会先写入一次初始基线，平时每 60 秒把已配置网卡的计数写入数据文件。eBPF 程序加载之后，如果某个 unit 的 cgroup id 变了，会马上再写一次。
 
 默认 `services.enabled = false`。进程启动后丢掉全部 capabilities，只读 `/proc/net/dev`，不加载 eBPF。改成 `true` 以后，同一个单元保留 `CAP_BPF`、`CAP_PERFMON` 和 `CAP_NET_ADMIN`，按 cgroup v2 统计主网卡上各 systemd 服务的流量。查询命令不需要这些权限，也不监听端口。
 
@@ -103,6 +103,8 @@ systemctl enable --now netledger.service
 systemctl status netledger.service --no-pager
 netledger status
 ```
+
+`netledger collect` 在所有模式（默认关闭服务统计、eBPF 正常挂载或降级）下都会在启动时立即写入初始基线到 `current.json`，因此启用服务后紧接着运行 `netledger status` 即可看到更新时间与 0 增量基线，无需等待 60 秒；如果 `current.json` 损坏、`schema_version` 不兼容或 `data_dir` 不可写，进程会在启动阶段立即报错退出。
 
 `services.enabled = false` 时，主进程的 `CapEff`、`CapPrm`、`CapAmb`、`CapInh` 都应为 0。`/var/lib/netledger/collect-health.json` 里的 `bpf` 为 `off`。
 
