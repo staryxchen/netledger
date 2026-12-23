@@ -2450,13 +2450,27 @@ mod tests {
         assert_eq!(quota.estimated_state, Some(QuotaLevel::Exceeded));
 
         let table = report.render_table(&cfg.timezone());
-        assert!(table.contains("2026-12-14..2027-01-13:"), "{table}");
         assert!(
-            table.contains(
-                "quota: 80.00 GiB / 100.00 GiB (80.0%, 20.00 GiB remaining, status: warning"
-            ),
+            table.contains("  period: 2026-12-14..2027-01-13\n"),
             "{table}"
         );
+        assert!(table.contains("  cycle:   "), "{table}");
+        assert!(!table.contains("2026-12-14..2027-01-13:"), "{table}");
+        assert!(
+            table.contains("  quota: 80.00 GiB / 100.00 GiB (80.0%, 20.00 GiB remaining)\n"),
+            "{table}"
+        );
+        assert!(
+            table.contains("         status: warning, est: 110.2% (exceeded)\n"),
+            "{table}"
+        );
+        for line in table.lines() {
+            assert!(
+                line.len() <= 80,
+                "status table line exceeded 80 columns ({} chars): {line:?}\n{table}",
+                line.len()
+            );
+        }
 
         let compact = report.render_compact();
         assert!(
@@ -2622,6 +2636,9 @@ mod tests {
         assert_eq!(custom_hist.rows[1].period, "2026-12-14..2027-01-13");
         assert_eq!(custom_hist.rows[1].rx_bytes, 700);
         assert_eq!(custom_hist.rows[1].tx_bytes, 350);
+        let custom_table = custom_hist.render_table();
+        assert!(custom_table.contains("cycle "), "{custom_table}");
+        assert!(!custom_table.contains("\nmonth "), "{custom_table}");
 
         // reset_day = 1: calendar months YYYY-MM
         let default_hist = build_history(
@@ -2641,6 +2658,116 @@ mod tests {
         assert_eq!(default_hist.rows[1].period, "2026-12");
         assert_eq!(default_hist.rows[1].rx_bytes, 500);
         assert_eq!(default_hist.rows[2].period, "2027-01");
+        let default_table = default_hist.render_table();
+        assert!(default_table.contains("\nmonth "), "{default_table}");
+        assert!(!default_table.contains("\ncycle "), "{default_table}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn billing_status_all_and_boundary_quota_fit_within_80_columns() {
+        let dir = temp_dir("billing-80col");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [billing]
+            reset_day = 14
+            monthly_quota_gib = 1000
+            warn_percent = 80
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let gib = crate::config::BYTES_PER_GIB;
+
+        let mut dec14 = DayBucket::new(Date::constant(2026, 12, 14));
+        dec14.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(500 * gib, 550 * gib),
+        );
+        dec14.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(100 * gib, 50 * gib),
+        );
+        let mut jan5 = DayBucket::new(Date::constant(2027, 1, 5));
+        jan5.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(25 * gib, 25 * gib),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2027-01-05T12:00:00Z".to_string());
+        state.active_day = Some(jan5);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 2,
+                boot_time_ns: 10,
+                wall_time: "2027-01-05T12:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        // wg0 has no cursor -> no estimated value, exercising single-field status line.
+        store
+            .commit(
+                &lock,
+                &BTreeMap::from([(Date::constant(2026, 12, 14), dec14)]),
+                &state,
+            )
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2027-01-05T12:00:00Z".parse().unwrap();
+        let all_report = build_all_status(&cfg, now, &store).unwrap();
+        let all_table = all_report.render_table(&cfg.timezone());
+
+        for line in all_table.lines() {
+            assert!(
+                line.len() <= 80,
+                "status --all line exceeded 80 columns ({} chars): {line:?}\n{all_table}",
+                line.len()
+            );
+        }
+        assert!(
+            all_table.contains("  period: 2026-12-14..2027-01-13\n"),
+            "{all_table}"
+        );
+        assert!(all_table.contains("  today:   "), "{all_table}");
+        assert!(all_table.contains("  cycle:   "), "{all_table}");
+        // Boundary 1000.00 GiB quota with overage + exceeded estimate (eth0: 1100 GiB = 1.07 TiB)
+        assert!(
+            all_table.contains("  quota: 1.07 TiB / 1000.00 GiB (110.0%, 100.00 GiB over)\n"),
+            "{all_table}"
+        );
+        assert!(
+            all_table.contains("         status: exceeded, est: 151.6% (exceeded)\n"),
+            "{all_table}"
+        );
+        // No-estimate interface (wg0: 150 GiB / 1000 GiB) shows status-only second line
+        assert!(
+            all_table.contains("  quota: 150.00 GiB / 1000.00 GiB (15.0%, 850.00 GiB remaining)\n"),
+            "{all_table}"
+        );
+        assert!(all_table.contains("         status: ok\n"), "{all_table}");
 
         let _ = fs::remove_dir_all(&dir);
     }

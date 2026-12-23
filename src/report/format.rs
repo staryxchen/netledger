@@ -69,7 +69,15 @@ impl StatusSection<'_> {
                 self.interface, self.timezone
             );
         }
-        let month_label = format!("{}:", self.month.month);
+        let is_custom_cycle = self.month.month.contains("..");
+        if is_custom_cycle {
+            let _ = writeln!(out, "  period: {}", self.month.month);
+        }
+        let month_label = if is_custom_cycle {
+            "cycle:".to_string()
+        } else {
+            format!("{}:", self.month.month)
+        };
         let label_width = 8.max(month_label.len());
         let header_pad = label_width + 2;
         let _ = writeln!(
@@ -89,7 +97,7 @@ impl StatusSection<'_> {
         );
 
         if let Some(quota) = self.quota {
-            let _ = writeln!(out, "{}", format_quota_table_line(quota));
+            append_quota_table_lines(out, quota);
         }
 
         self.append_services(out);
@@ -358,24 +366,32 @@ impl AlertReport {
     }
 }
 
-fn format_quota_table_line(quota: &QuotaStatus) -> String {
+fn append_quota_table_lines(out: &mut String, quota: &QuotaStatus) {
     let delta = if quota.overage_bytes > 0 {
         format!("{} over", format_bytes(quota.overage_bytes))
     } else {
         format!("{} remaining", format_bytes(quota.remaining_bytes))
     };
-    let mut line = format!(
-        "  quota: {} / {} ({:.1}%, {delta}, status: {}",
+    let _ = writeln!(
+        out,
+        "  quota: {} / {} ({:.1}%, {delta})",
         format_bytes(quota.used_bytes),
         format_bytes(quota.limit_bytes),
         quota.used_percent,
-        quota.state.as_str(),
     );
-    if let (Some(est_pct), Some(est_state)) = (quota.estimated_percent, quota.estimated_state) {
-        let _ = write!(line, ", est: {est_pct:.1}% {}", est_state.as_str());
+    match (quota.estimated_percent, quota.estimated_state) {
+        (Some(est_pct), Some(est_state)) => {
+            let _ = writeln!(
+                out,
+                "         status: {}, est: {est_pct:.1}% ({})",
+                quota.state.as_str(),
+                est_state.as_str(),
+            );
+        }
+        _ => {
+            let _ = writeln!(out, "         status: {}", quota.state.as_str());
+        }
     }
-    line.push(')');
-    line
 }
 
 fn format_quota_compact(quota: &QuotaStatus) -> String {
@@ -441,7 +457,13 @@ impl HistorySection<'_> {
     fn append_table(&self, out: &mut String, mark_primary: bool) {
         let header_col = match self.granularity {
             HistoryGranularity::Daily => "date",
-            HistoryGranularity::Monthly => "month",
+            HistoryGranularity::Monthly => {
+                if self.rows.iter().any(|row| row.period.contains("..")) {
+                    "cycle"
+                } else {
+                    "month"
+                }
+            }
         };
         let width = self.label_width(header_col);
         let child_width = width.saturating_sub(2);
