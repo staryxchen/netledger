@@ -161,16 +161,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup stable musl target
         run: |
+          set -euo pipefail
           rustup update stable --no-self-update
           rustup default stable
-          rustup component add rustfmt clippy
-          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-          sudo apt-get update
-          sudo apt-get install -y zstd binutils
+          rustup component add rustfmt
+          rustup target add x86_64-unknown-linux-musl
+          missing_pkgs=()
+          command -v zstd >/dev/null 2>&1 || missing_pkgs+=(zstd)
+          command -v readelf >/dev/null 2>&1 || missing_pkgs+=(binutils)
+          if ((${#missing_pkgs[@]} > 0)); then
+            sudo apt-get update
+            sudo apt-get install -y --no-upgrade "${missing_pkgs[@]}"
+          fi
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ebpf
+          shared-key: ebpf-amd64
           workspaces: |
             . -> target
             netledger-ebpf -> ../target
@@ -186,19 +192,11 @@ jobs:
           key: ebpf-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
       - name: Check BPF crate formatting
         run: cargo fmt --check --manifest-path netledger-ebpf/Cargo.toml
-      - name: Build feature-on musl binaries
+      - name: Build feature-on amd64 musl binary
         env:
           NETLEDGER_VERSION: dev
           NETLEDGER_COMMIT: ${{ github.sha }}
-        run: ./scripts/build-release.sh --ebpf dist-ebpf
-      - name: Clippy with ebpf feature
-        env:
-          NETLEDGER_BPF_ELF: target/bpfel-unknown-none/release/netledger-ebpf
-        run: cargo clippy --all-targets --locked --features ebpf -- -D warnings
-      - name: Test with ebpf feature
-        env:
-          NETLEDGER_BPF_ELF: target/bpfel-unknown-none/release/netledger-ebpf
-        run: cargo test --locked --features ebpf
+        run: ./scripts/build-release.sh --ebpf --target linux/amd64 dist-ebpf
       - name: Verify static embed and helper calls
         run: ./scripts/verify-ebpf-embed.sh dist-ebpf target/bpfel-unknown-none/release/netledger-ebpf
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -209,6 +207,105 @@ jobs:
           retention-days: 1
           overwrite: true
 
+  ebpf-arm64:
+    name: ebpf-arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup stable arm64 musl target
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-unknown-linux-musl
+          missing_pkgs=()
+          command -v zstd >/dev/null 2>&1 || missing_pkgs+=(zstd)
+          command -v readelf >/dev/null 2>&1 || missing_pkgs+=(binutils)
+          if ((${#missing_pkgs[@]} > 0)); then
+            sudo apt-get update
+            sudo apt-get install -y --no-upgrade "${missing_pkgs[@]}"
+          fi
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ebpf-arm64
+          workspaces: |
+            . -> target
+            netledger-ebpf -> ../target
+      - name: Cache bpf-linker
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/toolchains
+          key: bpf-linker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
+      - name: Cache eBPF nightly toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/nightly-*
+          key: ebpf-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
+      - name: Build feature-on arm64 musl binary
+        env:
+          NETLEDGER_VERSION: dev
+          NETLEDGER_COMMIT: ${{ github.sha }}
+        run: ./scripts/build-release.sh --ebpf --target linux/arm64 dist-ebpf-arm64
+      - name: Verify static embed and helper calls
+        run: ./scripts/verify-ebpf-embed.sh dist-ebpf-arm64 target/bpfel-unknown-none/release/netledger-ebpf
+
+  ebpf-checks:
+    name: ebpf-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup stable Rust and tools
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          missing_pkgs=()
+          command -v zstd >/dev/null 2>&1 || missing_pkgs+=(zstd)
+          command -v readelf >/dev/null 2>&1 || missing_pkgs+=(binutils)
+          if ((${#missing_pkgs[@]} > 0)); then
+            sudo apt-get update
+            sudo apt-get install -y --no-upgrade "${missing_pkgs[@]}"
+          fi
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ebpf-checks
+          workspaces: |
+            . -> target
+            netledger-ebpf -> ../target
+      - name: Cache bpf-linker
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/toolchains
+          key: bpf-linker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
+      - name: Cache eBPF nightly toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/nightly-*
+          key: ebpf-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
+      - name: Build BPF ELF
+        run: |
+          set -euo pipefail
+          # shellcheck source=scripts/build-release.sh
+          source ./scripts/build-release.sh
+          repo_root="$(pwd -P)"
+          stage_dir="$(mktemp -d)"
+          pending_tmp=""
+          trap cleanup EXIT
+          build_bpf_elf
+      - name: Clippy with ebpf feature
+        env:
+          NETLEDGER_BPF_ELF: target/bpfel-unknown-none/release/netledger-ebpf
+        run: cargo clippy --all-targets --locked --features ebpf -- -D warnings
+      - name: Test with ebpf feature
+        env:
+          NETLEDGER_BPF_ELF: target/bpfel-unknown-none/release/netledger-ebpf
+        run: cargo test --locked --features ebpf
+
   ebpf-smoke:
     name: ebpf-smoke
     needs: ebpf
@@ -218,9 +315,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install eBPF smoke tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y iproute2 linux-tools-common
-          sudo apt-get install -y "linux-tools-$(uname -r)" || sudo apt-get install -y linux-tools-generic
+          set -euo pipefail
+          has_working_bpftool() {
+            local candidate path
+            if candidate="$(command -v bpftool 2>/dev/null)" && "$candidate" version >/dev/null 2>&1; then
+              return 0
+            fi
+            for path in /usr/lib/linux-tools/*/bpftool; do
+              if [[ -x "$path" ]] && "$path" version >/dev/null 2>&1; then
+                return 0
+              fi
+            done
+            return 1
+          }
+          need_tc=false
+          need_bpftool=false
+          if ! command -v tc >/dev/null 2>&1; then
+            need_tc=true
+          fi
+          if ! has_working_bpftool; then
+            need_bpftool=true
+          fi
+          if [[ "$need_tc" == true || "$need_bpftool" == true ]]; then
+            sudo apt-get update
+            if [[ "$need_tc" == true ]]; then
+              sudo apt-get install -y --no-upgrade iproute2
+            fi
+            if [[ "$need_bpftool" == true ]]; then
+              sudo apt-get install -y --no-upgrade linux-tools-common
+              sudo apt-get install -y --no-upgrade "linux-tools-$(uname -r)" || sudo apt-get install -y --no-upgrade linux-tools-generic
+            fi
+          fi
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: netledger-ebpf-linux-amd64
