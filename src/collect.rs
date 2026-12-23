@@ -34,8 +34,8 @@ use driver::{
     CgroupWatch, Link, Opened, SignalFd, SignalKind, open_enabled, read_ifindex, sync_watches,
 };
 use flush::{
-    FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort, flush_with,
-    format_degraded_log, fresh_health, load_service_rollup,
+    CgroupScanCache, FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort, flush_with,
+    format_degraded_log, fresh_health, load_service_rollup_with_cache,
 };
 
 fn format_inotify_fallback_log(err: &dyn std::fmt::Display) -> String {
@@ -199,8 +199,9 @@ pub fn run(
     let mut link = Link::empty();
     let mut tracked = Vec::new();
     let mut pending_zero_slots = BTreeSet::new();
+    let mut scan_cache = CgroupScanCache::default();
     let mut baseline = false;
-    let startup = load_service_rollup(&config, &FsCgroupTree);
+    let startup = load_service_rollup_with_cache(&config, &FsCgroupTree, &mut scan_cache, true);
     if let Some(watch) = watches.as_mut() {
         sync_watches(watch, &startup);
     }
@@ -278,6 +279,7 @@ pub fn run(
                     &mut tracked,
                     &mut pending_zero_slots,
                     &mut health,
+                    &mut scan_cache,
                     CollectWake::Sigterm,
                 )?;
                 link.shutdown();
@@ -312,13 +314,16 @@ pub fn run(
                         &mut tracked,
                         &mut pending_zero_slots,
                         &mut health,
+                        &mut scan_cache,
                         CollectWake::Tick,
                     )?;
                 }
 
                 config = plan.next_config.clone();
                 nic = ProcNetDevSource::new(interface_names(&config));
-                let prepared = load_service_rollup(&config, &FsCgroupTree);
+                scan_cache.clear();
+                let prepared =
+                    load_service_rollup_with_cache(&config, &FsCgroupTree, &mut scan_cache, true);
                 if let Some(watch) = watches.as_mut() {
                     sync_watches(watch, &prepared);
                 }
@@ -413,7 +418,13 @@ pub fn run(
                 overflow_due |= drained_overflow;
             }
         }
-        let prepared = load_service_rollup(&config, &FsCgroupTree);
+        let allow_fallback_bfs = should_allow_fallback_bfs(tick_due, overflow_due);
+        let prepared = load_service_rollup_with_cache(
+            &config,
+            &FsCgroupTree,
+            &mut scan_cache,
+            allow_fallback_bfs,
+        );
         if let Some(watch) = watches.as_mut() {
             sync_watches(watch, &prepared);
         }
@@ -518,6 +529,10 @@ pub fn run(
             throttle.record_rescan(done);
         }
     }
+}
+
+fn should_allow_fallback_bfs(tick_due: bool, overflow_due: bool) -> bool {
+    tick_due || overflow_due
 }
 
 /// Coalesces inotify-triggered rescans so rapid event bursts run at most once per debounce window.
@@ -997,6 +1012,14 @@ mod tests {
         reconcile_tracked_slots_for_reload(&mut tracked, &mut pending, &["b.service".to_string()]);
         assert!(tracked.is_empty());
         assert_eq!(pending, BTreeSet::from([0, 1]));
+    }
+
+    #[test]
+    fn fallback_bfs_runs_only_on_tick_or_inotify_overflow() {
+        assert!(!should_allow_fallback_bfs(false, false));
+        assert!(should_allow_fallback_bfs(true, false));
+        assert!(should_allow_fallback_bfs(false, true));
+        assert!(should_allow_fallback_bfs(true, true));
     }
 }
 

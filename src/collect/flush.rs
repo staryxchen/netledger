@@ -8,7 +8,10 @@ use super::step::{
     AdmitOverflow, BpfHealth, CollectError, CollectHealth, CollectWake, Tracked, admit_ids,
     apply_slot_totals, health_path, plan, should_flush, write_health,
 };
-use crate::cgroup::{CgroupRollup, CgroupTree, Truncation, UnitSlot, rollup_units};
+use crate::cgroup::{
+    CgroupRollup, CgroupTree, ResolveOptions, Truncation, UnitSlot, rollup_units,
+    rollup_units_with_options,
+};
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::ledger::LedgerStore;
@@ -171,15 +174,34 @@ pub(super) trait SlotOps {
     fn insert_ids(&mut self, active_ids: &[(u64, u32)]) -> Result<(), String>;
 }
 
+#[derive(Debug, Default)]
+pub(super) struct CgroupScanCache {
+    path_hints: BTreeMap<String, String>,
+    last_search_limited: BTreeSet<String>,
+}
+
+impl CgroupScanCache {
+    pub(super) fn clear(&mut self) {
+        self.path_hints.clear();
+        self.last_search_limited.clear();
+    }
+}
+
 pub(super) fn flush_best_effort(
     env: &FlushEnv<'_>,
     link: &mut Link,
     tracked: &mut Vec<Tracked>,
     pending_zero_slots: &mut BTreeSet<u32>,
     health: &mut HealthState,
+    scan_cache: &mut CgroupScanCache,
     wake: CollectWake,
 ) -> Result<(), CollectError> {
-    flush_best_effort_with(
+    let prepared = if link.is_live() {
+        load_service_rollup_with_cache(env.config, &FsCgroupTree, scan_cache, false)
+    } else {
+        ServiceRollup::Off
+    };
+    flush_with(
         env,
         &FsCgroupTree,
         link,
@@ -187,9 +209,11 @@ pub(super) fn flush_best_effort(
         pending_zero_slots,
         health,
         wake,
+        RollupInput::Prepared(&prepared),
     )
 }
 
+#[cfg(test)]
 fn flush_best_effort_with(
     env: &FlushEnv<'_>,
     tree: &dyn CgroupTree,
@@ -219,18 +243,54 @@ pub(super) enum ServiceRollup {
 
 pub(super) enum RollupInput<'a> {
     /// Walk the cgroup tree while observing. Used when no rollup was prepared.
+    #[cfg_attr(not(test), allow(dead_code))]
     Resolve,
     /// Use a rollup already loaded for this iteration. `Off` does not walk.
     Prepared(&'a ServiceRollup),
 }
 
-pub(super) fn load_service_rollup(config: &Config, tree: &dyn CgroupTree) -> ServiceRollup {
+pub(super) fn load_service_rollup_with_cache(
+    config: &Config,
+    tree: &dyn CgroupTree,
+    cache: &mut CgroupScanCache,
+    allow_fallback_bfs: bool,
+) -> ServiceRollup {
     if !config.services.enabled {
         return ServiceRollup::Off;
     }
-    match service_rollup(config, tree) {
-        Ok(rollup) => ServiceRollup::Ready(rollup),
-        Err(err) => ServiceRollup::Failed(err),
+    let units = config
+        .services
+        .units
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    let options = ResolveOptions {
+        path_hints: &cache.path_hints,
+        allow_fallback_bfs,
+    };
+    match rollup_units_with_options(tree, &units, options) {
+        Ok(mut rollup) => {
+            if allow_fallback_bfs {
+                cache.path_hints.clear();
+                for unit in &rollup.units {
+                    if let Some(rel_path) = &unit.rel_path {
+                        cache.path_hints.insert(unit.unit.clone(), rel_path.clone());
+                    }
+                }
+                cache.last_search_limited = rollup.search_limited.iter().cloned().collect();
+            } else {
+                for unit in &rollup.units {
+                    if let Some(rel_path) = &unit.rel_path {
+                        cache.path_hints.insert(unit.unit.clone(), rel_path.clone());
+                        cache.last_search_limited.remove(&unit.unit);
+                    } else if cache.last_search_limited.contains(&unit.unit) {
+                        rollup.search_limited.push(unit.unit.clone());
+                    }
+                }
+            }
+            ServiceRollup::Ready(rollup)
+        }
+        Err(err) => ServiceRollup::Failed(err.into()),
     }
 }
 
@@ -2768,5 +2828,334 @@ mod tests {
             format_health_transition(BpfHealth::Degraded, "", BpfHealth::Degraded, ""),
             None
         );
+    }
+
+    struct CountingCgroupTree<'a> {
+        inner: &'a dyn CgroupTree,
+        child_names_paths: RefCell<Vec<String>>,
+    }
+
+    impl<'a> CountingCgroupTree<'a> {
+        fn new(inner: &'a dyn CgroupTree) -> Self {
+            Self {
+                inner,
+                child_names_paths: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn child_names_calls(&self) -> usize {
+            self.child_names_paths.borrow().len()
+        }
+
+        fn reset(&self) {
+            self.child_names_paths.borrow_mut().clear();
+        }
+    }
+
+    impl CgroupTree for CountingCgroupTree<'_> {
+        fn cgroup_id(&self, rel_path: &str) -> Option<u64> {
+            self.inner.cgroup_id(rel_path)
+        }
+
+        fn child_names(&self, rel_path: &str, limit: usize) -> crate::cgroup::ChildNames {
+            self.child_names_paths
+                .borrow_mut()
+                .push(rel_path.to_string());
+            self.inner.child_names(rel_path, limit)
+        }
+    }
+
+    #[test]
+    fn scan_cache_preserves_search_limited_and_slots_across_fast_and_full_scans() {
+        let dir = temp_dir("cache-search-limited");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 1_000, 500)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+
+        let mut crowded = crate::cgroup::MemoryCgroupTree::default();
+        crowded
+            .insert("system.slice/edge-proxy.service", 10)
+            .unwrap();
+        for i in 0..1_200 {
+            crowded
+                .insert(
+                    &format!("wide.slice/noise-{i:04}"),
+                    10_000 + u64::try_from(i).unwrap(),
+                )
+                .unwrap();
+        }
+
+        let mut ops = MockSlotOps::new();
+        let mut tracked = vec![Tracked {
+            slot: 1,
+            state: UnitSlot {
+                unit: "app.service".to_string(),
+                generation_id: 99,
+                rx_bytes: 0,
+                tx_bytes: 0,
+            },
+        }];
+        let mut pending = BTreeSet::new();
+        let mut health = HealthState::new(fresh_health(&clock, BpfHealth::Ok, "").unwrap());
+        let mut cache = CgroupScanCache::default();
+        let mut log = Vec::new();
+
+        // Full scan (60s tick) hits MAX_RESOLVE_NODES for app.service.
+        let full = load_service_rollup_with_cache(&cfg, &crowded, &mut cache, true);
+        let ServiceRollup::Ready(ref rollup) = full else {
+            panic!("expected ready rollup");
+        };
+        assert_eq!(rollup.search_limited, vec!["app.service".to_string()]);
+        flush_with_stderr(
+            &env,
+            &crowded,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&full),
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(health.current.bpf, BpfHealth::Ok);
+        assert!(
+            health
+                .current
+                .reason
+                .contains("cgroup search limit reached for: app.service")
+        );
+        assert!(
+            tracked
+                .iter()
+                .any(|item| item.state.unit == "app.service" && item.state.generation_id == 99)
+        );
+        let ops_after_full = ops.take_ops();
+        assert!(ops_after_full.iter().any(|op| {
+            matches!(op, SlotOpRecord::RemoveStale(_, _, preserved) if preserved == &[1])
+        }));
+
+        // Fast scan (5s rescan) carries forward search_limited without health flapping or dropping slot 1.
+        log.clear();
+        let counting = CountingCgroupTree::new(&crowded);
+        let fast = load_service_rollup_with_cache(&cfg, &counting, &mut cache, false);
+        // Only edge-proxy.service's own leaf dir is checked by collect_subtree (no root BFS).
+        assert_eq!(counting.child_names_calls(), 1);
+        let ServiceRollup::Ready(ref fast_rollup) = fast else {
+            panic!("expected ready rollup");
+        };
+        assert_eq!(fast_rollup.search_limited, vec!["app.service".to_string()]);
+        let snapshot = snapshot_from_rollup(fast_rollup, &tracked, &pending);
+        assert_eq!(snapshot.preserved_slots, vec![1]);
+
+        clock.set("2026-12-04T00:00:05Z", 1_005);
+        flush_with_stderr(
+            &env,
+            &counting,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+            RollupInput::Prepared(&fast),
+            &mut log,
+        )
+        .unwrap();
+        assert!(
+            log.is_empty(),
+            "fast scan must not flap health warnings: {}",
+            String::from_utf8_lossy(&log)
+        );
+        assert!(
+            tracked
+                .iter()
+                .any(|item| item.state.unit == "app.service" && item.state.generation_id == 99)
+        );
+
+        // When app.service appears in system.slice, fast scan resolves it and clears search_limited.
+        crowded.insert("system.slice/app.service", 101).unwrap();
+        clock.set("2026-12-04T00:00:10Z", 1_010);
+        let recovered = load_service_rollup_with_cache(&cfg, &crowded, &mut cache, false);
+        let ServiceRollup::Ready(ref recovered_rollup) = recovered else {
+            panic!("expected ready rollup");
+        };
+        assert!(recovered_rollup.search_limited.is_empty());
+        flush_with_stderr(
+            &env,
+            &crowded,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+            RollupInput::Prepared(&recovered),
+            &mut log,
+        )
+        .unwrap();
+        assert!(health.current.reason.is_empty());
+        assert!(String::from_utf8_lossy(&log).contains("info: cgroup attribution limits cleared"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_cache_detects_nested_restart_stop_and_sighup_migration_without_routine_bfs() {
+        let dir = temp_dir("cache-nested-lifecycle");
+        let cfg = enabled_config(&dir);
+        let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
+        let store = LedgerStore::new(&dir);
+        let nic_src = SliceSource(vec![nic("eth0", 2_000, 1_000)]);
+        let env = FlushEnv {
+            config: &cfg,
+            clock: &clock,
+            nic: &nic_src,
+            store: &store,
+            quiet: true,
+        };
+
+        let mut tree = crate::cgroup::MemoryCgroupTree::default();
+        // edge-proxy.service is stopped; app.service runs in a nested slice among 250 unrelated dirs.
+        tree.insert("custom.slice/app.service", 50).unwrap();
+        for i in 0..250 {
+            tree.insert(
+                &format!("noise.slice/u-{i:03}.service"),
+                1_000 + u64::try_from(i).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let mut ops = MockSlotOps::new();
+        ops.totals[1] = SlotCounters { rx: 300, tx: 100 };
+        let mut tracked = Vec::new();
+        let mut pending = BTreeSet::new();
+        let mut health = HealthState::new(fresh_health(&clock, BpfHealth::Ok, "").unwrap());
+        let mut cache = CgroupScanCache::default();
+        let mut log = Vec::new();
+
+        // Startup full scan discovers custom.slice/app.service via BFS.
+        let counting = CountingCgroupTree::new(&tree);
+        let startup = load_service_rollup_with_cache(&cfg, &counting, &mut cache, true);
+        assert!(counting.child_names_calls() > 200);
+        flush_with_stderr(
+            &env,
+            &counting,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Tick,
+            RollupInput::Prepared(&startup),
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].state.unit, "app.service");
+        assert_eq!(tracked[0].state.generation_id, 50);
+
+        // Routine fast scan: nested unit hits cache, stopped unit does NOT trigger BFS.
+        counting.reset();
+        let steady = load_service_rollup_with_cache(&cfg, &counting, &mut cache, false);
+        // Exactly 1 child_names call: collect_subtree on custom.slice/app.service itself.
+        assert_eq!(counting.child_names_calls(), 1);
+        let ServiceRollup::Ready(ref steady_rollup) = steady else {
+            panic!("expected ready rollup");
+        };
+        assert_eq!(steady_rollup.units[1].generation_id, Some(50));
+
+        // Nested service restarts with a new generation_id at the same path -> detected on fast scan.
+        let mut restarted = crate::cgroup::MemoryCgroupTree::default();
+        restarted.insert("custom.slice/app.service", 51).unwrap();
+        for i in 0..250 {
+            restarted
+                .insert(
+                    &format!("noise.slice/u-{i:03}.service"),
+                    1_000 + u64::try_from(i).unwrap(),
+                )
+                .unwrap();
+        }
+        ops.totals[1] = SlotCounters { rx: 450, tx: 120 };
+        clock.set("2026-12-04T00:00:05Z", 1_005);
+        let counting_restarted = CountingCgroupTree::new(&restarted);
+        let restart_rollup =
+            load_service_rollup_with_cache(&cfg, &counting_restarted, &mut cache, false);
+        assert_eq!(counting_restarted.child_names_calls(), 1);
+        flush_with_stderr(
+            &env,
+            &counting_restarted,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+            RollupInput::Prepared(&restart_rollup),
+            &mut log,
+        )
+        .unwrap();
+        assert_eq!(tracked[0].state.generation_id, 51);
+        assert_eq!(store.read_current().unwrap().unwrap().seq, 2);
+
+        // Nested service stops -> detected immediately on fast scan with 0 child_names calls.
+        let mut stopped = crate::cgroup::MemoryCgroupTree::default();
+        for i in 0..250 {
+            stopped
+                .insert(
+                    &format!("noise.slice/u-{i:03}.service"),
+                    1_000 + u64::try_from(i).unwrap(),
+                )
+                .unwrap();
+        }
+        clock.set("2026-12-04T00:00:10Z", 1_010);
+        let counting_stopped = CountingCgroupTree::new(&stopped);
+        let stop_rollup =
+            load_service_rollup_with_cache(&cfg, &counting_stopped, &mut cache, false);
+        assert_eq!(counting_stopped.child_names_calls(), 0);
+        flush_with_stderr(
+            &env,
+            &counting_stopped,
+            &mut ops,
+            &mut tracked,
+            &mut pending,
+            &mut health,
+            CollectWake::Rescan,
+            RollupInput::Prepared(&stop_rollup),
+            &mut log,
+        )
+        .unwrap();
+        assert!(tracked.is_empty());
+        assert_eq!(store.read_current().unwrap().unwrap().seq, 3);
+
+        // Service migrates to another slice; SIGHUP clears cache and full scan rediscovers it.
+        let mut migrated = stopped;
+        migrated.insert("other.slice/app.service", 52).unwrap();
+        cache.clear();
+        let reloaded = load_service_rollup_with_cache(&cfg, &migrated, &mut cache, true);
+        let ServiceRollup::Ready(ref reloaded_rollup) = reloaded else {
+            panic!("expected ready rollup");
+        };
+        assert_eq!(
+            reloaded_rollup.units[1].rel_path.as_deref(),
+            Some("other.slice/app.service")
+        );
+        assert_eq!(reloaded_rollup.units[1].generation_id, Some(52));
+
+        // Subsequent fast scan hits the newly cached migrated path without BFS.
+        let counting_migrated = CountingCgroupTree::new(&migrated);
+        let after_reload =
+            load_service_rollup_with_cache(&cfg, &counting_migrated, &mut cache, false);
+        assert_eq!(counting_migrated.child_names_calls(), 1);
+        let ServiceRollup::Ready(ref after_rollup) = after_reload else {
+            panic!("expected ready rollup");
+        };
+        assert_eq!(after_rollup.units[1].generation_id, Some(52));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
