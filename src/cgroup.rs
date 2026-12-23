@@ -461,6 +461,12 @@ fn path_depth(rel: &str) -> u32 {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResolveOptions<'a> {
+    pub(crate) path_hints: &'a BTreeMap<String, String>,
+    pub(crate) allow_fallback_bfs: bool,
+}
+
 /// Assign one slot per configured unit and roll descendant cgroup ids into that slot.
 ///
 /// The walk keeps at most [`MAX_IDS_PER_UNIT`] ids and does not descend more than
@@ -470,6 +476,22 @@ fn path_depth(rel: &str) -> u32 {
 ///
 /// Queued and visited nodes stay within [`MAX_RESOLVE_NODES`]. Ids past the cap are counted.
 pub fn rollup_units(tree: &dyn CgroupTree, units: &[&str]) -> Result<CgroupRollup, CgroupError> {
+    let empty_hints = BTreeMap::new();
+    rollup_units_with_options(
+        tree,
+        units,
+        ResolveOptions {
+            path_hints: &empty_hints,
+            allow_fallback_bfs: true,
+        },
+    )
+}
+
+pub(crate) fn rollup_units_with_options(
+    tree: &dyn CgroupTree,
+    units: &[&str],
+    options: ResolveOptions<'_>,
+) -> Result<CgroupRollup, CgroupError> {
     check_unit_limit(units.len())?;
     let mut seen = BTreeSet::new();
     for unit in units {
@@ -489,7 +511,7 @@ pub fn rollup_units(tree: &dyn CgroupTree, units: &[&str]) -> Result<CgroupRollu
         truncated: Truncation,
     }
 
-    let resolution = resolve_units(tree, units)?;
+    let resolution = resolve_units_with_options(tree, units, options)?;
     let search_limited = resolution.search_limited;
     let resolved: Vec<(u16, String, Option<ResolvedUnit>)> = units
         .iter()
@@ -588,9 +610,40 @@ pub(crate) struct UnitResolution {
     pub(crate) search_limited: Vec<String>,
 }
 
+fn validated_path_hint(unit: &str, hint: &str) -> Option<(String, u32)> {
+    let normalized = normalize_cgroup_path(hint).ok()?;
+    if normalized.class == CgroupPathClass::UserSlice {
+        return None;
+    }
+    if normalized.rel.rsplit('/').next() != Some(unit) {
+        return None;
+    }
+    let depth = path_depth(&normalized.rel);
+    if usize::try_from(depth).unwrap_or(usize::MAX) > MAX_RESOLVE_DEPTH {
+        return None;
+    }
+    Some((normalized.rel, depth))
+}
+
 pub(crate) fn resolve_units(
     tree: &dyn CgroupTree,
     units: &[&str],
+) -> Result<UnitResolution, CgroupError> {
+    let empty_hints = BTreeMap::new();
+    resolve_units_with_options(
+        tree,
+        units,
+        ResolveOptions {
+            path_hints: &empty_hints,
+            allow_fallback_bfs: true,
+        },
+    )
+}
+
+pub(crate) fn resolve_units_with_options(
+    tree: &dyn CgroupTree,
+    units: &[&str],
+    options: ResolveOptions<'_>,
 ) -> Result<UnitResolution, CgroupError> {
     let mut resolved: Vec<Option<ResolvedUnit>> = vec![None; units.len()];
     let mut pending_indices = Vec::new();
@@ -605,13 +658,28 @@ pub(crate) fn resolve_units(
                 rel_path: preferred,
                 cgroup_id,
             });
-        } else {
-            pending_indices.push(index);
-            pending_by_name.insert(unit, index);
+            continue;
         }
+        if let Some(hint) = options.path_hints.get(unit) {
+            if let Some((hint_rel, depth)) = validated_path_hint(unit, hint) {
+                if hint_rel != preferred {
+                    if let Some(cgroup_id) = tree.cgroup_id(&hint_rel) {
+                        resolved[index] = Some(ResolvedUnit {
+                            unit: unit.to_string(),
+                            depth,
+                            rel_path: hint_rel,
+                            cgroup_id,
+                        });
+                        continue;
+                    }
+                }
+            }
+        }
+        pending_indices.push(index);
+        pending_by_name.insert(unit, index);
     }
 
-    if pending_indices.is_empty() {
+    if pending_indices.is_empty() || !options.allow_fallback_bfs {
         return Ok(UnitResolution {
             resolved,
             search_limited: Vec::new(),
@@ -2284,5 +2352,154 @@ mod tests {
         assert!(early_rollup.search_limited.is_empty());
         assert_eq!(early_rollup.units[0].generation_id, Some(1));
         assert_eq!(early_rollup.units[1].generation_id, Some(2));
+    }
+
+    #[test]
+    fn resolve_units_with_options_uses_path_hints_without_bfs_and_respects_fallback_flag() {
+        let mut sample = tree(&[
+            ("custom.slice/sub.slice/nested.service", 42),
+            ("custom.slice/sub.slice/nested.service/worker.scope", 43),
+        ]);
+        for i in 0..250 {
+            sample
+                .insert(
+                    &format!("other.slice/noise-{i:03}.service"),
+                    1_000 + u64::try_from(i).unwrap(),
+                )
+                .unwrap();
+        }
+        let counting = CountingTree::new(&sample);
+        let hints = BTreeMap::from([(
+            "nested.service".to_string(),
+            "custom.slice/sub.slice/nested.service".to_string(),
+        )]);
+
+        // Nested unit hits path_hints with 0 child_names calls during resolution.
+        let resolved = resolve_units_with_options(
+            &counting,
+            &["nested.service"],
+            ResolveOptions {
+                path_hints: &hints,
+                allow_fallback_bfs: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(counting.child_names_calls(), 0);
+        assert!(resolved.search_limited.is_empty());
+        let found = resolved.resolved[0].as_ref().unwrap();
+        assert_eq!(found.rel_path, "custom.slice/sub.slice/nested.service");
+        assert_eq!(found.cgroup_id, 42);
+        assert_eq!(found.depth, 3);
+
+        // Missing unit + nested unit with allow_fallback_bfs = false triggers 0 child_names calls.
+        counting.reset();
+        let fast = resolve_units_with_options(
+            &counting,
+            &["nested.service", "stopped.service"],
+            ResolveOptions {
+                path_hints: &hints,
+                allow_fallback_bfs: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(counting.child_names_calls(), 0);
+        assert!(fast.search_limited.is_empty());
+        assert_eq!(fast.resolved[0].as_ref().unwrap().cgroup_id, 42);
+        assert!(fast.resolved[1].is_none());
+
+        // Same query with allow_fallback_bfs = true traverses the tree for the missing unit.
+        counting.reset();
+        let full = resolve_units_with_options(
+            &counting,
+            &["nested.service", "stopped.service"],
+            ResolveOptions {
+                path_hints: &hints,
+                allow_fallback_bfs: true,
+            },
+        )
+        .unwrap();
+        assert!(counting.child_names_calls() > 200);
+        assert_eq!(full.resolved[0].as_ref().unwrap().cgroup_id, 42);
+        assert!(full.resolved[1].is_none());
+    }
+
+    #[test]
+    fn resolve_units_with_options_prefers_system_slice_and_rejects_unsafe_path_hints() {
+        let sample = tree(&[
+            ("system.slice/app.service", 10),
+            ("custom.slice/app.service", 20),
+            ("user.slice/user-1000.slice/spoof.service", 30),
+            ("custom.slice/other.service", 40),
+            ("a/b/c/d/e/f/g/h/too-deep.service", 50),
+        ]);
+        let counting = CountingTree::new(&sample);
+        let hints = BTreeMap::from([
+            (
+                "app.service".to_string(),
+                "custom.slice/app.service".to_string(),
+            ),
+            (
+                "spoof.service".to_string(),
+                "user.slice/user-1000.slice/spoof.service".to_string(),
+            ),
+            (
+                "wrong-leaf.service".to_string(),
+                "custom.slice/other.service".to_string(),
+            ),
+            (
+                "escape.service".to_string(),
+                "../system.slice/escape.service".to_string(),
+            ),
+            (
+                "outside.service".to_string(),
+                "/etc/outside.service".to_string(),
+            ),
+            (
+                "too-deep.service".to_string(),
+                "a/b/c/d/e/f/g/h/too-deep.service".to_string(),
+            ),
+        ]);
+
+        let resolved = resolve_units_with_options(
+            &counting,
+            &[
+                "app.service",
+                "spoof.service",
+                "wrong-leaf.service",
+                "escape.service",
+                "outside.service",
+                "too-deep.service",
+            ],
+            ResolveOptions {
+                path_hints: &hints,
+                allow_fallback_bfs: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(counting.child_names_calls(), 0);
+        let app = resolved.resolved[0].as_ref().unwrap();
+        assert_eq!(app.rel_path, "system.slice/app.service");
+        assert_eq!(app.cgroup_id, 10);
+        assert_eq!(counting.cgroup_id_calls_for("custom.slice/app.service"), 0);
+
+        for (idx, item) in resolved.resolved.iter().enumerate().skip(1) {
+            assert!(
+                item.is_none(),
+                "unsafe hint at index {idx} must be rejected"
+            );
+        }
+        assert_eq!(
+            counting.cgroup_id_calls_for("user.slice/user-1000.slice/spoof.service"),
+            0
+        );
+        assert_eq!(
+            counting.cgroup_id_calls_for("custom.slice/other.service"),
+            0
+        );
+        assert_eq!(
+            counting.cgroup_id_calls_for("a/b/c/d/e/f/g/h/too-deep.service"),
+            0
+        );
     }
 }
