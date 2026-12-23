@@ -361,7 +361,7 @@ jobs:
   coverage-comment:
     name: coverage-comment
     needs: coverage
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.coverage.result == 'success'
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' && needs.coverage.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
