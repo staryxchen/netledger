@@ -11,6 +11,7 @@ StateDirectory=netledger
 StateDirectoryMode=0755
 UMask=0022
 ExecStart=/usr/local/bin/netledger -c /etc/netledger/config.toml collect --quiet
+ExecReload=/usr/local/bin/netledger -c /etc/netledger/config.toml check-config
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 KillSignal=SIGTERM

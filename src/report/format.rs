@@ -850,3 +850,45 @@ fn append_period(out: &mut String, period: &FormattedPeriod<'_>, width: usize, c
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_health_lines_for_drift_degraded_ok_and_blank_reasons() {
+        let drift = HealthSurface {
+            bpf: "off".to_string(),
+            reason: "services enabled in config; run 'systemctl restart netledger.service'"
+                .to_string(),
+        };
+        assert_eq!(
+            format_health_line(&drift),
+            "collect: off (services enabled in config; run 'systemctl restart netledger.service')"
+        );
+        assert_eq!(
+            format_compact_health(&drift),
+            "bpf=off (services enabled in config; run 'systemctl restart netledger.service')"
+        );
+
+        let degraded = HealthSurface {
+            bpf: "degraded".to_string(),
+            reason: "  attach failed:\n\tclsact  ".to_string(),
+        };
+        assert_eq!(
+            format_health_line(&degraded),
+            "collect: degraded (attach failed: clsact)"
+        );
+        assert_eq!(
+            format_compact_health(&degraded),
+            "bpf=degraded (attach failed: clsact)"
+        );
+
+        let blank = HealthSurface {
+            bpf: "off".to_string(),
+            reason: "   \n\t".to_string(),
+        };
+        assert_eq!(format_health_line(&blank), "collect: off");
+        assert_eq!(format_compact_health(&blank), "bpf=off");
+    }
+}
