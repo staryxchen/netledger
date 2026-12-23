@@ -229,9 +229,252 @@ self_test_stage_file_removes_partial() {
   )
 }
 
+self_test_resolve_targets() {
+  TARGETS=()
+  resolve_targets
+  if ((${#TARGETS[@]} != 2)) ||
+     [[ "${TARGETS[0]}" != "linux/amd64:x86_64-unknown-linux-musl" ]] ||
+     [[ "${TARGETS[1]}" != "linux/arm64:aarch64-unknown-linux-musl" ]]; then
+    echo "error: self-test default resolve_targets returned unexpected entries: ${TARGETS[*]}" >&2
+    exit 1
+  fi
+
+  resolve_targets linux/amd64
+  if ((${#TARGETS[@]} != 1)) || [[ "${TARGETS[0]}" != "linux/amd64:x86_64-unknown-linux-musl" ]]; then
+    echo "error: self-test linux/amd64 resolve_targets returned: ${TARGETS[*]}" >&2
+    exit 1
+  fi
+
+  resolve_targets linux/arm64
+  if ((${#TARGETS[@]} != 1)) || [[ "${TARGETS[0]}" != "linux/arm64:aarch64-unknown-linux-musl" ]]; then
+    echo "error: self-test linux/arm64 resolve_targets returned: ${TARGETS[*]}" >&2
+    exit 1
+  fi
+
+  resolve_targets linux/arm64,linux/amd64
+  if ((${#TARGETS[@]} != 2)) ||
+     [[ "${TARGETS[0]}" != "linux/amd64:x86_64-unknown-linux-musl" ]] ||
+     [[ "${TARGETS[1]}" != "linux/arm64:aarch64-unknown-linux-musl" ]]; then
+    echo "error: self-test comma-separated resolve_targets returned: ${TARGETS[*]}" >&2
+    exit 1
+  fi
+
+  resolve_targets linux/amd64 linux/amd64
+  if ((${#TARGETS[@]} != 1)) || [[ "${TARGETS[0]}" != "linux/amd64:x86_64-unknown-linux-musl" ]]; then
+    echo "error: self-test duplicate resolve_targets was not deduplicated: ${TARGETS[*]}" >&2
+    exit 1
+  fi
+
+  local bad_rc=0
+  resolve_targets linux/riscv64 >/dev/null 2>&1 || bad_rc=$?
+  if ((bad_rc == 0)); then
+    echo "error: self-test expected resolve_targets to reject linux/riscv64" >&2
+    exit 1
+  fi
+
+  bad_rc=0
+  resolve_targets "linux/amd64," >/dev/null 2>&1 || bad_rc=$?
+  if ((bad_rc == 0)); then
+    echo "error: self-test expected resolve_targets to reject trailing comma" >&2
+    exit 1
+  fi
+}
+
+self_test_target_build_outputs() {
+  local parent fakebin out_amd64 out_arm64 out_all host_smoke
+  parent="$(mktemp -d)"
+  (
+    trap 'rm -rf "$parent"' EXIT
+    fakebin="${parent}/bin"
+    out_amd64="${parent}/out-amd64"
+    out_arm64="${parent}/out-arm64"
+    out_all="${parent}/out-all"
+    mkdir -p "$fakebin"
+
+    cat >"${fakebin}/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+target=""
+prev=""
+for arg in "$@"; do
+  if [[ "$prev" == "--target" ]]; then
+    target="$arg"
+    prev=""
+    continue
+  fi
+  prev="$arg"
+done
+mkdir -p "target/${target}/release"
+cat >"target/${target}/release/netledger" <<BIN
+#!/usr/bin/env bash
+case "\${1:-}" in
+  --version|version)
+    printf 'netledger %s (commit %s, built %s)\n' "${NETLEDGER_VERSION}" "${NETLEDGER_COMMIT}" "${NETLEDGER_BUILD_TIME}"
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+BIN
+chmod 0755 "target/${target}/release/netledger"
+EOF
+
+    cat >"${fakebin}/readelf" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+flag="$1"
+bin="$2"
+if [[ "$flag" == "-h" ]]; then
+  case "$bin" in
+    *amd64) echo "  Machine:                           Advanced Micro Devices X86-64" ;;
+    *arm64) echo "  Machine:                           AArch64" ;;
+    *) echo "  Machine:                           Unknown" ;;
+  esac
+elif [[ "$flag" == "-l" ]]; then
+  echo "  LOAD           0x000000 0x0000000000400000"
+fi
+EOF
+    chmod 0755 "${fakebin}/cargo" "${fakebin}/readelf"
+
+    local fake_repo="${parent}/repo"
+    mkdir -p "${fake_repo}/scripts"
+    cp "$prod" "${fake_repo}/scripts/build-release.sh"
+    chmod 0755 "${fake_repo}/scripts/build-release.sh"
+
+    PATH="${fakebin}:${PATH}" \
+      NETLEDGER_VERSION="1.0.0" \
+      NETLEDGER_COMMIT="1234567" \
+      NETLEDGER_BUILD_TIME="2026-01-01T00:00:00Z" \
+      bash "${fake_repo}/scripts/build-release.sh" --smoke --target linux/amd64 "$out_amd64"
+
+    if [[ ! -x "${out_amd64}/netledger-linux-amd64" || -e "${out_amd64}/netledger-linux-arm64" ]]; then
+      echo "error: self-test --target linux/amd64 built unexpected binaries" >&2
+      exit 1
+    fi
+    if [[ "$(awk '{print $2}' "${out_amd64}/SHA256SUMS")" != "netledger-linux-amd64" ]]; then
+      echo "error: self-test --target linux/amd64 SHA256SUMS had unexpected entries" >&2
+      cat "${out_amd64}/SHA256SUMS" >&2
+      exit 1
+    fi
+
+    PATH="${fakebin}:${PATH}" \
+      NETLEDGER_VERSION="1.0.0" \
+      NETLEDGER_COMMIT="1234567" \
+      NETLEDGER_BUILD_TIME="2026-01-01T00:00:00Z" \
+      bash "${fake_repo}/scripts/build-release.sh" --smoke --target=linux/arm64 "$out_arm64"
+
+    if [[ ! -x "${out_arm64}/netledger-linux-arm64" || -e "${out_arm64}/netledger-linux-amd64" ]]; then
+      echo "error: self-test --target=linux/arm64 built unexpected binaries" >&2
+      exit 1
+    fi
+    if [[ "$(awk '{print $2}' "${out_arm64}/SHA256SUMS")" != "netledger-linux-arm64" ]]; then
+      echo "error: self-test --target=linux/arm64 SHA256SUMS had unexpected entries" >&2
+      cat "${out_arm64}/SHA256SUMS" >&2
+      exit 1
+    fi
+
+    PATH="${fakebin}:${PATH}" \
+      NETLEDGER_VERSION="1.0.0" \
+      NETLEDGER_COMMIT="1234567" \
+      NETLEDGER_BUILD_TIME="2026-01-01T00:00:00Z" \
+      bash "${fake_repo}/scripts/build-release.sh" --smoke "$out_all"
+
+    if [[ ! -x "${out_all}/netledger-linux-amd64" || ! -x "${out_all}/netledger-linux-arm64" ]]; then
+      echo "error: self-test default build did not produce both binaries" >&2
+      exit 1
+    fi
+    host_smoke="$(awk '{print $2}' "${out_all}/SHA256SUMS" | tr '\n' ' ')"
+    if [[ "$host_smoke" != "netledger-linux-amd64 netledger-linux-arm64 " ]]; then
+      echo "error: self-test default SHA256SUMS had unexpected entries: '${host_smoke}'" >&2
+      exit 1
+    fi
+  )
+}
+
+self_test_bpf_only() {
+  local parent fakebin fake_repo linker_dir
+  parent="$(mktemp -d)"
+  (
+    trap 'rm -rf "$parent"' EXIT
+    fakebin="${parent}/bin"
+    fake_repo="${parent}/repo"
+    linker_dir="${fake_repo}/target/toolchains/bpf-linker-${BPF_LINKER_VERSION}"
+    mkdir -p "$fakebin" "${fake_repo}/scripts" "${fake_repo}/netledger-ebpf" "$linker_dir"
+    cp "$prod" "${fake_repo}/scripts/build-release.sh"
+    chmod 0755 "${fake_repo}/scripts/build-release.sh"
+
+    cat >"${linker_dir}/bpf-linker" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod 0755 "${linker_dir}/bpf-linker"
+
+    cat >"${fakebin}/rustup" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+  toolchain)
+    printf '%s-x86_64-unknown-linux-gnu\n' "${EBPF_NIGHTLY}"
+    ;;
+  component)
+    printf 'rust-src\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+
+    cat >"${fakebin}/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+target=""
+prev=""
+for arg in "$@"; do
+  if [[ "$prev" == "--target" ]]; then
+    target="$arg"
+    prev=""
+    continue
+  fi
+  prev="$arg"
+done
+if [[ "$target" != "bpfel-unknown-none" ]]; then
+  echo "error: unexpected cargo target '${target}' in --bpf-only mode" >&2
+  exit 1
+fi
+mkdir -p "${CARGO_TARGET_DIR}/bpfel-unknown-none/release"
+printf 'fake-bpf-elf\n' >"${CARGO_TARGET_DIR}/bpfel-unknown-none/release/netledger-ebpf"
+EOF
+
+    cat >"${fakebin}/readelf" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "-h" ]]; then
+  echo "  Machine:                           Linux BPF - in-kernel virtual machine"
+fi
+EOF
+    chmod 0755 "${fakebin}/rustup" "${fakebin}/cargo" "${fakebin}/readelf"
+
+    PATH="${fakebin}:${PATH}" \
+      bash "${fake_repo}/scripts/build-release.sh" --bpf-only
+
+    if [[ ! -f "${fake_repo}/target/bpfel-unknown-none/release/netledger-ebpf" ]]; then
+      echo "error: self-test --bpf-only did not produce BPF ELF" >&2
+      exit 1
+    fi
+    if [[ -e "${fake_repo}/dist" ]]; then
+      echo "error: self-test --bpf-only unexpectedly created dist/" >&2
+      exit 1
+    fi
+  )
+}
+
 self_test_smoke_bin_name
 self_test_stage_file_removes_partial
 self_test_install_bpf_linker_tmpdir
+self_test_resolve_targets
+self_test_target_build_outputs
+self_test_bpf_only
 assert_usage_rejects "$prod" --self-test
 assert_usage_rejects "$prod" --self-test --smoke
 assert_usage_rejects "$prod" --smoke --self-test
@@ -240,5 +483,17 @@ assert_usage_rejects "$prod" --ebpf --self-test
 assert_usage_rejects "$prod" --self-test dist
 assert_usage_rejects "$prod" --self-test -- dist
 assert_usage_rejects "$prod" --not-a-real-flag
+assert_usage_rejects "$prod" --bpf-only --smoke
+assert_usage_rejects "$prod" --bpf-only --ebpf
+assert_usage_rejects "$prod" --bpf-only --target linux/amd64
+assert_usage_rejects "$prod" --bpf-only dist
+assert_usage_rejects "$prod" --target
+assert_usage_rejects "$prod" --target=
+assert_usage_rejects "$prod" --target linux/riscv64
+assert_usage_rejects "$prod" --target=linux/riscv64
+assert_usage_rejects "$prod" --target linux/amd64,
+assert_usage_rejects "$prod" --target ,linux/arm64
+assert_usage_rejects "$prod" --target linux/amd64,,linux/arm64
+assert_usage_rejects "$prod" --target --smoke
 
 echo "build-release: self-test OK"

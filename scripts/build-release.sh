@@ -5,7 +5,8 @@
 : "${BPF_LINKER_SHA256:=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410}"
 
 usage() {
-  echo "usage: $0 [--smoke] [--ebpf] [OUT_DIR]" >&2
+  echo "usage: $0 [--smoke] [--ebpf] [--target PLATFORM]... [OUT_DIR]" >&2
+  echo "       $0 --bpf-only" >&2
 }
 
 cleanup() {
@@ -139,9 +140,52 @@ build_bpf_elf() {
   BPF_ELF_PATH="$obj"
 }
 
+resolve_targets() {
+  local spec item
+  local -a parts=()
+  local want_amd64=false
+  local want_arm64=false
+
+  if (($# == 0)); then
+    TARGETS=(
+      "linux/amd64:x86_64-unknown-linux-musl"
+      "linux/arm64:aarch64-unknown-linux-musl"
+    )
+    return 0
+  fi
+
+  for spec in "$@"; do
+    if [[ -z "$spec" || "$spec" == ,* || "$spec" == *, || "$spec" == *,,* ]]; then
+      echo "error: invalid --target value '${spec}' (allowed: linux/amd64, linux/arm64)" >&2
+      return 1
+    fi
+    IFS=',' read -r -a parts <<<"$spec"
+    for item in "${parts[@]}"; do
+      case "$item" in
+        linux/amd64) want_amd64=true ;;
+        linux/arm64) want_arm64=true ;;
+        *)
+          echo "error: unsupported --target '${item}' (allowed: linux/amd64, linux/arm64)" >&2
+          return 1
+          ;;
+      esac
+    done
+  done
+
+  TARGETS=()
+  if [[ "$want_amd64" == true ]]; then
+    TARGETS+=("linux/amd64:x86_64-unknown-linux-musl")
+  fi
+  if [[ "$want_arm64" == true ]]; then
+    TARGETS+=("linux/arm64:aarch64-unknown-linux-musl")
+  fi
+}
+
 main() {
   smoke=false
   ebpf=false
+  bpf_only=false
+  requested_targets=()
   while (($# > 0)); do
     case "$1" in
       --smoke)
@@ -150,6 +194,29 @@ main() {
         ;;
       --ebpf)
         ebpf=true
+        shift
+        ;;
+      --bpf-only)
+        bpf_only=true
+        shift
+        ;;
+      --target)
+        if (($# < 2)) || [[ -z "$2" ]]; then
+          echo "error: --target requires a platform value (linux/amd64 or linux/arm64)" >&2
+          usage
+          exit 1
+        fi
+        requested_targets+=("$2")
+        shift 2
+        ;;
+      --target=*)
+        target_arg="${1#--target=}"
+        if [[ -z "$target_arg" ]]; then
+          echo "error: --target requires a platform value (linux/amd64 or linux/arm64)" >&2
+          usage
+          exit 1
+        fi
+        requested_targets+=("$target_arg")
         shift
         ;;
       --)
@@ -165,6 +232,33 @@ main() {
         ;;
     esac
   done
+
+  if [[ "$bpf_only" == true ]]; then
+    if [[ "$smoke" == true || "$ebpf" == true ]] || ((${#requested_targets[@]} > 0)) || (($# > 0)); then
+      echo "error: --bpf-only cannot be combined with --smoke, --ebpf, --target, or OUT_DIR" >&2
+      usage
+      exit 1
+    fi
+
+    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+    cd "$repo_root"
+
+    stage_dir="$(mktemp -d)"
+    pending_tmp=""
+    trap cleanup EXIT
+
+    build_bpf_elf
+    return 0
+  fi
+
+  if ((${#requested_targets[@]} > 0)); then
+    if ! resolve_targets "${requested_targets[@]}"; then
+      usage
+      exit 1
+    fi
+  else
+    resolve_targets
+  fi
 
   if (( $# > 1 )); then
     usage
@@ -221,11 +315,6 @@ main() {
   # Cleared after a successful rename. The EXIT trap removes a partial file if install or mv fails.
   pending_tmp=""
   trap cleanup EXIT
-
-  TARGETS=(
-    "linux/amd64:x86_64-unknown-linux-musl"
-    "linux/arm64:aarch64-unknown-linux-musl"
-  )
 
   bpf_elf=""
   if [[ "$ebpf" == true ]]; then
@@ -295,7 +384,7 @@ main() {
   if [[ "$smoke" == true ]]; then
     smoke_name="$(smoke_bin_name "$(uname -s)" "$(uname -m)")"
   fi
-  if [[ -n "$smoke_name" ]]; then
+  if [[ -n "$smoke_name" && -x "${stage_dir}/${smoke_name}" ]]; then
     smoke_bin="${stage_dir}/${smoke_name}"
     expected_version="netledger ${version} (commit ${commit}, built ${build_time})"
 
