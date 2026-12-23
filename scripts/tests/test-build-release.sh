@@ -391,11 +391,90 @@ EOF
   )
 }
 
+self_test_bpf_only() {
+  local parent fakebin fake_repo linker_dir
+  parent="$(mktemp -d)"
+  (
+    trap 'rm -rf "$parent"' EXIT
+    fakebin="${parent}/bin"
+    fake_repo="${parent}/repo"
+    linker_dir="${fake_repo}/target/toolchains/bpf-linker-${BPF_LINKER_VERSION}"
+    mkdir -p "$fakebin" "${fake_repo}/scripts" "${fake_repo}/netledger-ebpf" "$linker_dir"
+    cp "$prod" "${fake_repo}/scripts/build-release.sh"
+    chmod 0755 "${fake_repo}/scripts/build-release.sh"
+
+    cat >"${linker_dir}/bpf-linker" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod 0755 "${linker_dir}/bpf-linker"
+
+    cat >"${fakebin}/rustup" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+case "\${1:-}" in
+  toolchain)
+    printf '%s-x86_64-unknown-linux-gnu\n' "${EBPF_NIGHTLY}"
+    ;;
+  component)
+    printf 'rust-src\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+
+    cat >"${fakebin}/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+target=""
+prev=""
+for arg in "$@"; do
+  if [[ "$prev" == "--target" ]]; then
+    target="$arg"
+    prev=""
+    continue
+  fi
+  prev="$arg"
+done
+if [[ "$target" != "bpfel-unknown-none" ]]; then
+  echo "error: unexpected cargo target '${target}' in --bpf-only mode" >&2
+  exit 1
+fi
+mkdir -p "${CARGO_TARGET_DIR}/bpfel-unknown-none/release"
+printf 'fake-bpf-elf\n' >"${CARGO_TARGET_DIR}/bpfel-unknown-none/release/netledger-ebpf"
+EOF
+
+    cat >"${fakebin}/readelf" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "-h" ]]; then
+  echo "  Machine:                           Linux BPF - in-kernel virtual machine"
+fi
+EOF
+    chmod 0755 "${fakebin}/rustup" "${fakebin}/cargo" "${fakebin}/readelf"
+
+    PATH="${fakebin}:${PATH}" \
+      bash "${fake_repo}/scripts/build-release.sh" --bpf-only
+
+    if [[ ! -f "${fake_repo}/target/bpfel-unknown-none/release/netledger-ebpf" ]]; then
+      echo "error: self-test --bpf-only did not produce BPF ELF" >&2
+      exit 1
+    fi
+    if [[ -e "${fake_repo}/dist" ]]; then
+      echo "error: self-test --bpf-only unexpectedly created dist/" >&2
+      exit 1
+    fi
+  )
+}
+
 self_test_smoke_bin_name
 self_test_stage_file_removes_partial
 self_test_install_bpf_linker_tmpdir
 self_test_resolve_targets
 self_test_target_build_outputs
+self_test_bpf_only
 assert_usage_rejects "$prod" --self-test
 assert_usage_rejects "$prod" --self-test --smoke
 assert_usage_rejects "$prod" --smoke --self-test
@@ -404,6 +483,10 @@ assert_usage_rejects "$prod" --ebpf --self-test
 assert_usage_rejects "$prod" --self-test dist
 assert_usage_rejects "$prod" --self-test -- dist
 assert_usage_rejects "$prod" --not-a-real-flag
+assert_usage_rejects "$prod" --bpf-only --smoke
+assert_usage_rejects "$prod" --bpf-only --ebpf
+assert_usage_rejects "$prod" --bpf-only --target linux/amd64
+assert_usage_rejects "$prod" --bpf-only dist
 assert_usage_rejects "$prod" --target
 assert_usage_rejects "$prod" --target=
 assert_usage_rejects "$prod" --target linux/riscv64

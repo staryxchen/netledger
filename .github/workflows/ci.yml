@@ -288,15 +288,7 @@ jobs:
           path: ~/.rustup/toolchains/nightly-*
           key: ebpf-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
       - name: Build BPF ELF
-        run: |
-          set -euo pipefail
-          # shellcheck source=scripts/build-release.sh
-          source ./scripts/build-release.sh
-          repo_root="$(pwd -P)"
-          stage_dir="$(mktemp -d)"
-          pending_tmp=""
-          trap cleanup EXIT
-          build_bpf_elf
+        run: ./scripts/build-release.sh --bpf-only
       - name: Clippy with ebpf feature
         env:
           NETLEDGER_BPF_ELF: target/bpfel-unknown-none/release/netledger-ebpf

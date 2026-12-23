@@ -6,6 +6,7 @@
 
 usage() {
   echo "usage: $0 [--smoke] [--ebpf] [--target PLATFORM]... [OUT_DIR]" >&2
+  echo "       $0 --bpf-only" >&2
 }
 
 cleanup() {
@@ -183,6 +184,7 @@ resolve_targets() {
 main() {
   smoke=false
   ebpf=false
+  bpf_only=false
   requested_targets=()
   while (($# > 0)); do
     case "$1" in
@@ -192,6 +194,10 @@ main() {
         ;;
       --ebpf)
         ebpf=true
+        shift
+        ;;
+      --bpf-only)
+        bpf_only=true
         shift
         ;;
       --target)
@@ -226,6 +232,24 @@ main() {
         ;;
     esac
   done
+
+  if [[ "$bpf_only" == true ]]; then
+    if [[ "$smoke" == true || "$ebpf" == true ]] || ((${#requested_targets[@]} > 0)) || (($# > 0)); then
+      echo "error: --bpf-only cannot be combined with --smoke, --ebpf, --target, or OUT_DIR" >&2
+      usage
+      exit 1
+    fi
+
+    repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+    cd "$repo_root"
+
+    stage_dir="$(mktemp -d)"
+    pending_tmp=""
+    trap cleanup EXIT
+
+    build_bpf_elf
+    return 0
+  fi
 
   if ((${#requested_targets[@]} > 0)); then
     if ! resolve_targets "${requested_targets[@]}"; then
