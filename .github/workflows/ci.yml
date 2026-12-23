@@ -262,7 +262,7 @@ jobs:
 
   coverage:
     name: coverage
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -274,7 +274,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Setup Rust
         run: |
           rustup update stable --no-self-update
@@ -284,6 +284,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: coverage
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
         with:
@@ -298,12 +299,15 @@ jobs:
             cp scripts/coverage-file-table.sh "$RUNNER_TEMP/coverage-file-table.sh"
           fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
         with:
           ref: ${{ github.event.pull_request.base.sha }}
           clean: false
       - name: Clean untracked PR files
+        if: github.event_name == 'pull_request'
         run: git clean -ffd -e target
       - name: Measure base coverage
+        if: github.event_name == 'pull_request'
         run: |
           set -euo pipefail
           if [ ! -f "$RUNNER_TEMP/coverage-file-table.sh" ] && [ -f scripts/coverage-file-table.sh ]; then
@@ -316,6 +320,7 @@ jobs:
           fi
       - name: Publish coverage summary
         id: summarize
+        if: github.event_name == 'pull_request'
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
