@@ -1,0 +1,228 @@
+name: Release Pipeline
+
+on:
+  workflow_call:
+    inputs:
+      channel:
+        description: Release channel (release or nightly)
+        required: true
+        type: string
+      version:
+        description: Version string passed to NETLEDGER_VERSION
+        required: true
+        type: string
+      release_tag:
+        description: Release tag passed to scripts/publish-release.sh
+        required: true
+        type: string
+      cache_key:
+        description: Shared key passed to Swatinem/rust-cache
+        required: true
+        type: string
+      check_tag_version:
+        description: Whether to verify GITHUB_REF_NAME matches package versions
+        required: false
+        type: boolean
+        default: false
+      require_main_branch:
+        description: Whether to restrict publish to refs/heads/main
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Validate pipeline inputs
+        env:
+          CHANNEL: ${{ inputs.channel }}
+        run: |
+          set -euo pipefail
+          case "$CHANNEL" in
+            release|nightly) ;;
+            *)
+              echo "error: unsupported channel '${CHANNEL}'" >&2
+              exit 1
+              ;;
+          esac
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check tag matches package versions
+        if: inputs.check_tag_version
+        run: ./scripts/check-release-version.sh "${GITHUB_REF_NAME}"
+      - name: Setup Rust and musl targets
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y zstd binutils
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ${{ inputs.cache_key }}
+          workspaces: |
+            . -> target
+            netledger-ebpf -> ../target
+      - name: Cache bpf-linker
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/toolchains
+          key: bpf-linker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
+      - name: Cache eBPF nightly toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.rustup/toolchains/nightly-*
+          key: ebpf-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: cargo-audit
+          fallback: none
+      - run: cargo fmt --check
+      - name: Check BPF crate formatting
+        run: cargo fmt --check --manifest-path netledger-ebpf/Cargo.toml
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: cargo-audit audit
+      - run: cargo-audit audit -f netledger-ebpf/Cargo.lock
+      - name: Install shellcheck
+        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+        with:
+          tool: shellcheck
+          fallback: none
+      - name: Install actionlint
+        uses: ./.github/actions/install-actionlint
+      - name: Verify repository
+        env:
+          NETLEDGER_REQUIRE_LINTERS: '1'
+        run: ./scripts/verify-repo.sh
+      - env:
+          NETLEDGER_VERSION: ${{ inputs.version }}
+          NETLEDGER_COMMIT: ${{ github.sha }}
+        run: ./scripts/build-release.sh --ebpf --smoke dist
+      - name: Clippy with ebpf feature
+        env:
+          NETLEDGER_BPF_ELF: target/bpfel-unknown-none/release/netledger-ebpf
+        run: cargo clippy --all-targets --locked --features ebpf -- -D warnings
+      - name: Test with ebpf feature
+        env:
+          NETLEDGER_BPF_ELF: target/bpfel-unknown-none/release/netledger-ebpf
+        run: cargo test --locked --features ebpf
+      - name: Verify embedded eBPF
+        run: ./scripts/verify-ebpf-embed.sh dist target/bpfel-unknown-none/release/netledger-ebpf
+      - run: ./scripts/verify-e2e.sh dist/netledger-linux-amd64
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  msrv:
+    name: msrv
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup Rust MSRV
+        run: |
+          set -euo pipefail
+          msrv="$(awk '
+            /^[[:space:]]*\[/ { in_pkg = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*$/) }
+            in_pkg && /^[[:space:]]*rust-version[[:space:]]*=/ {
+              if (match($0, /"[^"]+"/)) {
+                print substr($0, RSTART + 1, RLENGTH - 2)
+                exit
+              }
+            }
+          ' Cargo.toml)"
+          if [[ -z "$msrv" ]]; then
+            echo "error: missing [package] rust-version in Cargo.toml" >&2
+            exit 1
+          fi
+          if [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            msrv="${msrv}.0"
+          elif [[ ! "$msrv" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: unexpected [package] rust-version '${msrv}' in Cargo.toml" >&2
+            exit 1
+          fi
+          rustup toolchain install "${msrv}" --profile minimal --no-self-update
+          rustup default "${msrv}"
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: msrv
+      - name: Check workspace on MSRV
+        run: cargo check --workspace --all-targets --locked
+
+  ebpf-smoke:
+    name: ebpf-smoke
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install eBPF smoke tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 linux-tools-common
+          sudo apt-get install -y "linux-tools-$(uname -r)" || sudo apt-get install -y linux-tools-generic
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: chmod +x dist/netledger-linux-amd64
+      - name: eBPF smoke
+        run: sudo ./scripts/verify-ebpf.sh dist/netledger-linux-amd64
+
+  publish:
+    name: publish
+    needs: [verify, msrv, ebpf-smoke]
+    if: ${{ !inputs.require_main_branch || github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/netledger-linux-amd64
+            dist/netledger-linux-arm64
+            dist/SHA256SUMS
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          case "$CHANNEL" in
+            release|nightly) ;;
+            *)
+              echo "error: unsupported channel '${CHANNEL}'" >&2
+              exit 1
+              ;;
+          esac
+          ./scripts/publish-release.sh "$CHANNEL" "$RELEASE_TAG" "${GITHUB_SHA}" dist
