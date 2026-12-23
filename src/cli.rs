@@ -142,28 +142,11 @@ pub fn usage_text() -> &'static str {
      \x20   help [COMMAND]  Print global or command-specific help\n\
      \n\
      OPTIONS:\n\
-     \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
-     \x20   -i, --interface <NAME>   Target interface (for init/status/history/alert/live; status/history/alert accept iface1+iface2)\n\
-     \x20   --all                    Show all configured interfaces (for status/history)\n\
-     \x20   --write                  Write generated config to target path (for init)\n\
-     \x20   --force                  Overwrite existing config file (for init, requires --write)\n\
-     \x20   --timezone <IANA>        Override detected IANA timezone (for init)\n\
-     \x20   --data-dir <PATH>        Override data_dir path (for init)\n\
-     \x20   --interval <SECS>        Polling interval in seconds (for live, default: 1, 1..=60)\n\
-     \x20   --duration <SECS>        Stop live monitoring after N seconds (for live)\n\
-     \x20   --days <N>               Show last N days (for history, default: 7)\n\
-     \x20   --months <N>             Show last N months (for history)\n\
-     \x20   --begin <YYYY-MM-DD>     Start date for history (inclusive)\n\
-     \x20   --end <YYYY-MM-DD>       End date for history (inclusive)\n\
-     \x20   --top <N>                Show top N days by total traffic (for history)\n\
-     \x20   --by-service             Show services and unattributed (for history)\n\
-     \x20   --check-quota            Exit with quota threshold status code (for status)\n\
-     \x20   --estimate               Evaluate projected cycle traffic against quota (for alert)\n\
-     \x20   --compact                Single-line summary output (for status)\n\
-     \x20   --quiet                  Suppress normal output (for sample/collect/alert)\n\
-     \x20   --json                   Emit JSON output (for check-config/status/history/alert/live)\n\
-     \x20   -V, --version            Print version information\n\
-     \x20   -h, --help               Print this help message\n"
+     \x20   -c, --config <PATH>   Path to config file (default: /etc/netledger/config.toml)\n\
+     \x20   -V, --version         Print version information\n\
+     \x20   -h, --help            Print this help message\n\
+     \n\
+     Run 'netledger <COMMAND> --help' or 'netledger help <COMMAND>' for command-specific options.\n"
 }
 
 pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
@@ -341,7 +324,31 @@ const ALLOWED_HISTORY: u32 = OPT_CONFIG
     | OPT_JSON;
 const ALLOWED_LIVE: u32 = OPT_CONFIG | OPT_INTERFACE | OPT_INTERVAL | OPT_DURATION | OPT_JSON;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParseError {
+    message: String,
+    help_command: Option<String>,
+}
+
+fn parse_err(message: impl Into<String>, subcommand: Option<&str>) -> ParseError {
+    let help_command = subcommand
+        .filter(|cmd| subcommand_usage_text(cmd).is_some())
+        .map(str::to_string);
+    ParseError {
+        message: message.into(),
+        help_command,
+    }
+}
+
 pub fn parse_args<I, S>(args: I) -> Result<Command, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    parse_args_with_context(args).map_err(|err| err.message)
+}
+
+fn parse_args_with_context<I, S>(args: I) -> Result<Command, ParseError>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
@@ -375,7 +382,7 @@ where
     let mut estimate = false;
     let mut help = false;
     let mut version = false;
-    let mut seen: u32 = 0;
+    let mut seen_opts: Vec<(u32, &str)> = Vec::new();
 
     let mut i = 0;
     while i < items.len() {
@@ -397,116 +404,153 @@ where
                 version = true;
                 i += 1;
             }
+            (
+                "--help" | "--version" | "--write" | "--force" | "--all" | "--compact"
+                | "--by-service" | "--quiet" | "--json" | "--check-quota" | "--estimate",
+                Some(_),
+            ) => {
+                return Err(parse_err(
+                    format!("'{flag}' does not take a value"),
+                    subcommand.as_deref(),
+                ));
+            }
             ("-c" | "--config", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)?;
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
                 config_path = Some(PathBuf::from(val));
-                seen |= OPT_CONFIG;
+                seen_opts.push((OPT_CONFIG, flag));
             }
             ("-i" | "--interface", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)?;
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
                 interface = Some(val.to_string());
-                seen |= OPT_INTERFACE;
+                seen_opts.push((OPT_INTERFACE, flag));
             }
             ("--timezone", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)?;
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
                 timezone = Some(val.to_string());
-                seen |= OPT_TIMEZONE;
+                seen_opts.push((OPT_TIMEZONE, flag));
             }
             ("--data-dir", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)?;
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
                 data_dir = Some(val.to_string());
-                seen |= OPT_DATA_DIR;
+                seen_opts.push((OPT_DATA_DIR, flag));
             }
             ("--write", None) => {
                 write = true;
-                seen |= OPT_WRITE;
+                seen_opts.push((OPT_WRITE, flag));
                 i += 1;
             }
             ("--force", None) => {
                 force = true;
-                seen |= OPT_FORCE;
+                seen_opts.push((OPT_FORCE, flag));
                 i += 1;
             }
             ("--days", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)?;
-                days = Some(parse_positive_u32(val, "--days", MAX_HISTORY_DAYS)?);
-                seen |= OPT_DAYS;
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                days = Some(
+                    parse_positive_u32(val, "--days", MAX_HISTORY_DAYS)
+                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
+                );
+                seen_opts.push((OPT_DAYS, flag));
             }
             ("--months", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)?;
-                months = Some(parse_positive_u32(val, "--months", MAX_HISTORY_MONTHS)?);
-                seen |= OPT_MONTHS;
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                months = Some(
+                    parse_positive_u32(val, "--months", MAX_HISTORY_MONTHS)
+                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
+                );
+                seen_opts.push((OPT_MONTHS, flag));
             }
             ("--all", None) => {
                 all = true;
-                seen |= OPT_ALL;
+                seen_opts.push((OPT_ALL, flag));
                 i += 1;
             }
             ("--begin", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)?;
-                begin = Some(parse_date(val, "--begin")?);
-                seen |= OPT_BEGIN;
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                begin = Some(
+                    parse_date(val, "--begin")
+                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
+                );
+                seen_opts.push((OPT_BEGIN, flag));
             }
             ("--end", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)?;
-                end = Some(parse_date(val, "--end")?);
-                seen |= OPT_END;
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                end = Some(
+                    parse_date(val, "--end")
+                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
+                );
+                seen_opts.push((OPT_END, flag));
             }
             ("--top", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)?;
-                top = Some(parse_positive_u32(val, "--top", MAX_HISTORY_DAYS)?);
-                seen |= OPT_TOP;
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                top = Some(
+                    parse_positive_u32(val, "--top", MAX_HISTORY_DAYS)
+                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
+                );
+                seen_opts.push((OPT_TOP, flag));
             }
             ("--interval", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)?;
-                interval = Some(parse_positive_u32(
-                    val,
-                    "--interval",
-                    MAX_LIVE_INTERVAL_SECS,
-                )?);
-                seen |= OPT_INTERVAL;
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                interval = Some(
+                    parse_positive_u32(val, "--interval", MAX_LIVE_INTERVAL_SECS)
+                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
+                );
+                seen_opts.push((OPT_INTERVAL, flag));
             }
             ("--duration", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)?;
-                duration = Some(parse_positive_u32(
-                    val,
-                    "--duration",
-                    MAX_LIVE_DURATION_SECS,
-                )?);
-                seen |= OPT_DURATION;
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                duration = Some(
+                    parse_positive_u32(val, "--duration", MAX_LIVE_DURATION_SECS)
+                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
+                );
+                seen_opts.push((OPT_DURATION, flag));
             }
             ("--compact", None) => {
                 compact = true;
-                seen |= OPT_COMPACT;
+                seen_opts.push((OPT_COMPACT, flag));
                 i += 1;
             }
             ("--by-service", None) => {
                 by_service = true;
-                seen |= OPT_BY_SERVICE;
+                seen_opts.push((OPT_BY_SERVICE, flag));
                 i += 1;
             }
             ("--quiet", None) => {
                 quiet = true;
-                seen |= OPT_QUIET;
+                seen_opts.push((OPT_QUIET, flag));
                 i += 1;
             }
             ("--json", None) => {
                 json = true;
-                seen |= OPT_JSON;
+                seen_opts.push((OPT_JSON, flag));
                 i += 1;
             }
             ("--check-quota", None) => {
                 check_quota = true;
-                seen |= OPT_CHECK_QUOTA;
+                seen_opts.push((OPT_CHECK_QUOTA, flag));
                 i += 1;
             }
             ("--estimate", None) => {
                 estimate = true;
-                seen |= OPT_ESTIMATE;
+                seen_opts.push((OPT_ESTIMATE, flag));
                 i += 1;
             }
             _ if arg.starts_with('-') => {
-                return Err(format!("unknown option '{arg}'"));
+                return Err(parse_err(
+                    format!("unknown option '{arg}'"),
+                    subcommand.as_deref(),
+                ));
             }
             _ => {
                 if subcommand.is_none() {
@@ -516,7 +560,10 @@ where
                     help_topic = Some(arg.to_string());
                     i += 1;
                 } else {
-                    return Err(format!("unexpected argument '{arg}'"));
+                    return Err(parse_err(
+                        format!("unexpected argument '{arg}'"),
+                        subcommand.as_deref(),
+                    ));
                 }
             }
         }
@@ -530,28 +577,30 @@ where
         };
         if let Some(cmd) = target {
             if subcommand_usage_text(&cmd).is_none() {
-                return Err(format!("unknown command '{cmd}'"));
+                return Err(parse_err(format!("unknown command '{cmd}'"), None));
             }
             return Ok(Command::Help(Some(cmd)));
         }
         return Ok(Command::Help(None));
     }
 
-    let cmd = match subcommand.as_deref() {
-        None if version => {
-            check_allowed_opts(
-                seen,
-                ALLOWED_NONE,
-                "'--version' does not accept extra options",
-            )?;
-            return Ok(Command::Version);
+    if version {
+        if subcommand.is_some() || !seen_opts.is_empty() {
+            return Err(parse_err(
+                "'--version' cannot be combined with commands or other options",
+                subcommand.as_deref(),
+            ));
         }
-        None => return Err("missing command".to_string()),
+        return Ok(Command::Version);
+    }
+
+    let cmd = match subcommand.as_deref() {
+        None => return Err(parse_err("missing command", None)),
         Some("help") => {
-            check_allowed_opts(seen, ALLOWED_NONE, "'help' does not accept extra options")?;
+            check_allowed_opts(&seen_opts, ALLOWED_NONE, "help")?;
             if let Some(topic) = help_topic {
                 if subcommand_usage_text(&topic).is_none() {
-                    return Err(format!("unknown command '{topic}'"));
+                    return Err(parse_err(format!("unknown command '{topic}'"), None));
                 }
                 Command::Help(Some(topic))
             } else {
@@ -559,21 +608,13 @@ where
             }
         }
         Some("version") => {
-            check_allowed_opts(
-                seen,
-                ALLOWED_NONE,
-                "'version' does not accept extra options",
-            )?;
+            check_allowed_opts(&seen_opts, ALLOWED_NONE, "version")?;
             Command::Version
         }
         Some("init") => {
-            check_allowed_opts(
-                seen,
-                ALLOWED_INIT,
-                "'init' only accepts '-c/--config', '--write', '--force', '-i/--interface', '--timezone', and '--data-dir'",
-            )?;
+            check_allowed_opts(&seen_opts, ALLOWED_INIT, "init")?;
             if force && !write {
-                return Err("'--force' requires '--write'".to_string());
+                return Err(parse_err("'--force' requires '--write'", Some("init")));
             }
             Command::Init {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
@@ -585,52 +626,45 @@ where
             }
         }
         Some("check-config") => {
-            check_allowed_opts(
-                seen,
-                ALLOWED_CHECK_CONFIG,
-                "'check-config' only accepts '-c/--config' and '--json'",
-            )?;
+            check_allowed_opts(&seen_opts, ALLOWED_CHECK_CONFIG, "check-config")?;
             Command::CheckConfig {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 json,
             }
         }
         Some("sample") => {
-            check_allowed_opts(
-                seen,
-                ALLOWED_SAMPLE_OR_COLLECT,
-                "'sample' only accepts '-c/--config' and '--quiet'",
-            )?;
+            check_allowed_opts(&seen_opts, ALLOWED_SAMPLE_OR_COLLECT, "sample")?;
             Command::Sample {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 quiet,
             }
         }
         Some("collect") => {
-            check_allowed_opts(
-                seen,
-                ALLOWED_SAMPLE_OR_COLLECT,
-                "'collect' only accepts '-c/--config' and '--quiet'",
-            )?;
+            check_allowed_opts(&seen_opts, ALLOWED_SAMPLE_OR_COLLECT, "collect")?;
             Command::Collect {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 quiet,
             }
         }
         Some("status") => {
-            check_allowed_opts(
-                seen,
-                ALLOWED_STATUS,
-                "'status' only accepts '-c/--config', '-i/--interface', '--all', '--compact', '--json', and '--check-quota'",
-            )?;
+            check_allowed_opts(&seen_opts, ALLOWED_STATUS, "status")?;
             if all && interface.is_some() {
-                return Err("'--all' and '-i/--interface' cannot be used together".to_string());
+                return Err(parse_err(
+                    "'--all' and '-i/--interface' cannot be used together",
+                    Some("status"),
+                ));
             }
             if all && check_quota {
-                return Err("'--all' and '--check-quota' cannot be used together".to_string());
+                return Err(parse_err(
+                    "'--all' and '--check-quota' cannot be used together",
+                    Some("status"),
+                ));
             }
             if compact && json {
-                return Err("'--compact' and '--json' cannot be used together".to_string());
+                return Err(parse_err(
+                    "'--compact' and '--json' cannot be used together",
+                    Some("status"),
+                ));
             }
             Command::Status {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
@@ -642,13 +676,12 @@ where
             }
         }
         Some("alert") => {
-            check_allowed_opts(
-                seen,
-                ALLOWED_ALERT,
-                "'alert' only accepts '-c/--config', '-i/--interface', '--estimate', '--quiet', and '--json'",
-            )?;
+            check_allowed_opts(&seen_opts, ALLOWED_ALERT, "alert")?;
             if quiet && json {
-                return Err("'--quiet' and '--json' cannot be used together".to_string());
+                return Err(parse_err(
+                    "'--quiet' and '--json' cannot be used together",
+                    Some("alert"),
+                ));
             }
             Command::Alert {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
@@ -659,35 +692,41 @@ where
             }
         }
         Some("history") => {
-            check_allowed_opts(
-                seen,
-                ALLOWED_HISTORY,
-                "'history' only accepts '-c/--config', '-i/--interface', '--all', '--days', '--months', '--begin', '--end', '--top', '--by-service', and '--json'",
-            )?;
+            check_allowed_opts(&seen_opts, ALLOWED_HISTORY, "history")?;
             if all && interface.is_some() {
-                return Err("'--all' and '-i/--interface' cannot be used together".to_string());
+                return Err(parse_err(
+                    "'--all' and '-i/--interface' cannot be used together",
+                    Some("history"),
+                ));
             }
             if all && by_service {
-                return Err("'--all' and '--by-service' cannot be used together".to_string());
+                return Err(parse_err(
+                    "'--all' and '--by-service' cannot be used together",
+                    Some("history"),
+                ));
             }
             if (days.is_some() || months.is_some())
                 && (begin.is_some() || end.is_some() || top.is_some())
             {
-                return Err(
-                    "'--days' and '--months' cannot be used together with '--begin', '--end', or '--top'"
-                        .to_string(),
-                );
+                return Err(parse_err(
+                    "'--days' and '--months' cannot be used together with '--begin', '--end', or '--top'",
+                    Some("history"),
+                ));
             }
             if let (Some(b), Some(e)) = (begin, end) {
                 if b > e {
-                    return Err(format!(
-                        "'--begin' ({b}) cannot be later than '--end' ({e})"
+                    return Err(parse_err(
+                        format!("'--begin' ({b}) cannot be later than '--end' ({e})"),
+                        Some("history"),
                     ));
                 }
             }
             let (granularity, limit) = match (days, months) {
                 (Some(_), Some(_)) => {
-                    return Err("'--days' and '--months' cannot be used together".to_string());
+                    return Err(parse_err(
+                        "'--days' and '--months' cannot be used together",
+                        Some("history"),
+                    ));
                 }
                 (Some(d), None) => (HistoryGranularity::Daily, d),
                 (None, Some(m)) => (HistoryGranularity::Monthly, m),
@@ -707,11 +746,7 @@ where
             }
         }
         Some("live") => {
-            check_allowed_opts(
-                seen,
-                ALLOWED_LIVE,
-                "'live' only accepts '-c/--config', '-i/--interface', '--interval', '--duration', and '--json'",
-            )?;
+            check_allowed_opts(&seen_opts, ALLOWED_LIVE, "live")?;
             Command::Live {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 interface,
@@ -720,19 +755,24 @@ where
                 json,
             }
         }
-        Some(other) => return Err(format!("unknown command '{other}'")),
+        Some(other) => return Err(parse_err(format!("unknown command '{other}'"), None)),
     };
-
-    if version {
-        return Ok(Command::Version);
-    }
 
     Ok(cmd)
 }
 
-fn check_allowed_opts(seen: u32, allowed: u32, err_msg: &str) -> Result<(), String> {
-    if seen & !allowed != 0 {
-        return Err(err_msg.to_string());
+fn check_allowed_opts(
+    seen_opts: &[(u32, &str)],
+    allowed: u32,
+    target: &str,
+) -> Result<(), ParseError> {
+    for &(bit, opt) in seen_opts {
+        if allowed & bit == 0 {
+            return Err(parse_err(
+                format!("'{opt}' is not valid for '{target}'"),
+                Some(target),
+            ));
+        }
     }
     Ok(())
 }
@@ -891,10 +931,22 @@ where
     W: Write,
     E: Write,
 {
-    let cmd = match parse_args(args) {
+    let cmd = match parse_args_with_context(args) {
         Ok(cmd) => cmd,
-        Err(msg) => {
-            let _ = writeln!(err, "error: {msg}\n\nRun 'netledger --help' for usage.");
+        Err(parse_error) => {
+            if let Some(help_cmd) = parse_error.help_command {
+                let _ = writeln!(
+                    err,
+                    "error: {}\n\nRun 'netledger {help_cmd} --help' for usage.",
+                    parse_error.message
+                );
+            } else {
+                let _ = writeln!(
+                    err,
+                    "error: {}\n\nRun 'netledger --help' for usage.",
+                    parse_error.message
+                );
+            }
             return 2;
         }
     };
@@ -1421,19 +1473,62 @@ mod tests {
     #[test]
     fn prints_version_for_flag_and_subcommand() {
         let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
-        for args in [
-            vec!["--version"],
-            vec!["-V"],
-            vec!["version"],
-            vec!["status", "--version"],
-            vec!["status", "-V"],
-        ] {
+        for args in [vec!["--version"], vec!["-V"], vec!["version"]] {
             let mut out = Vec::new();
             let mut err = Vec::new();
             let code = run(args, &rt, &mut out, &mut err);
             assert_eq!(code, 0);
             assert!(err.is_empty());
             assert_eq!(String::from_utf8(out).unwrap().trim_end(), version_line());
+        }
+    }
+
+    #[test]
+    fn rejects_version_flag_combined_with_commands_or_other_options() {
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
+        for (args, expected_hint) in [
+            (
+                vec!["status", "--version"],
+                "Run 'netledger status --help' for usage.",
+            ),
+            (
+                vec!["status", "-V"],
+                "Run 'netledger status --help' for usage.",
+            ),
+            (
+                vec!["status", "--compact", "--version"],
+                "Run 'netledger status --help' for usage.",
+            ),
+            (
+                vec!["version", "--version"],
+                "Run 'netledger version --help' for usage.",
+            ),
+            (
+                vec!["--compact", "--version"],
+                "Run 'netledger --help' for usage.",
+            ),
+            (vec!["--compact", "-V"], "Run 'netledger --help' for usage."),
+            (
+                vec!["unknown", "--version"],
+                "Run 'netledger --help' for usage.",
+            ),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(args.clone(), &rt, &mut out, &mut err);
+            assert_eq!(code, 2, "expected exit code 2 for {args:?}");
+            assert!(out.is_empty(), "expected empty stdout for {args:?}");
+            let stderr = String::from_utf8(err).unwrap();
+            assert!(
+                stderr.contains(
+                    "error: '--version' cannot be combined with commands or other options"
+                ),
+                "unexpected stderr for {args:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains(expected_hint),
+                "expected hint '{expected_hint}' for {args:?}: {stderr}"
+            );
         }
     }
 
@@ -1446,7 +1541,19 @@ mod tests {
             let code = run(args, &rt, &mut out, &mut err);
             assert_eq!(code, 0);
             assert!(err.is_empty());
-            assert!(String::from_utf8(out).unwrap().contains("USAGE:"));
+            let help = String::from_utf8(out).unwrap();
+            assert!(help.contains("USAGE:"), "{help}");
+            assert!(help.contains("-c, --config <PATH>"), "{help}");
+            assert!(help.contains("-V, --version"), "{help}");
+            assert!(help.contains("-h, --help"), "{help}");
+            assert!(
+                help.contains("netledger <COMMAND> --help")
+                    && help.contains("netledger help <COMMAND>"),
+                "{help}"
+            );
+            assert!(!help.contains("(for "), "{help}");
+            assert!(!help.contains("--compact"), "{help}");
+            assert!(!help.contains("--days"), "{help}");
         }
     }
 
@@ -1472,6 +1579,7 @@ mod tests {
             "collect",
             "status",
             "history",
+            "alert",
             "live",
             "check-config",
             "version",
@@ -3331,20 +3439,27 @@ mod tests {
 
     #[test]
     fn rejects_inline_equals_on_boolean_short_and_unknown_options_with_original_arg() {
-        for bad in [
-            "--json=true",
-            "--all=1",
-            "--compact=false",
-            "--quiet=true",
-            "--write=true",
-            "--force=true",
-            "--by-service=true",
-            "--help=1",
-            "--version=1",
-            "-c=/tmp/a.toml",
-            "-i=eth0",
-            "--unknown=bar",
+        for flag in [
+            "--help",
+            "--version",
+            "--write",
+            "--force",
+            "--all",
+            "--compact",
+            "--by-service",
+            "--quiet",
+            "--json",
+            "--check-quota",
+            "--estimate",
         ] {
+            for val in ["true", "1", ""] {
+                let arg = format!("{flag}={val}");
+                let err = parse_args(["status", &arg]).unwrap_err();
+                assert_eq!(err, format!("'{flag}' does not take a value"));
+            }
+        }
+
+        for bad in ["-c=/tmp/a.toml", "-i=eth0", "--unknown=bar"] {
             let err = parse_args(["status", bad]).unwrap_err();
             assert_eq!(err, format!("unknown option '{bad}'"));
         }
@@ -3365,6 +3480,85 @@ mod tests {
             let arg = format!("{flag}=");
             let err = parse_args(["status", &arg]).unwrap_err();
             assert_eq!(err, format!("missing value for '{flag}'"));
+        }
+    }
+
+    #[test]
+    fn guides_parse_errors_to_subcommand_or_global_help() {
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
+        let cases: &[(&[&str], &str, &str)] = &[
+            (
+                &["status", "--days", "7"],
+                "error: '--days' is not valid for 'status'",
+                "Run 'netledger status --help' for usage.",
+            ),
+            (
+                &["--days", "7", "status"],
+                "error: '--days' is not valid for 'status'",
+                "Run 'netledger status --help' for usage.",
+            ),
+            (
+                &["history", "--compact"],
+                "error: '--compact' is not valid for 'history'",
+                "Run 'netledger history --help' for usage.",
+            ),
+            (
+                &["status", "--json=true"],
+                "error: '--json' does not take a value",
+                "Run 'netledger status --help' for usage.",
+            ),
+            (
+                &["history", "--days", "-5"],
+                "error: invalid value '-5' for '--days'",
+                "Run 'netledger history --help' for usage.",
+            ),
+            (
+                &["status", "--bogus"],
+                "error: unknown option '--bogus'",
+                "Run 'netledger status --help' for usage.",
+            ),
+            (
+                &["--unknown-flag"],
+                "error: unknown option '--unknown-flag'",
+                "Run 'netledger --help' for usage.",
+            ),
+            (
+                &["unknown-cmd"],
+                "error: unknown command 'unknown-cmd'",
+                "Run 'netledger --help' for usage.",
+            ),
+            (
+                &["unknown-cmd", "--json=true"],
+                "error: '--json' does not take a value",
+                "Run 'netledger --help' for usage.",
+            ),
+            (
+                &["-c", "/tmp/a.toml"],
+                "error: missing command",
+                "Run 'netledger --help' for usage.",
+            ),
+            (
+                &["help", "unknown"],
+                "error: unknown command 'unknown'",
+                "Run 'netledger --help' for usage.",
+            ),
+        ];
+
+        for &(args, expected_err, expected_hint) in cases {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(args.iter().copied(), &rt, &mut out, &mut err);
+            assert_eq!(code, 2, "expected exit code 2 for {args:?}");
+            assert!(out.is_empty(), "expected empty stdout for {args:?}");
+            let stderr = String::from_utf8(err).unwrap();
+            assert!(
+                stderr.contains(expected_err),
+                "expected '{expected_err}' for {args:?}: {stderr}"
+            );
+            assert!(
+                stderr.contains(expected_hint),
+                "expected '{expected_hint}' for {args:?}: {stderr}"
+            );
         }
     }
 
@@ -3454,61 +3648,30 @@ mod tests {
             (OPT_ESTIMATE, &["--estimate"]),
         ];
 
-        let cases: &[(&str, u32, &str)] = &[
-            (
-                "--version",
-                ALLOWED_NONE,
-                "'--version' does not accept extra options",
-            ),
-            ("help", ALLOWED_NONE, "'help' does not accept extra options"),
-            (
-                "version",
-                ALLOWED_NONE,
-                "'version' does not accept extra options",
-            ),
-            (
-                "init",
-                ALLOWED_INIT,
-                "'init' only accepts '-c/--config', '--write', '--force', '-i/--interface', '--timezone', and '--data-dir'",
-            ),
-            (
-                "check-config",
-                ALLOWED_CHECK_CONFIG,
-                "'check-config' only accepts '-c/--config' and '--json'",
-            ),
-            (
-                "sample",
-                ALLOWED_SAMPLE_OR_COLLECT,
-                "'sample' only accepts '-c/--config' and '--quiet'",
-            ),
-            (
-                "collect",
-                ALLOWED_SAMPLE_OR_COLLECT,
-                "'collect' only accepts '-c/--config' and '--quiet'",
-            ),
-            (
-                "status",
-                ALLOWED_STATUS,
-                "'status' only accepts '-c/--config', '-i/--interface', '--all', '--compact', '--json', and '--check-quota'",
-            ),
-            (
-                "alert",
-                ALLOWED_ALERT,
-                "'alert' only accepts '-c/--config', '-i/--interface', '--estimate', '--quiet', and '--json'",
-            ),
-            (
-                "history",
-                ALLOWED_HISTORY,
-                "'history' only accepts '-c/--config', '-i/--interface', '--all', '--days', '--months', '--begin', '--end', '--top', '--by-service', and '--json'",
-            ),
-            (
-                "live",
-                ALLOWED_LIVE,
-                "'live' only accepts '-c/--config', '-i/--interface', '--interval', '--duration', and '--json'",
-            ),
+        for &(_, opt_args) in all_opts {
+            let mut args = vec!["--version"];
+            args.extend_from_slice(opt_args);
+            let err = parse_args(args.clone()).unwrap_err();
+            assert_eq!(
+                err, "'--version' cannot be combined with commands or other options",
+                "unexpected error for {args:?}"
+            );
+        }
+
+        let cases: &[(&str, u32)] = &[
+            ("help", ALLOWED_NONE),
+            ("version", ALLOWED_NONE),
+            ("init", ALLOWED_INIT),
+            ("check-config", ALLOWED_CHECK_CONFIG),
+            ("sample", ALLOWED_SAMPLE_OR_COLLECT),
+            ("collect", ALLOWED_SAMPLE_OR_COLLECT),
+            ("status", ALLOWED_STATUS),
+            ("alert", ALLOWED_ALERT),
+            ("history", ALLOWED_HISTORY),
+            ("live", ALLOWED_LIVE),
         ];
 
-        for &(cmd, allowed, expected_err) in cases {
+        for &(cmd, allowed) in cases {
             for &(bit, opt_args) in all_opts {
                 if allowed & bit != 0 {
                     continue;
@@ -3516,7 +3679,8 @@ mod tests {
                 let mut args = vec![cmd];
                 args.extend_from_slice(opt_args);
                 let err = parse_args(args.clone()).unwrap_err();
-                assert_eq!(err, expected_err, "unexpected error for {args:?}");
+                let expected = format!("'{}' is not valid for '{cmd}'", opt_args[0]);
+                assert_eq!(err, expected, "unexpected error for {args:?}");
             }
         }
     }
