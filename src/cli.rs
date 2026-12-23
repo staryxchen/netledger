@@ -1,5 +1,5 @@
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
 
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -12,13 +12,13 @@ use crate::init::{InitOptions, run_init};
 use crate::ledger::LedgerStore;
 use crate::live::{
     DEFAULT_LIVE_INTERVAL_SECS, LinuxLiveSleeper, LiveOptions, LiveSleeper, MAX_LIVE_DURATION_SECS,
-    MAX_LIVE_INTERVAL_SECS, run_live,
+    MAX_LIVE_INTERVAL_SECS, parse_live_interfaces, run_live,
 };
 use crate::report::{
     AlertMode, AllStatusReport, DEFAULT_HISTORY_DAYS, HistoryGranularity, HistoryQuery,
     MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, ReportError, StatusReport, build_alert,
     build_all_history_with_query, build_all_status, build_history_with_query, build_status,
-    format_local_minute, resolve_interface,
+    format_local_minute,
 };
 use crate::sampler::sample_once;
 use crate::source::{CounterSource, EntityKey, ProcNetDevSource};
@@ -33,6 +33,10 @@ pub trait Runtime {
     fn clock(&self) -> &dyn Clock;
     fn counter_source(&self, interfaces: &[String]) -> Box<dyn CounterSource>;
     fn live_sleeper(&self) -> Result<Box<dyn LiveSleeper>, String>;
+
+    fn stdout_is_terminal(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Default)]
@@ -56,6 +60,10 @@ impl Runtime for LinuxRuntime {
 
     fn live_sleeper(&self) -> Result<Box<dyn LiveSleeper>, String> {
         Ok(Box::new(LinuxLiveSleeper::install()?))
+    }
+
+    fn stdout_is_terminal(&self) -> bool {
+        std::io::stdout().is_terminal()
     }
 }
 
@@ -111,10 +119,11 @@ pub enum Command {
         by_service: bool,
     },
     Live {
-        config_path: PathBuf,
+        config_path: Option<PathBuf>,
         interface: Option<String>,
         interval_secs: u32,
         duration_secs: Option<u32>,
+        stream: bool,
         json: bool,
     },
 }
@@ -243,12 +252,16 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   netledger live [OPTIONS]\n\
              \n\
              OPTIONS:\n\
-             \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
-             \x20   -i, --interface <NAME>   Target configured interface\n\
+             \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml; optional with -i)\n\
+             \x20   -i, --interface <NAME>   Target interface or iface1+iface2 merge (works without config.toml)\n\
              \x20   --interval <SECS>        Polling interval in seconds (1..=60, default: 1)\n\
              \x20   --duration <SECS>        Stop live monitoring after N seconds (1..=86400)\n\
-             \x20   --json                   Emit newline-delimited JSON (NDJSON) output\n\
-             \x20   -h, --help               Print this help message\n",
+             \x20   --stream                 Emit timestamped line-by-line text instead of TTY in-place refresh\n\
+             \x20   --json                   Emit newline-delimited JSON (NDJSON) output (cannot be combined with --stream)\n\
+             \x20   -h, --help               Print this help message\n\
+             \n\
+             On an interactive TTY, text output refreshes a single line in place; when piped or with --stream,\n\
+             each sample and status line is prefixed with a local timestamp.\n",
         ),
         "check-config" => Some(
             "netledger check-config - validate config file and runtime environment\n\
@@ -303,6 +316,7 @@ const OPT_QUIET: u32 = 1 << 16;
 const OPT_JSON: u32 = 1 << 17;
 const OPT_CHECK_QUOTA: u32 = 1 << 18;
 const OPT_ESTIMATE: u32 = 1 << 19;
+const OPT_STREAM: u32 = 1 << 20;
 
 const ALLOWED_NONE: u32 = 0;
 const ALLOWED_INIT: u32 =
@@ -322,7 +336,8 @@ const ALLOWED_HISTORY: u32 = OPT_CONFIG
     | OPT_TOP
     | OPT_BY_SERVICE
     | OPT_JSON;
-const ALLOWED_LIVE: u32 = OPT_CONFIG | OPT_INTERFACE | OPT_INTERVAL | OPT_DURATION | OPT_JSON;
+const ALLOWED_LIVE: u32 =
+    OPT_CONFIG | OPT_INTERFACE | OPT_INTERVAL | OPT_DURATION | OPT_STREAM | OPT_JSON;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParseError {
@@ -376,6 +391,7 @@ where
     let mut duration: Option<u32> = None;
     let mut compact = false;
     let mut quiet = false;
+    let mut stream = false;
     let mut json = false;
     let mut by_service = false;
     let mut check_quota = false;
@@ -406,7 +422,8 @@ where
             }
             (
                 "--help" | "--version" | "--write" | "--force" | "--all" | "--compact"
-                | "--by-service" | "--quiet" | "--json" | "--check-quota" | "--estimate",
+                | "--by-service" | "--quiet" | "--stream" | "--json" | "--check-quota"
+                | "--estimate",
                 Some(_),
             ) => {
                 return Err(parse_err(
@@ -529,6 +546,11 @@ where
             ("--quiet", None) => {
                 quiet = true;
                 seen_opts.push((OPT_QUIET, flag));
+                i += 1;
+            }
+            ("--stream", None) => {
+                stream = true;
+                seen_opts.push((OPT_STREAM, flag));
                 i += 1;
             }
             ("--json", None) => {
@@ -747,11 +769,18 @@ where
         }
         Some("live") => {
             check_allowed_opts(&seen_opts, ALLOWED_LIVE, "live")?;
+            if stream && json {
+                return Err(parse_err(
+                    "'--stream' and '--json' cannot be used together",
+                    Some("live"),
+                ));
+            }
             Command::Live {
-                config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+                config_path,
                 interface,
                 interval_secs: interval.unwrap_or(DEFAULT_LIVE_INTERVAL_SECS),
                 duration_secs: duration,
+                stream,
                 json,
             }
         }
@@ -1267,20 +1296,50 @@ where
             interface,
             interval_secs,
             duration_secs,
+            stream,
             json,
         } => {
-            let cfg = match Config::load(&config_path) {
-                Ok(cfg) => cfg,
-                Err(e) => {
-                    write_config_error(&mut err, &e);
-                    return 1;
+            let (label, interfaces, timezone) = match interface {
+                Some(raw_iface) => {
+                    let (label, interfaces) = match parse_live_interfaces(&raw_iface) {
+                        Ok(parsed) => parsed,
+                        Err(e) => {
+                            let _ = writeln!(err, "error: {e}");
+                            return 1;
+                        }
+                    };
+                    let tz = match config_path {
+                        Some(path) => match Config::load(&path) {
+                            Ok(cfg) => cfg.timezone(),
+                            Err(e) => {
+                                write_config_error(&mut err, &e);
+                                return 1;
+                            }
+                        },
+                        None => Config::load(Path::new(DEFAULT_CONFIG_PATH))
+                            .ok()
+                            .map(|cfg| cfg.timezone())
+                            .or_else(|| {
+                                runtime
+                                    .env_probe()
+                                    .detect_timezone()
+                                    .and_then(|name| TimeZone::get(&name).ok())
+                            })
+                            .unwrap_or(TimeZone::UTC),
+                    };
+                    (label, interfaces, tz)
                 }
-            };
-            let iface = match resolve_interface(&cfg, interface.as_deref()) {
-                Ok(iface) => iface.to_string(),
-                Err(e) => {
-                    let _ = writeln!(err, "error: {e}");
-                    return 1;
+                None => {
+                    let path = config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
+                    let cfg = match Config::load(&path) {
+                        Ok(cfg) => cfg,
+                        Err(e) => {
+                            write_config_error(&mut err, &e);
+                            return 1;
+                        }
+                    };
+                    let primary = cfg.primary_interface().name.clone();
+                    (primary.clone(), vec![primary], cfg.timezone())
                 }
             };
             let mut sleeper = match runtime.live_sleeper() {
@@ -1290,12 +1349,16 @@ where
                     return 1;
                 }
             };
-            let source = runtime.counter_source(std::slice::from_ref(&iface));
+            let source = runtime.counter_source(&interfaces);
+            let interactive_tty = !json && !stream && runtime.stdout_is_terminal();
             let opts = LiveOptions {
-                interface: iface,
+                interface: label,
+                interfaces,
                 interval_secs,
                 duration_secs,
                 json,
+                interactive_tty,
+                timezone,
             };
             match run_live(
                 &opts,
@@ -1391,6 +1454,7 @@ mod tests {
         clock: MockClock,
         samples: Rc<RefCell<Vec<RawCounterSample>>>,
         live_steps: Rc<RefCell<VecDeque<MockLiveStep>>>,
+        stdout_tty: bool,
     }
 
     impl MockRuntime {
@@ -1406,7 +1470,13 @@ mod tests {
                 },
                 samples: Rc::new(RefCell::new(samples)),
                 live_steps: Rc::new(RefCell::new(VecDeque::new())),
+                stdout_tty: false,
             }
+        }
+
+        fn with_stdout_tty(mut self, stdout_tty: bool) -> Self {
+            self.stdout_tty = stdout_tty;
+            self
         }
 
         fn advance(&self, wall: &str, boot_secs: u64, samples: Vec<RawCounterSample>) {
@@ -1458,6 +1528,10 @@ mod tests {
                 samples: Rc::clone(&self.samples),
                 steps: Rc::clone(&self.live_steps),
             }))
+        }
+
+        fn stdout_is_terminal(&self) -> bool {
+            self.stdout_tty
         }
     }
 
@@ -1948,10 +2022,11 @@ mod tests {
         assert_eq!(
             parse_args(["live"]).unwrap(),
             Command::Live {
-                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                config_path: None,
                 interface: None,
                 interval_secs: DEFAULT_LIVE_INTERVAL_SECS,
                 duration_secs: None,
+                stream: false,
                 json: false,
             }
         );
@@ -1969,11 +2044,23 @@ mod tests {
             ])
             .unwrap(),
             Command::Live {
-                config_path: PathBuf::from("/tmp/live.toml"),
+                config_path: Some(PathBuf::from("/tmp/live.toml")),
                 interface: Some("wg0".to_string()),
                 interval_secs: 2,
                 duration_secs: Some(6),
+                stream: false,
                 json: true,
+            }
+        );
+        assert_eq!(
+            parse_args(["live", "-i", "eth0+wg0", "--stream"]).unwrap(),
+            Command::Live {
+                config_path: None,
+                interface: Some("eth0+wg0".to_string()),
+                interval_secs: DEFAULT_LIVE_INTERVAL_SECS,
+                duration_secs: None,
+                stream: true,
+                json: false,
             }
         );
     }
@@ -2045,6 +2132,8 @@ mod tests {
             vec!["live", "--interval="],
             vec!["live", "--duration", "0"],
             vec!["live", "--duration", "abc"],
+            vec!["live", "--stream", "--json"],
+            vec!["live", "--stream=1"],
             vec!["live", "--all"],
             vec!["live", "--compact"],
             vec!["live", "--quiet"],
@@ -3214,22 +3303,145 @@ mod tests {
         assert!(text.contains("reset: interface reappeared"));
         assert!(text.contains("wg0 summary (1 sample, 1.00s):"));
 
-        // 3. Unconfigured interface fails with exit code 1
+        // 3. Ad-hoc unconfigured interface works even when not listed in config.toml
+        let rt_adhoc = MockRuntime::new("2026-12-04T04:00:00Z", 3_000, vec![]);
+        rt_adhoc.push_live_step("2026-12-04T04:00:01Z", 3_001, vec![], false);
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert_eq!(
             run(
                 ["live", "-c", &cfg_str, "-i", "eth9", "--duration", "1"],
-                &rt,
+                &rt_adhoc,
                 &mut out,
                 &mut err
             ),
-            1
+            0
         );
-        assert!(out.is_empty());
-        assert!(String::from_utf8(err).unwrap().contains("not configured"));
+        assert!(err.is_empty());
+        let adhoc_text = String::from_utf8(out).unwrap();
+        assert!(adhoc_text.contains("waiting: interface 'eth9' is not present"));
+        assert!(adhoc_text.contains("eth9 summary (0 samples):\n  no valid samples collected"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_supports_configless_adhoc_single_merged_tty_stream_and_rejects_invalid_specs() {
+        // 1. Configless ad-hoc single interface in TTY mode vs --stream mode
+        let rt_tty = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            100,
+            vec![iface_sample("eth0", 1_000, 2_000)],
+        )
+        .with_stdout_tty(true);
+        rt_tty.push_live_step(
+            "2026-12-04T04:00:01Z",
+            101,
+            vec![iface_sample("eth0", 2_024, 4_048)],
+            false,
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "eth0", "--duration", "1"],
+                &rt_tty,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let tty_text = String::from_utf8(out).unwrap();
+        assert!(tty_text.contains("\r\x1b[2K  rx:"));
+        assert!(tty_text.contains("\n\neth0 summary (1 sample, 1.00s):"));
+
+        // Same TTY runtime with --stream forces timestamped lines without ANSI
+        let rt_stream = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            100,
+            vec![iface_sample("eth0", 1_000, 2_000)],
+        )
+        .with_stdout_tty(true);
+        rt_stream.push_live_step(
+            "2026-12-04T04:00:01Z",
+            101,
+            vec![iface_sample("eth0", 2_024, 4_048)],
+            false,
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "eth0", "--duration", "1", "--stream"],
+                &rt_stream,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let stream_text = String::from_utf8(out).unwrap();
+        assert!(!stream_text.contains('\x1b'));
+        assert!(stream_text.contains("2026-12-04 04:00:01  rx:"));
+
+        // 2. Configless ad-hoc merged interfaces eth0+wg0
+        let rt_merged = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            200,
+            vec![
+                iface_sample("eth0", 1_000, 2_000),
+                iface_sample("wg0", 500, 600),
+            ],
+        );
+        rt_merged.push_live_step(
+            "2026-12-04T04:00:01Z",
+            201,
+            vec![
+                iface_sample("eth0", 2_024, 3_024),
+                iface_sample("wg0", 2_548, 1_624),
+            ],
+            false,
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "eth0+wg0", "--duration", "1", "--json"],
+                &rt_merged,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let ndjson = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let sample_v: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(sample_v["interface"], "eth0+wg0");
+        assert_eq!(sample_v["rx_bytes"], 3_072);
+        assert_eq!(sample_v["tx_bytes"], 2_048);
+
+        // 3. Invalid -i specs and explicit missing -c fail with exit code 1
+        let missing_cfg = "/tmp/netledger-nonexistent-live-config-999999.toml";
+        for args in [
+            vec!["live", "-i", "eth0+"],
+            vec!["live", "-i", "eth0+eth0"],
+            vec!["live", "-i", "../eth0"],
+            vec!["live", "-c", missing_cfg, "-i", "eth0"],
+            vec!["live", "-c", missing_cfg],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(
+                run(args.clone(), &rt_merged, &mut out, &mut err),
+                1,
+                "expected exit 1 for {args:?}"
+            );
+            assert!(out.is_empty());
+            assert!(!err.is_empty());
+        }
     }
 
     #[test]
@@ -3643,6 +3855,7 @@ mod tests {
             (OPT_COMPACT, &["--compact"]),
             (OPT_BY_SERVICE, &["--by-service"]),
             (OPT_QUIET, &["--quiet"]),
+            (OPT_STREAM, &["--stream"]),
             (OPT_JSON, &["--json"]),
             (OPT_CHECK_QUOTA, &["--check-quota"]),
             (OPT_ESTIMATE, &["--estimate"]),
