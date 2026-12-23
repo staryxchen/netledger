@@ -342,8 +342,42 @@ mod tests {
 
         let report = run_check(&cfg_path, &probe);
         assert!(report.ok);
-        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        let warn = &report.warnings[0];
+        assert!(warn.contains("ProtectSystem=strict"), "{warn}");
+        assert!(
+            warn.contains(&format!("ReadWritePaths={}", data_dir.display())),
+            "{warn}"
+        );
+        if data_dir.starts_with("/tmp") || data_dir.starts_with("/var/tmp") {
+            assert!(warn.contains("PrivateTmp=yes"), "{warn}");
+        }
+
+        // Default data_dir (/var/lib/netledger) keeps zero warnings.
+        let default_cfg_path = dir.join("etc").join("default-config.toml");
+        let default_opts = InitOptions {
+            config_path: default_cfg_path.clone(),
+            write: true,
+            force: false,
+            interface: None,
+            timezone: None,
+            data_dir: None,
+        };
+        let default_outcome = run_init(&default_opts, &probe).unwrap();
+        assert!(default_outcome.wrote);
+        let default_report = run_check(&default_cfg_path, &probe);
+        assert!(default_report.ok);
+        assert!(
+            default_report.warnings.is_empty(),
+            "{:?}",
+            default_report.warnings
+        );
+        assert!(
+            default_report.errors.is_empty(),
+            "{:?}",
+            default_report.errors
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

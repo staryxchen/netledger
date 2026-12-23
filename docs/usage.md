@@ -71,7 +71,7 @@ netledger -c /path/to/config.toml check-config --json
 
 摘要部分会同时展示 `data_dir`、`timezone`、`interfaces` 和 `services`（开关状态与已配置 unit 列表）；配置了非默认 `[billing]` 时也会展示 `billing` 摘要。`--json` 输出中的 `summary.services` 包含 `enabled` 和 `units` 字段，非默认账单配置时附带 `summary.billing`，`schema_version` 保持为 1。
 
-网卡还没出现在 `/sys/class/net` 下，只记警告；如果 `/sys/class/net` 下探测到可用网卡，警告中会附带排序后的可用网卡列表。`general.data_dir` 写成相对路径时，会先按当前工作目录解析再检查可写性，同时发出警告，标出解析后的绝对路径并提醒 `netledger.service` 不会继承交互式 shell 的工作目录。`data_dir` 尚不存在，但最近的已存在上级目录可写、能够创建该目录，也只记警告。退出码仍是 0，状态行是 `status: OK (with warnings)`。
+网卡还没出现在 `/sys/class/net` 下，只记警告；如果 `/sys/class/net` 下探测到可用网卡，警告中会附带排序后的可用网卡列表。`general.data_dir` 写成相对路径时，会先按当前工作目录解析再检查可写性，同时发出警告，标出解析后的绝对路径并提醒 `netledger.service` 不会继承交互式 shell 的工作目录。`general.data_dir` 为 `/var/lib/netledger`（及其子目录）之外的绝对路径时，也会发出静态沙箱提醒：指出 `netledger.service` 默认启用 `ProtectSystem=strict`，需通过 `systemctl edit netledger.service` 配置 `ReadWritePaths=<data_dir>` drop-in；若路径位于 `/home`、`/root` 下，会额外提示 `ProtectHome=yes` 会屏蔽宿主机家目录；若路径位于 `/tmp`、`/var/tmp` 下，会额外提示 `PrivateTmp=yes` 会提供隔离临时目录，导致统计数据无法与宿主机共享或持久化（该检查不解析宿主机 systemd 单元或 drop-in，也不调用 `systemctl`）。`data_dir` 尚不存在，但最近的已存在上级目录可写、能够创建该目录，也只记警告。以 `root`（`euid=0`）运行 `check-config` 时，同样会发出警告，说明 `data_dir` 写权限仅按 `root` 身份检查而未验证 `User=netledger`，并提示使用 `su -s /bin/sh netledger -c '/usr/local/bin/netledger check-config'` 复验。上述情况退出码仍是 0，状态行是 `status: OK (with warnings)`。
 
 `services.enabled = true` 时再做几项只读检查，不会加载 BPF，也不调用 `open_by_handle_at` 或 `systemctl`。检查内容包括：
 - `services.units` 是否为空（为空时发出警告）；

@@ -3,14 +3,14 @@ use std::ffi::CString;
 use std::fmt::Write as _;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use jiff::tz::TimeZone;
 use serde::Serialize;
 
 use crate::cgroup::{self, CGROUP_MOUNT, CgroupTree};
 use crate::collect::{self, CgroupLayout, FsCgroupTree};
-use crate::config::Config;
+use crate::config::{Config, DEFAULT_DATA_DIR};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
@@ -26,6 +26,7 @@ unsafe extern "C" {
         mode: std::ffi::c_int,
         flags: std::ffi::c_int,
     ) -> std::ffi::c_int;
+    fn geteuid() -> std::ffi::c_uint;
 }
 
 fn check_effective_dir_writable(path: &Path) -> Result<(), String> {
@@ -116,6 +117,11 @@ pub trait EnvProbe {
     fn detect_timezone(&self) -> Option<String> {
         None
     }
+
+    /// Effective UID of the current process. Defaults to `None` for minimal test probes.
+    fn effective_uid(&self) -> Option<u32> {
+        None
+    }
 }
 
 #[derive(Debug, Default)]
@@ -158,6 +164,11 @@ impl EnvProbe for LinuxEnvProbe {
 
     fn detect_timezone(&self) -> Option<String> {
         detect_timezone_from_paths(Path::new("/etc/localtime"), Path::new("/etc/timezone"))
+    }
+
+    fn effective_uid(&self) -> Option<u32> {
+        // SAFETY: `geteuid` has no preconditions and always succeeds on Linux.
+        Some(unsafe { geteuid() })
     }
 }
 
@@ -646,6 +657,15 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
                 ));
             }
         }
+    } else if let Some(warning) = systemd_data_dir_sandbox_warning(&cfg.general.data_dir) {
+        warnings.push(warning);
+    }
+
+    if probe.effective_uid() == Some(0) {
+        warnings.push(
+            "running as root (euid=0); data_dir write permissions were checked as root, not as netledger.service's User=netledger; re-verify with: su -s /bin/sh netledger -c '/usr/local/bin/netledger check-config'"
+                .to_string(),
+        );
     }
 
     match probe.check_data_dir(&cfg.general.data_dir) {
@@ -702,6 +722,50 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
 const CAP_NET_ADMIN_BIT: u32 = 12;
 const CAP_PERFMON_BIT: u32 = 38;
 const CAP_BPF_BIT: u32 = 39;
+
+fn normalize_lexical_absolute_path(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normalized.parent().is_some() {
+                    normalized.pop();
+                }
+            }
+            Component::Normal(segment) => normalized.push(segment),
+        }
+    }
+    normalized
+}
+
+fn systemd_data_dir_sandbox_warning(data_dir: &Path) -> Option<String> {
+    if !data_dir.is_absolute() {
+        return None;
+    }
+    let normalized = normalize_lexical_absolute_path(data_dir);
+    let default_dir = Path::new(DEFAULT_DATA_DIR);
+    if normalized.starts_with(default_dir) {
+        return None;
+    }
+
+    let path_display = normalized.display();
+    if normalized.starts_with("/home") || normalized.starts_with("/root") {
+        Some(format!(
+            "data_dir '{path_display}' is outside netledger.service's default StateDirectory ({DEFAULT_DATA_DIR}); ProtectSystem=strict only allows writes to {DEFAULT_DATA_DIR} by default, and ProtectHome=yes hides host home directories (/home, /root) — add a drop-in via `systemctl edit netledger.service` with `ReadWritePaths={path_display}` (and override ProtectHome=no or move data_dir outside /home and /root)"
+        ))
+    } else if normalized.starts_with("/tmp") || normalized.starts_with("/var/tmp") {
+        Some(format!(
+            "data_dir '{path_display}' is outside netledger.service's default StateDirectory ({DEFAULT_DATA_DIR}); ProtectSystem=strict only allows writes to {DEFAULT_DATA_DIR} by default, and PrivateTmp=yes mounts an isolated temporary directory so data cannot be shared with the host or persisted — add a drop-in via `systemctl edit netledger.service` with `ReadWritePaths={path_display}` (and move data_dir to a persistent path or override PrivateTmp=no)"
+        ))
+    } else {
+        Some(format!(
+            "data_dir '{path_display}' is outside netledger.service's default StateDirectory ({DEFAULT_DATA_DIR}); ProtectSystem=strict only allows writes to {DEFAULT_DATA_DIR} by default — add a drop-in via `systemctl edit netledger.service` with `ReadWritePaths={path_display}`"
+        ))
+    }
+}
 
 const REQUIRED_CAPABILITIES: [(&str, u32); 3] = [
     ("CAP_BPF", CAP_BPF_BIT),
@@ -2042,6 +2106,235 @@ eth1\t00000000\t0100A8C0\t0003\t0\t0\t10
                 bad_report.errors.iter().any(|e| e.contains(needle)),
                 "expected '{needle}' in {:?}",
                 bad_report.errors
+            );
+        }
+    }
+
+    struct UidMockProbe {
+        uid: Option<u32>,
+    }
+
+    impl EnvProbe for UidMockProbe {
+        fn proc_net_dev_readable(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn interface_exists(&self, name: &str) -> bool {
+            name == "eth0"
+        }
+        fn check_data_dir(&self, _path: &Path) -> DataDirStatus {
+            DataDirStatus::Writable
+        }
+        fn effective_uid(&self) -> Option<u32> {
+            self.uid
+        }
+    }
+
+    #[test]
+    fn warns_when_running_as_root_with_netledger_user_reverify_command() {
+        let path = write_temp_config(
+            "root-uid",
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        );
+        let probe = UidMockProbe { uid: Some(0) };
+        let report = run_check(&path, &probe);
+        let _ = fs::remove_file(&path);
+
+        assert!(report.ok);
+        assert!(report.errors.is_empty());
+        assert!(report.notes.is_empty());
+        assert_eq!(report.warnings.len(), 1);
+        let warn = &report.warnings[0];
+        assert!(warn.contains("root"), "{warn}");
+        assert!(warn.contains("User=netledger"), "{warn}");
+        assert!(
+            warn.contains("su -s /bin/sh netledger -c '/usr/local/bin/netledger check-config'"),
+            "{warn}"
+        );
+        let text = report.render_text();
+        assert!(text.contains("status: OK (with warnings)\n"), "{text}");
+    }
+
+    #[test]
+    fn default_data_dir_and_subdirs_have_no_sandbox_or_root_warnings_for_non_root() {
+        let probe = UidMockProbe { uid: Some(1000) };
+        for (name, data_dir) in [
+            ("default-exact", "/var/lib/netledger"),
+            ("default-trailing", "/var/lib/netledger/"),
+            ("default-subdir", "/var/lib/netledger/sub"),
+            ("default-curdir", "/var/lib/./netledger/"),
+            ("default-dotdot", "/var/lib/netledger/../netledger/nested"),
+        ] {
+            let path = write_temp_config(
+                name,
+                &format!(
+                    r#"
+                    [general]
+                    data_dir = "{data_dir}"
+                    timezone = "UTC"
+
+                    [[interfaces]]
+                    name = "eth0"
+                    "#
+                ),
+            );
+            let report = run_check(&path, &probe);
+            let _ = fs::remove_file(&path);
+
+            assert!(report.ok, "case {name}");
+            assert!(report.errors.is_empty(), "case {name}: {:?}", report.errors);
+            assert!(
+                report.warnings.is_empty(),
+                "case {name}: {:?}",
+                report.warnings
+            );
+            assert!(report.notes.is_empty(), "case {name}: {:?}", report.notes);
+            assert!(report.render_text().contains("status: OK\n"), "case {name}");
+        }
+    }
+
+    #[test]
+    fn warns_for_non_default_absolute_data_dir_systemd_sandbox_rules() {
+        let probe = UidMockProbe { uid: Some(1000) };
+
+        // 1. /srv/netledger -> ProtectSystem=strict only
+        let srv_path = write_temp_config(
+            "sandbox-srv",
+            r#"
+            [general]
+            data_dir = "/srv/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        );
+        let srv_report = run_check(&srv_path, &probe);
+        let _ = fs::remove_file(&srv_path);
+        assert!(srv_report.ok);
+        assert!(srv_report.errors.is_empty());
+        assert_eq!(srv_report.warnings.len(), 1);
+        let srv_warn = &srv_report.warnings[0];
+        assert!(srv_warn.contains("ProtectSystem=strict"), "{srv_warn}");
+        assert!(
+            srv_warn.contains("systemctl edit netledger.service"),
+            "{srv_warn}"
+        );
+        assert!(
+            srv_warn.contains("ReadWritePaths=/srv/netledger"),
+            "{srv_warn}"
+        );
+        assert!(!srv_warn.contains("ProtectHome=yes"), "{srv_warn}");
+        assert!(!srv_warn.contains("PrivateTmp=yes"), "{srv_warn}");
+        assert!(
+            srv_report
+                .render_text()
+                .contains("status: OK (with warnings)\n")
+        );
+
+        // 2. /home/ops/netledger and /root/netledger -> ProtectSystem=strict + ProtectHome=yes
+        for (name, data_dir) in [
+            ("sandbox-home", "/home/ops/netledger"),
+            ("sandbox-root-home", "/root/netledger"),
+        ] {
+            let path = write_temp_config(
+                name,
+                &format!(
+                    r#"
+                    [general]
+                    data_dir = "{data_dir}"
+                    timezone = "UTC"
+
+                    [[interfaces]]
+                    name = "eth0"
+                    "#
+                ),
+            );
+            let report = run_check(&path, &probe);
+            let _ = fs::remove_file(&path);
+            assert!(report.ok, "case {name}");
+            assert!(report.errors.is_empty(), "case {name}");
+            assert_eq!(report.warnings.len(), 1, "case {name}");
+            let warn = &report.warnings[0];
+            assert!(warn.contains("ProtectSystem=strict"), "{warn}");
+            assert!(warn.contains("ProtectHome=yes"), "{warn}");
+            assert!(
+                warn.contains(&format!("ReadWritePaths={data_dir}")),
+                "{warn}"
+            );
+            assert!(!warn.contains("PrivateTmp=yes"), "{warn}");
+        }
+
+        // 3. /tmp/netledger and /var/tmp/netledger -> ProtectSystem=strict + PrivateTmp=yes
+        for (name, data_dir) in [
+            ("sandbox-tmp", "/tmp/netledger"),
+            ("sandbox-var-tmp", "/var/tmp/netledger"),
+        ] {
+            let path = write_temp_config(
+                name,
+                &format!(
+                    r#"
+                    [general]
+                    data_dir = "{data_dir}"
+                    timezone = "UTC"
+
+                    [[interfaces]]
+                    name = "eth0"
+                    "#
+                ),
+            );
+            let report = run_check(&path, &probe);
+            let _ = fs::remove_file(&path);
+            assert!(report.ok, "case {name}");
+            assert!(report.errors.is_empty(), "case {name}");
+            assert_eq!(report.warnings.len(), 1, "case {name}");
+            let warn = &report.warnings[0];
+            assert!(warn.contains("ProtectSystem=strict"), "{warn}");
+            assert!(warn.contains("PrivateTmp=yes"), "{warn}");
+            assert!(
+                warn.contains(&format!("ReadWritePaths={data_dir}")),
+                "{warn}"
+            );
+            assert!(!warn.contains("ProtectHome=yes"), "{warn}");
+        }
+
+        // 4. Lexical edge cases: sibling prefix and escaping via `..`
+        for (name, data_dir, expected_rw_path) in [
+            (
+                "sandbox-sibling",
+                "/var/lib/netledger2",
+                "/var/lib/netledger2",
+            ),
+            ("sandbox-escape", "/var/lib/netledger/..", "/var/lib"),
+        ] {
+            let path = write_temp_config(
+                name,
+                &format!(
+                    r#"
+                    [general]
+                    data_dir = "{data_dir}"
+                    timezone = "UTC"
+
+                    [[interfaces]]
+                    name = "eth0"
+                    "#
+                ),
+            );
+            let report = run_check(&path, &probe);
+            let _ = fs::remove_file(&path);
+            assert!(report.ok, "case {name}");
+            assert_eq!(report.warnings.len(), 1, "case {name}");
+            let warn = &report.warnings[0];
+            assert!(warn.contains("ProtectSystem=strict"), "{warn}");
+            assert!(
+                warn.contains(&format!("ReadWritePaths={expected_rw_path}")),
+                "{warn}"
             );
         }
     }
