@@ -3,7 +3,6 @@
 //! Polls kernel interface counters directly via [`CounterSource`] and [`Clock`]
 //! without acquiring `netledger.lock` or touching ledger files.
 
-use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write};
 use std::time::{Duration, Instant};
@@ -13,7 +12,7 @@ use jiff::tz::TimeZone;
 use serde::Serialize;
 
 use crate::clock::{Clock, ClockSnapshot};
-use crate::config::validate_interface_name;
+use crate::config::{split_merged_interfaces, validate_interface_name};
 use crate::sampler::{CounterDelta, compute_u64_delta};
 use crate::signal_fd::{
     POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, SIGINT, SIGTERM, SignalFdHandle, poll_fds,
@@ -59,20 +58,10 @@ pub fn parse_live_interfaces(raw: &str) -> Result<(String, Vec<String>), LiveErr
         return Ok((raw.to_string(), vec![raw.to_string()]));
     }
 
-    let mut interfaces = Vec::new();
-    let mut seen = BTreeSet::new();
-    for part in raw.split('+') {
-        if part.is_empty() {
-            return Err(LiveError::new(format!(
-                "invalid merged interface query '{raw}': empty interface name"
-            )));
-        }
+    let parts = split_merged_interfaces(raw).map_err(LiveError::new)?;
+    let mut interfaces = Vec::with_capacity(parts.len());
+    for part in parts {
         validate_interface_name(part).map_err(|err| LiveError::new(err.to_string()))?;
-        if !seen.insert(part) {
-            return Err(LiveError::new(format!(
-                "duplicate interface '{part}' in '{raw}'"
-            )));
-        }
         interfaces.push(part.to_string());
     }
 

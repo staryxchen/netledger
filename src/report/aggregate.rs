@@ -367,6 +367,17 @@ impl InterfaceSelection<'_> {
     }
 }
 
+fn find_configured_interface<'a>(config: &'a Config, name: &str) -> Result<&'a str, ReportError> {
+    if let Some(iface) = config.interfaces.iter().find(|iface| iface.name == name) {
+        return Ok(iface.name.as_str());
+    }
+    let configured: Vec<&str> = config.interfaces.iter().map(|i| i.name.as_str()).collect();
+    Err(ReportError::new(format!(
+        "interface '{name}' is not configured (configured: {})",
+        configured.join(", ")
+    )))
+}
+
 fn resolve_interfaces<'a>(
     config: &'a Config,
     requested: Option<&str>,
@@ -379,6 +390,14 @@ fn resolve_interfaces<'a>(
         });
     };
 
+    if !raw.contains('+') {
+        let name = find_configured_interface(config, raw)?;
+        return Ok(InterfaceSelection {
+            label: name.to_string(),
+            interfaces: vec![name],
+        });
+    }
+
     if let Some(iface) = config.interfaces.iter().find(|iface| iface.name == raw) {
         return Ok(InterfaceSelection {
             label: iface.name.clone(),
@@ -386,35 +405,10 @@ fn resolve_interfaces<'a>(
         });
     }
 
-    if !raw.contains('+') {
-        let configured: Vec<&str> = config.interfaces.iter().map(|i| i.name.as_str()).collect();
-        return Err(ReportError::new(format!(
-            "interface '{raw}' is not configured (configured: {})",
-            configured.join(", ")
-        )));
-    }
-
-    let mut resolved = Vec::new();
-    let mut seen = BTreeSet::new();
-    for part in raw.split('+') {
-        if part.is_empty() {
-            return Err(ReportError::new(format!(
-                "invalid merged interface query '{raw}': empty interface name"
-            )));
-        }
-        let Some(iface) = config.interfaces.iter().find(|iface| iface.name == part) else {
-            let configured: Vec<&str> = config.interfaces.iter().map(|i| i.name.as_str()).collect();
-            return Err(ReportError::new(format!(
-                "interface '{part}' is not configured (configured: {})",
-                configured.join(", ")
-            )));
-        };
-        if !seen.insert(iface.name.as_str()) {
-            return Err(ReportError::new(format!(
-                "duplicate interface '{part}' in '{raw}'"
-            )));
-        }
-        resolved.push(iface.name.as_str());
+    let parts = crate::config::split_merged_interfaces(raw).map_err(ReportError::new)?;
+    let mut resolved = Vec::with_capacity(parts.len());
+    for part in parts {
+        resolved.push(find_configured_interface(config, part)?);
     }
 
     Ok(InterfaceSelection {

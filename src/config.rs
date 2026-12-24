@@ -356,6 +356,23 @@ pub(crate) fn validate_interface_name(name: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+pub(crate) fn split_merged_interfaces(raw: &str) -> Result<Vec<&str>, String> {
+    let mut parts = Vec::new();
+    let mut seen = HashSet::new();
+    for part in raw.split('+') {
+        if part.is_empty() {
+            return Err(format!(
+                "invalid merged interface query '{raw}': empty interface name"
+            ));
+        }
+        if !seen.insert(part) {
+            return Err(format!("duplicate interface '{part}' in '{raw}'"));
+        }
+        parts.push(part);
+    }
+    Ok(parts)
+}
+
 fn validate_service_unit(unit: &str) -> Result<(), ConfigError> {
     crate::cgroup::validate_unit_name(unit)
         .map_err(|err| ConfigError::Validation(format!("{err} in services.units")))
@@ -925,5 +942,34 @@ mod tests {
         );
         assert!(!dir_rendered.contains("-c <PATH>"), "{dir_rendered}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splits_merged_interfaces_and_rejects_empty_or_duplicate_segments() {
+        assert_eq!(split_merged_interfaces("eth0").unwrap(), vec!["eth0"]);
+        assert_eq!(
+            split_merged_interfaces("eth0+wg0").unwrap(),
+            vec!["eth0", "wg0"]
+        );
+        assert_eq!(
+            split_merged_interfaces("wg0+eth0+docker0").unwrap(),
+            vec!["wg0", "eth0", "docker0"]
+        );
+
+        for empty_case in ["", "+", "+eth0", "eth0+", "eth0++wg0"] {
+            assert_eq!(
+                split_merged_interfaces(empty_case).unwrap_err(),
+                format!("invalid merged interface query '{empty_case}': empty interface name")
+            );
+        }
+
+        assert_eq!(
+            split_merged_interfaces("eth0+eth0").unwrap_err(),
+            "duplicate interface 'eth0' in 'eth0+eth0'"
+        );
+        assert_eq!(
+            split_merged_interfaces("eth0+wg0+eth0").unwrap_err(),
+            "duplicate interface 'eth0' in 'eth0+wg0+eth0'"
+        );
     }
 }
