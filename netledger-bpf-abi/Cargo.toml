@@ -2,6 +2,7 @@
 name = "netledger-bpf-abi"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.85"
 publish = false
 license = "MIT"
 description = "Shared bounds for the netledger service BPF program"

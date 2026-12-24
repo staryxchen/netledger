@@ -8,7 +8,7 @@ license = "MIT"
 repository = "https://github.com/staryxchen/netledger"
 
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [".", "netledger-bpf-abi"]
 
 [features]
