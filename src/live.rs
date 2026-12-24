@@ -288,33 +288,24 @@ pub struct LiveTracker {
 
 impl LiveTracker {
     pub fn new(interface: String) -> Self {
-        let member = MemberTracker {
-            name: interface.clone(),
-            baseline: None,
-        };
-        Self {
-            interface,
-            members: vec![member],
-            last_boot_time_ns: None,
-            samples: 0,
-            elapsed_secs: 0.0,
-            rx: RateAccumulator::default(),
-            tx: RateAccumulator::default(),
-            total: RateAccumulator::default(),
-        }
+        Self::new_multi(interface.clone(), vec![interface])
     }
 
     pub fn new_multi(label: String, interfaces: Vec<String>) -> Self {
-        if interfaces.is_empty() {
-            return Self::new(label);
-        }
-        let members = interfaces
-            .into_iter()
-            .map(|name| MemberTracker {
-                name,
+        let members = if interfaces.is_empty() {
+            vec![MemberTracker {
+                name: label.clone(),
                 baseline: None,
-            })
-            .collect();
+            }]
+        } else {
+            interfaces
+                .into_iter()
+                .map(|name| MemberTracker {
+                    name,
+                    baseline: None,
+                })
+                .collect()
+        };
         Self {
             interface: label,
             members,
@@ -352,7 +343,12 @@ impl LiveTracker {
             return None;
         }
         let missing: Vec<&str> = self.members.iter().map(|m| m.name.as_str()).collect();
-        Some(self.waiting_record(snap.wall_time, 0.0, format_missing_note(&missing)))
+        Some(self.status_record(
+            snap.wall_time,
+            0.0,
+            LiveSampleStatus::Waiting,
+            format_missing_note(&missing),
+        ))
     }
 
     /// Processes one polling tick and returns the resulting sample record.
@@ -439,13 +435,19 @@ impl LiveTracker {
         if !reset_notes.is_empty() {
             let note = combine_partial_notes(&missing_names, &reset_notes)
                 .unwrap_or_else(|| "counter baseline re-established".to_string());
-            return self.reset_record(snap.wall_time, tick_elapsed_secs, note);
+            return self.status_record(
+                snap.wall_time,
+                tick_elapsed_secs,
+                LiveSampleStatus::Reset,
+                note,
+            );
         }
 
         let missing_refs: Vec<&str> = missing_names.iter().map(String::as_str).collect();
-        self.waiting_record(
+        self.status_record(
             snap.wall_time,
             tick_elapsed_secs,
+            LiveSampleStatus::Waiting,
             format_missing_note(&missing_refs),
         )
     }
@@ -464,11 +466,12 @@ impl LiveTracker {
         }
     }
 
-    fn waiting_record(
+    fn status_record(
         &self,
         wall_time: Timestamp,
         interval_secs: f64,
-        reason: impl Into<String>,
+        status: LiveSampleStatus,
+        note: impl Into<String>,
     ) -> LiveSampleRecord {
         LiveSampleRecord {
             schema_version: LIVE_SCHEMA_VERSION,
@@ -476,37 +479,14 @@ impl LiveTracker {
             timestamp: wall_time.to_string(),
             interface: self.interface.clone(),
             interval_secs,
-            status: LiveSampleStatus::Waiting,
+            status,
             rx_bytes: 0,
             tx_bytes: 0,
             total_bytes: 0,
             rx_bytes_per_sec: 0.0,
             tx_bytes_per_sec: 0.0,
             total_bytes_per_sec: 0.0,
-            note: Some(reason.into()),
-        }
-    }
-
-    fn reset_record(
-        &self,
-        wall_time: Timestamp,
-        interval_secs: f64,
-        reason: impl Into<String>,
-    ) -> LiveSampleRecord {
-        LiveSampleRecord {
-            schema_version: LIVE_SCHEMA_VERSION,
-            kind: "sample",
-            timestamp: wall_time.to_string(),
-            interface: self.interface.clone(),
-            interval_secs,
-            status: LiveSampleStatus::Reset,
-            rx_bytes: 0,
-            tx_bytes: 0,
-            total_bytes: 0,
-            rx_bytes_per_sec: 0.0,
-            tx_bytes_per_sec: 0.0,
-            total_bytes_per_sec: 0.0,
-            note: Some(reason.into()),
+            note: Some(note.into()),
         }
     }
 }
@@ -749,6 +729,30 @@ fn write_and_flush<W: Write>(out: &mut W, text: &str) -> Result<bool, LiveError>
     Ok(true)
 }
 
+fn emit_live_record<W: Write>(
+    out: &mut W,
+    record: &LiveSampleRecord,
+    options: &LiveOptions,
+    interactive_tty: bool,
+    wrote_tty_line: &mut bool,
+) -> Result<bool, LiveError> {
+    let line = if options.json {
+        let mut json =
+            serde_json::to_string(record).expect("LiveSampleRecord serialization never fails");
+        json.push('\n');
+        json
+    } else {
+        render_sample_output(record, interactive_tty, &options.timezone)
+    };
+    if !write_and_flush(out, &line)? {
+        return Ok(false);
+    }
+    if interactive_tty {
+        *wrote_tty_line = true;
+    }
+    Ok(true)
+}
+
 /// Runs the live throughput monitor until `--duration` elapses or a shutdown signal arrives.
 pub fn run_live<W: Write>(
     options: &LiveOptions,
@@ -789,19 +793,8 @@ pub fn run_live<W: Write>(
     }
 
     if let Some(waiting) = tracker.initial_waiting_record(&initial_snap) {
-        let line = if options.json {
-            let mut json = serde_json::to_string(&waiting)
-                .expect("LiveSampleRecord serialization never fails");
-            json.push('\n');
-            json
-        } else {
-            render_sample_output(&waiting, interactive_tty, &options.timezone)
-        };
-        if !write_and_flush(out, &line)? {
+        if !emit_live_record(out, &waiting, options, interactive_tty, &mut wrote_tty_line)? {
             return Ok(tracker.summary(last_wall_time));
-        }
-        if interactive_tty {
-            wrote_tty_line = true;
         }
     }
 
@@ -839,19 +832,8 @@ pub fn run_live<W: Write>(
 
         let fallback_secs = step_ns as f64 / 1_000_000_000.0;
         let record = tracker.observe(&snap, &raw, fallback_secs);
-        let line = if options.json {
-            let mut json =
-                serde_json::to_string(&record).expect("LiveSampleRecord serialization never fails");
-            json.push('\n');
-            json
-        } else {
-            render_sample_output(&record, interactive_tty, &options.timezone)
-        };
-        if !write_and_flush(out, &line)? {
+        if !emit_live_record(out, &record, options, interactive_tty, &mut wrote_tty_line)? {
             return Ok(tracker.summary(last_wall_time));
-        }
-        if interactive_tty {
-            wrote_tty_line = true;
         }
 
         if let Some(rem) = remaining_ns.as_mut() {
@@ -1507,6 +1489,71 @@ mod tests {
                 "expected '{bad}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn tracker_new_multi_empty_interfaces_falls_back_to_label() {
+        let mut tracker = LiveTracker::new_multi("eth0".to_string(), Vec::new());
+        let t0 = snap("2026-12-04T04:00:00Z", 100);
+        tracker.seed(&t0, &[]);
+        assert!(!tracker.has_baseline());
+        let waiting = tracker.initial_waiting_record(&t0).unwrap();
+        assert_eq!(waiting.status, LiveSampleStatus::Waiting);
+        assert_eq!(waiting.interface, "eth0");
+        assert_eq!(
+            waiting.note.as_deref(),
+            Some("interface 'eth0' is not present")
+        );
+
+        tracker.seed(&t0, &[sample("eth0", 1_000, 2_000, 2)]);
+        assert!(tracker.has_baseline());
+        let r1 = tracker.observe(
+            &snap("2026-12-04T04:00:01Z", 101),
+            &[sample("eth0", 2_024, 4_048, 2)],
+            1.0,
+        );
+        assert_eq!(r1.status, LiveSampleStatus::Ok);
+        assert_eq!(r1.interface, "eth0");
+        assert_eq!(r1.rx_bytes, 1_024);
+        assert_eq!(r1.tx_bytes, 2_048);
+    }
+
+    #[test]
+    fn emit_live_record_broken_pipe_preserves_tty_flag() {
+        struct BrokenPipeWriter;
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let tracker = LiveTracker::new("eth0".to_string());
+        let waiting = tracker
+            .initial_waiting_record(&snap("2026-12-04T04:00:00Z", 100))
+            .unwrap();
+        let opts = LiveOptions {
+            interface: "eth0".to_string(),
+            interfaces: vec!["eth0".to_string()],
+            interval_secs: 1,
+            duration_secs: None,
+            json: false,
+            interactive_tty: true,
+            timezone: TimeZone::UTC,
+        };
+        let mut wrote_tty_line = false;
+        let cont = emit_live_record(
+            &mut BrokenPipeWriter,
+            &waiting,
+            &opts,
+            true,
+            &mut wrote_tty_line,
+        )
+        .unwrap();
+        assert!(!cont);
+        assert!(!wrote_tty_line);
     }
 
     #[test]
