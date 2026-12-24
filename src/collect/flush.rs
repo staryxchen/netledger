@@ -9,8 +9,7 @@ use super::step::{
     apply_slot_totals, health_path, plan, should_flush, write_health,
 };
 use crate::cgroup::{
-    CgroupRollup, CgroupTree, ResolveOptions, Truncation, UnitSlot, rollup_units,
-    rollup_units_with_options,
+    CgroupRollup, CgroupTree, ResolveOptions, Truncation, UnitSlot, rollup_units_with_options,
 };
 use crate::clock::Clock;
 use crate::config::Config;
@@ -203,14 +202,22 @@ pub(super) fn flush_best_effort(
     };
     flush_with(
         env,
-        &FsCgroupTree,
         link,
         tracked,
         pending_zero_slots,
         health,
         wake,
-        RollupInput::Prepared(&prepared),
+        &prepared,
     )
+}
+
+#[cfg(test)]
+fn load_test_rollup(config: &Config, tree: &dyn CgroupTree, link: &dyn SlotOps) -> ServiceRollup {
+    if link.is_live() {
+        load_service_rollup_with_cache(config, tree, &mut CgroupScanCache::default(), true)
+    } else {
+        ServiceRollup::Off
+    }
 }
 
 #[cfg(test)]
@@ -223,15 +230,15 @@ fn flush_best_effort_with(
     health: &mut HealthState,
     wake: CollectWake,
 ) -> Result<(), CollectError> {
+    let prepared = load_test_rollup(env.config, tree, link);
     flush_with(
         env,
-        tree,
         link,
         tracked,
         pending_zero_slots,
         health,
         wake,
-        RollupInput::Resolve,
+        &prepared,
     )
 }
 
@@ -239,14 +246,6 @@ pub(super) enum ServiceRollup {
     Off,
     Ready(CgroupRollup),
     Failed(CollectError),
-}
-
-pub(super) enum RollupInput<'a> {
-    /// Walk the cgroup tree while observing. Used when no rollup was prepared.
-    #[cfg_attr(not(test), allow(dead_code))]
-    Resolve,
-    /// Use a rollup already loaded for this iteration. `Off` does not walk.
-    Prepared(&'a ServiceRollup),
 }
 
 pub(super) fn load_service_rollup_with_cache(
@@ -294,16 +293,6 @@ pub(super) fn load_service_rollup_with_cache(
     }
 }
 
-fn service_rollup(config: &Config, tree: &dyn CgroupTree) -> Result<CgroupRollup, CollectError> {
-    let units = config
-        .services
-        .units
-        .iter()
-        .map(String::as_str)
-        .collect::<Vec<_>>();
-    Ok(rollup_units(tree, &units)?)
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FlushErrorPolicy {
     BestEffort,
@@ -314,21 +303,18 @@ fn is_fatal_startup_sampler_error(err: &SamplerError) -> bool {
     matches!(err, SamplerError::Ledger(_) | SamplerError::State(_))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn flush_with(
     env: &FlushEnv<'_>,
-    tree: &dyn CgroupTree,
     link: &mut dyn SlotOps,
     tracked: &mut Vec<Tracked>,
     pending_zero_slots: &mut BTreeSet<u32>,
     health: &mut HealthState,
     wake: CollectWake,
-    rollup: RollupInput<'_>,
+    rollup: &ServiceRollup,
 ) -> Result<(), CollectError> {
     let mut stderr = io::stderr();
     flush_with_stderr_and_policy(
         env,
-        tree,
         link,
         tracked,
         pending_zero_slots,
@@ -340,21 +326,18 @@ pub(super) fn flush_with(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn flush_startup_with(
     env: &FlushEnv<'_>,
-    tree: &dyn CgroupTree,
     link: &mut dyn SlotOps,
     tracked: &mut Vec<Tracked>,
     pending_zero_slots: &mut BTreeSet<u32>,
     health: &mut HealthState,
     wake: CollectWake,
-    rollup: RollupInput<'_>,
+    rollup: &ServiceRollup,
 ) -> Result<(), CollectError> {
     let mut stderr = io::stderr();
     flush_with_stderr_and_policy(
         env,
-        tree,
         link,
         tracked,
         pending_zero_slots,
@@ -370,18 +353,16 @@ pub(super) fn flush_startup_with(
 #[allow(clippy::too_many_arguments)]
 fn flush_with_stderr(
     env: &FlushEnv<'_>,
-    tree: &dyn CgroupTree,
     link: &mut dyn SlotOps,
     tracked: &mut Vec<Tracked>,
     pending_zero_slots: &mut BTreeSet<u32>,
     health: &mut HealthState,
     wake: CollectWake,
-    rollup: RollupInput<'_>,
+    rollup: &ServiceRollup,
     stderr: &mut dyn Write,
 ) -> Result<(), CollectError> {
     flush_with_stderr_and_policy(
         env,
-        tree,
         link,
         tracked,
         pending_zero_slots,
@@ -396,29 +377,18 @@ fn flush_with_stderr(
 #[allow(clippy::too_many_arguments)]
 fn flush_with_stderr_and_policy(
     env: &FlushEnv<'_>,
-    tree: &dyn CgroupTree,
     link: &mut dyn SlotOps,
     tracked: &mut Vec<Tracked>,
     pending_zero_slots: &mut BTreeSet<u32>,
     health: &mut HealthState,
     wake: CollectWake,
-    rollup: RollupInput<'_>,
+    rollup: &ServiceRollup,
     policy: FlushErrorPolicy,
     stderr: &mut dyn Write,
 ) -> Result<(), CollectError> {
     let (mut snapshot, nic_only, rollup_error) = match rollup {
-        RollupInput::Resolve => {
-            match observe_with(env.config, tree, link, tracked, pending_zero_slots) {
-                Ok(snapshot) => (snapshot, false, None),
-                Err(err) => (
-                    ObservedSnapshot::empty(),
-                    true,
-                    Some(format!("cgroup rollup failed: {err}")),
-                ),
-            }
-        }
-        RollupInput::Prepared(ServiceRollup::Off) => (ObservedSnapshot::empty(), false, None),
-        RollupInput::Prepared(ServiceRollup::Ready(rollup)) => {
+        ServiceRollup::Off => (ObservedSnapshot::empty(), false, None),
+        ServiceRollup::Ready(rollup) => {
             if !link.is_live() {
                 (ObservedSnapshot::empty(), false, None)
             } else {
@@ -429,7 +399,7 @@ fn flush_with_stderr_and_policy(
                 )
             }
         }
-        RollupInput::Prepared(ServiceRollup::Failed(err)) => {
+        ServiceRollup::Failed(err) => {
             let nic_only = env.config.services.enabled && link.is_live();
             let rollup_error = nic_only.then(|| format!("cgroup rollup failed: {err}"));
             (ObservedSnapshot::empty(), nic_only, rollup_error)
@@ -938,20 +908,6 @@ fn admit_recovered_tracked(
             });
         }
     }
-}
-
-fn observe_with(
-    config: &Config,
-    tree: &dyn CgroupTree,
-    link: &dyn SlotOps,
-    tracked: &[Tracked],
-    pending_zero_slots: &BTreeSet<u32>,
-) -> Result<ObservedSnapshot, CollectError> {
-    if !config.services.enabled || !link.is_live() {
-        return Ok(ObservedSnapshot::empty());
-    }
-    let rollup = service_rollup(config, tree)?;
-    Ok(snapshot_from_rollup(&rollup, tracked, pending_zero_slots))
 }
 
 pub(super) fn snapshot_from_rollup(
@@ -2476,15 +2432,15 @@ mod tests {
         // Tick 1: both truncation and CGROUP_MAP_CAP overflow enter CollectHealth.reason and emit
         // exactly one edge-triggered stderr warning line.
         let mut log = Vec::new();
+        let crowded_rollup = load_test_rollup(&cfg, &crowded, &ops);
         flush_with_stderr(
             &env,
-            &crowded,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &crowded_rollup,
             &mut log,
         )
         .unwrap();
@@ -2513,15 +2469,15 @@ mod tests {
         let meta_first = fs::metadata(&path).unwrap();
         clock.set("2026-12-04T00:01:00Z", 1_060);
         let mut log2 = Vec::new();
+        let crowded_rollup_2 = load_test_rollup(&cfg, &crowded, &ops);
         flush_with_stderr(
             &env,
-            &crowded,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &crowded_rollup_2,
             &mut log2,
         )
         .unwrap();
@@ -2544,15 +2500,15 @@ mod tests {
         }
         clock.set("2026-12-04T00:02:00Z", 1_120);
         let mut log3 = Vec::new();
+        let normal_rollup = load_test_rollup(&cfg, &normal, &ops);
         flush_with_stderr(
             &env,
-            &normal,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &normal_rollup,
             &mut log3,
         )
         .unwrap();
@@ -2595,15 +2551,15 @@ mod tests {
 
         // Baseline clean tick.
         let mut log = Vec::new();
+        let rollup = load_test_rollup(&cfg, &tree, &ops);
         flush_with_stderr(
             &env,
-            &tree,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &rollup,
             &mut log,
         )
         .unwrap();
@@ -2616,13 +2572,12 @@ mod tests {
         log.clear();
         flush_with_stderr(
             &env,
-            &tree,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&failed_rollup),
+            &failed_rollup,
             &mut log,
         )
         .unwrap();
@@ -2640,13 +2595,12 @@ mod tests {
         log.clear();
         flush_with_stderr(
             &env,
-            &tree,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&failed_rollup),
+            &failed_rollup,
             &mut log,
         )
         .unwrap();
@@ -2658,15 +2612,15 @@ mod tests {
 
         clock.set("2026-12-04T00:03:00Z", 1_180);
         log.clear();
+        let rollup = load_test_rollup(&cfg, &tree, &ops);
         flush_with_stderr(
             &env,
-            &tree,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &rollup,
             &mut log,
         )
         .unwrap();
@@ -2682,15 +2636,15 @@ mod tests {
         ops.fail_sums = true;
         clock.set("2026-12-04T00:04:00Z", 1_240);
         log.clear();
+        let rollup = load_test_rollup(&cfg, &tree, &ops);
         flush_with_stderr(
             &env,
-            &tree,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &rollup,
             &mut log,
         )
         .unwrap();
@@ -2706,15 +2660,15 @@ mod tests {
         ops.fail_sums = false;
         clock.set("2026-12-04T00:05:00Z", 1_300);
         log.clear();
+        let rollup = load_test_rollup(&cfg, &tree, &ops);
         flush_with_stderr(
             &env,
-            &tree,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &rollup,
             &mut log,
         )
         .unwrap();
@@ -2724,15 +2678,15 @@ mod tests {
         // 3. quiesce_reset_slots (remove_stale_ids + wait_rcu_grace_period) errors degrade & recover.
         ops.fail_remove = true;
         clock.set("2026-12-04T00:06:00Z", 1_360);
+        let rollup = load_test_rollup(&cfg, &tree, &ops);
         flush_with_stderr(
             &env,
-            &tree,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &rollup,
             &mut log,
         )
         .unwrap();
@@ -2751,15 +2705,15 @@ mod tests {
             .insert("system.slice/edge-proxy.service", 11)
             .unwrap();
         clock.set("2026-12-04T00:07:00Z", 1_420);
+        let restarted_rollup = load_test_rollup(&cfg, &restarted, &ops);
         flush_with_stderr(
             &env,
-            &restarted,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &restarted_rollup,
             &mut log,
         )
         .unwrap();
@@ -2775,15 +2729,15 @@ mod tests {
         ops.fail_rcu = false;
         ops.fail_zero = true;
         clock.set("2026-12-04T00:08:00Z", 1_480);
+        let restarted_rollup = load_test_rollup(&cfg, &restarted, &ops);
         flush_with_stderr(
             &env,
-            &restarted,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &restarted_rollup,
             &mut log,
         )
         .unwrap();
@@ -2798,15 +2752,15 @@ mod tests {
         ops.fail_zero = false;
         ops.fail_insert = true;
         clock.set("2026-12-04T00:09:00Z", 1_540);
+        let restarted_rollup = load_test_rollup(&cfg, &restarted, &ops);
         flush_with_stderr(
             &env,
-            &restarted,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &restarted_rollup,
             &mut log,
         )
         .unwrap();
@@ -2821,15 +2775,15 @@ mod tests {
         ops.fail_insert = false;
         clock.set("2026-12-04T00:10:00Z", 1_600);
         log.clear();
+        let restarted_rollup = load_test_rollup(&cfg, &restarted, &ops);
         flush_with_stderr(
             &env,
-            &restarted,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Resolve,
+            &restarted_rollup,
             &mut log,
         )
         .unwrap();
@@ -2986,13 +2940,12 @@ mod tests {
         assert_eq!(rollup.search_limited, vec!["app.service".to_string()]);
         flush_with_stderr(
             &env,
-            &crowded,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&full),
+            &full,
             &mut log,
         )
         .unwrap();
@@ -3029,13 +2982,12 @@ mod tests {
         clock.set("2026-12-04T00:00:05Z", 1_005);
         flush_with_stderr(
             &env,
-            &counting,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Rescan,
-            RollupInput::Prepared(&fast),
+            &fast,
             &mut log,
         )
         .unwrap();
@@ -3060,13 +3012,12 @@ mod tests {
         assert!(recovered_rollup.search_limited.is_empty());
         flush_with_stderr(
             &env,
-            &crowded,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Rescan,
-            RollupInput::Prepared(&recovered),
+            &recovered,
             &mut log,
         )
         .unwrap();
@@ -3116,13 +3067,12 @@ mod tests {
         assert!(counting.child_names_calls() > 200);
         flush_with_stderr(
             &env,
-            &counting,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&startup),
+            &startup,
             &mut log,
         )
         .unwrap();
@@ -3159,13 +3109,12 @@ mod tests {
         assert_eq!(counting_restarted.child_names_calls(), 1);
         flush_with_stderr(
             &env,
-            &counting_restarted,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Rescan,
-            RollupInput::Prepared(&restart_rollup),
+            &restart_rollup,
             &mut log,
         )
         .unwrap();
@@ -3189,13 +3138,12 @@ mod tests {
         assert_eq!(counting_stopped.child_names_calls(), 0);
         flush_with_stderr(
             &env,
-            &counting_stopped,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Rescan,
-            RollupInput::Prepared(&stop_rollup),
+            &stop_rollup,
             &mut log,
         )
         .unwrap();
@@ -3259,7 +3207,6 @@ mod tests {
         let cfg = disabled_config(&dir);
         let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
         let store = LedgerStore::new(&dir);
-        let tree = crate::cgroup::MemoryCgroupTree::default();
         let mut link = Link::empty();
         let mut tracked = Vec::new();
         let mut pending = BTreeSet::new();
@@ -3281,13 +3228,12 @@ mod tests {
         };
         flush_with_stderr_and_policy(
             &start_env,
-            &tree,
             &mut link,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&ServiceRollup::Off),
+            &ServiceRollup::Off,
             FlushErrorPolicy::FailFastOnFatal,
             &mut log,
         )
@@ -3320,13 +3266,12 @@ mod tests {
         };
         flush_with_stderr(
             &tick_env,
-            &tree,
             &mut link,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&ServiceRollup::Off),
+            &ServiceRollup::Off,
             &mut log,
         )
         .unwrap();
@@ -3371,13 +3316,12 @@ mod tests {
         };
         flush_with_stderr_and_policy(
             &start_env,
-            &tree,
             &mut link,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&startup),
+            &startup,
             FlushErrorPolicy::FailFastOnFatal,
             &mut log,
         )
@@ -3403,13 +3347,12 @@ mod tests {
         };
         flush_with_stderr(
             &tick_env,
-            &tree,
             &mut link,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&startup),
+            &startup,
             &mut log,
         )
         .unwrap();
@@ -3425,7 +3368,6 @@ mod tests {
 
     #[test]
     fn startup_baseline_fails_fast_on_fatal_ledger_and_state_errors_while_steady_state_tolerates() {
-        let tree = crate::cgroup::MemoryCgroupTree::default();
         let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
         let nic_src = SliceSource(vec![nic("eth0", 1_000, 2_000)]);
 
@@ -3453,13 +3395,12 @@ mod tests {
         let mut log = Vec::new();
         let err = flush_with_stderr_and_policy(
             &env,
-            &tree,
             &mut link,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&ServiceRollup::Off),
+            &ServiceRollup::Off,
             FlushErrorPolicy::FailFastOnFatal,
             &mut log,
         )
@@ -3470,13 +3411,12 @@ mod tests {
         // Steady-state BestEffort flush logs and stays alive on the same error.
         flush_with_stderr(
             &env,
-            &tree,
             &mut link,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&ServiceRollup::Off),
+            &ServiceRollup::Off,
             &mut log,
         )
         .unwrap();
@@ -3503,13 +3443,12 @@ mod tests {
         let mut log = Vec::new();
         let err = flush_with_stderr_and_policy(
             &env,
-            &tree,
             &mut link,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&ServiceRollup::Off),
+            &ServiceRollup::Off,
             FlushErrorPolicy::FailFastOnFatal,
             &mut log,
         )
@@ -3534,13 +3473,12 @@ mod tests {
         let mut log = Vec::new();
         let err = flush_with_stderr_and_policy(
             &env,
-            &tree,
             &mut link,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&ServiceRollup::Off),
+            &ServiceRollup::Off,
             FlushErrorPolicy::FailFastOnFatal,
             &mut log,
         )
@@ -3571,13 +3509,12 @@ mod tests {
         let mut log = Vec::new();
         let err = flush_with_stderr_and_policy(
             &env,
-            &tree,
             &mut link,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&ServiceRollup::Off),
+            &ServiceRollup::Off,
             FlushErrorPolicy::FailFastOnFatal,
             &mut log,
         )
@@ -3588,7 +3525,6 @@ mod tests {
 
     #[test]
     fn startup_baseline_tolerates_source_error_and_missing_interface() {
-        let tree = crate::cgroup::MemoryCgroupTree::default();
         let clock = TestClock::new("2026-12-04T00:00:00Z", 1_000);
 
         // 1. Transient SamplerError::Source logs error and returns Ok(()) so daemon stays resident.
@@ -3614,13 +3550,12 @@ mod tests {
         let mut log = Vec::new();
         flush_with_stderr_and_policy(
             &env,
-            &tree,
             &mut link,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&ServiceRollup::Off),
+            &ServiceRollup::Off,
             FlushErrorPolicy::FailFastOnFatal,
             &mut log,
         )
@@ -3647,13 +3582,12 @@ mod tests {
         let mut log = Vec::new();
         flush_with_stderr_and_policy(
             &env,
-            &tree,
             &mut link,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&ServiceRollup::Off),
+            &ServiceRollup::Off,
             FlushErrorPolicy::FailFastOnFatal,
             &mut log,
         )

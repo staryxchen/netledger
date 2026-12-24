@@ -696,8 +696,7 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     use super::super::flush::{
-        FlushEnv, HealthState, RollupInput, ServiceRollup, SlotOps, flush_with,
-        snapshot_from_rollup,
+        FlushEnv, HealthState, ServiceRollup, SlotOps, flush_with, snapshot_from_rollup,
     };
     use super::super::step::{BpfHealth, CollectError, CollectHealth, CollectWake};
     use super::super::test_util::{SliceSource, TestClock, enabled_config, nic};
@@ -1039,25 +1038,23 @@ mod tests {
         let mut pending = BTreeSet::new();
         flush_with(
             &env,
-            &counting,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&off),
+            &off,
         )
         .unwrap();
         clock.set("2026-12-04T00:01:00Z", 1_060);
         flush_with(
             &env,
-            &counting,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&failed),
+            &failed,
         )
         .unwrap();
         assert_eq!(
@@ -1069,13 +1066,12 @@ mod tests {
         clock.set("2026-12-04T00:02:00Z", 1_120);
         flush_with(
             &env,
-            &counting,
             &mut ops,
             &mut tracked,
             &mut pending,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&ready),
+            &ready,
         )
         .unwrap();
         assert_eq!(calls.get(), walked, "a prepared rollup is not walked again");
