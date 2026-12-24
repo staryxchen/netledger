@@ -34,9 +34,8 @@ use driver::{
     CgroupWatch, Link, Opened, SignalFd, SignalKind, open_enabled, read_ifindex, sync_watches,
 };
 use flush::{
-    CgroupScanCache, FlushEnv, HealthState, RollupInput, SlotOps, flush_best_effort,
-    flush_startup_with, flush_with, format_degraded_log, fresh_health,
-    load_service_rollup_with_cache,
+    CgroupScanCache, FlushEnv, HealthState, SlotOps, flush_best_effort, flush_startup_with,
+    flush_with, format_degraded_log, fresh_health, load_service_rollup_with_cache,
 };
 
 fn format_inotify_fallback_log(err: &dyn std::fmt::Display) -> String {
@@ -277,13 +276,12 @@ pub fn run(
         };
         flush_startup_with(
             &env,
-            &FsCgroupTree,
             &mut link,
             &mut tracked,
             &mut pending_zero_slots,
             &mut health,
             CollectWake::Tick,
-            RollupInput::Prepared(&startup),
+            &startup,
         )?;
     }
 
@@ -422,13 +420,12 @@ pub fn run(
                         };
                         flush_with(
                             &env,
-                            &FsCgroupTree,
                             &mut link,
                             &mut tracked,
                             &mut pending_zero_slots,
                             &mut health,
                             CollectWake::Tick,
-                            RollupInput::Prepared(&prepared),
+                            &prepared,
                         )?;
                     }
 
@@ -483,13 +480,12 @@ pub fn run(
                     };
                     flush_with(
                         &env,
-                        &FsCgroupTree,
                         &mut link,
                         &mut tracked,
                         &mut pending_zero_slots,
                         &mut health,
                         CollectWake::Tick,
-                        RollupInput::Prepared(&prepared),
+                        &prepared,
                     )?;
                     link.shutdown();
                     tracked.clear();
@@ -551,13 +547,12 @@ pub fn run(
         };
         flush_with(
             &env,
-            &FsCgroupTree,
             &mut link,
             &mut tracked,
             &mut pending_zero_slots,
             &mut health,
             wake,
-            RollupInput::Prepared(&prepared),
+            &prepared,
         )?;
         let done = Instant::now();
         if tick_due {

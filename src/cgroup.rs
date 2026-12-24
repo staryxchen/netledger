@@ -475,7 +475,11 @@ pub(crate) struct ResolveOptions<'a> {
 /// children. When two configured units both see an id, the unit whose directory is deeper owns it.
 ///
 /// Queued and visited nodes stay within [`MAX_RESOLVE_NODES`]. Ids past the cap are counted.
-pub fn rollup_units(tree: &dyn CgroupTree, units: &[&str]) -> Result<CgroupRollup, CgroupError> {
+#[cfg(test)]
+pub(crate) fn rollup_units(
+    tree: &dyn CgroupTree,
+    units: &[&str],
+) -> Result<CgroupRollup, CgroupError> {
     let empty_hints = BTreeMap::new();
     rollup_units_with_options(
         tree,
