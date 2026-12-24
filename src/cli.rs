@@ -15,10 +15,10 @@ use crate::live::{
     MAX_LIVE_INTERVAL_SECS, parse_live_interfaces, run_live,
 };
 use crate::report::{
-    AlertMode, AllStatusReport, DEFAULT_HISTORY_DAYS, HistoryGranularity, HistoryQuery,
-    MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, ReportError, StatusReport, build_alert,
-    build_all_history_with_query, build_all_status, build_history_with_query, build_status,
-    format_local_minute,
+    AlertMode, AllHistoryReport, AllStatusReport, DEFAULT_HISTORY_DAYS, HistoryGranularity,
+    HistoryQuery, HistoryReport, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, ReportError, StatusReport,
+    build_alert, build_all_history_with_query, build_all_status, build_history_with_query,
+    build_status, format_local_minute,
 };
 use crate::sampler::sample_once;
 use crate::source::{CounterSource, EntityKey, ProcNetDevSource};
@@ -911,11 +911,74 @@ impl StatusOutput for AllStatusReport {
     }
 }
 
-fn write_status_result<R: StatusOutput, W: Write, E: Write>(
+fn write_status_result<R, W, E, F>(
     result: Result<R, ReportError>,
     tz: &TimeZone,
     json: bool,
     compact: bool,
+    out: &mut W,
+    err: &mut E,
+    resolve_exit_code: F,
+) -> u8
+where
+    R: StatusOutput,
+    W: Write,
+    E: Write,
+    F: FnOnce(&R) -> Result<u8, &'static str>,
+{
+    match result {
+        Ok(report) => {
+            let code = match resolve_exit_code(&report) {
+                Ok(code) => code,
+                Err(msg) => {
+                    let _ = writeln!(err, "error: {msg}");
+                    return 1;
+                }
+            };
+            if json {
+                let _ = writeln!(out, "{}", report.render_json());
+            } else if compact {
+                let _ = out.write_all(report.render_compact().as_bytes());
+            } else {
+                let _ = out.write_all(report.render_table(tz).as_bytes());
+            }
+            code
+        }
+        Err(e) => {
+            let _ = writeln!(err, "error: {e}");
+            1
+        }
+    }
+}
+
+trait HistoryOutput {
+    fn render_json(&self) -> String;
+    fn render_table(&self) -> String;
+}
+
+impl HistoryOutput for HistoryReport {
+    fn render_json(&self) -> String {
+        HistoryReport::render_json(self)
+    }
+
+    fn render_table(&self) -> String {
+        HistoryReport::render_table(self)
+    }
+}
+
+impl HistoryOutput for AllHistoryReport {
+    fn render_json(&self) -> String {
+        AllHistoryReport::render_json(self)
+    }
+
+    fn render_table(&self) -> String {
+        AllHistoryReport::render_table(self)
+    }
+}
+
+fn write_history_result<R: HistoryOutput, W: Write, E: Write>(
+    result: Result<R, ReportError>,
+    json: bool,
     out: &mut W,
     err: &mut E,
 ) -> u8 {
@@ -923,10 +986,8 @@ fn write_status_result<R: StatusOutput, W: Write, E: Write>(
         Ok(report) => {
             if json {
                 let _ = writeln!(out, "{}", report.render_json());
-            } else if compact {
-                let _ = out.write_all(report.render_compact().as_bytes());
             } else {
-                let _ = out.write_all(report.render_table(tz).as_bytes());
+                let _ = out.write_all(report.render_table().as_bytes());
             }
             0
         }
@@ -1143,38 +1204,28 @@ where
                     compact,
                     &mut out,
                     &mut err,
+                    |_| Ok(0),
                 )
             } else {
-                match build_status(&cfg, interface.as_deref(), snap.wall_time, &store) {
-                    Ok(report) => {
-                        let code = if check_quota {
-                            match &report.quota {
-                                Some(quota) => quota.state.exit_code(),
-                                None => {
-                                    let _ = writeln!(
-                                        err,
-                                        "error: billing.monthly_quota_gib is not configured"
-                                    );
-                                    return 1;
-                                }
-                            }
+                write_status_result(
+                    build_status(&cfg, interface.as_deref(), snap.wall_time, &store),
+                    &tz,
+                    json,
+                    compact,
+                    &mut out,
+                    &mut err,
+                    |report| {
+                        if check_quota {
+                            report
+                                .quota
+                                .as_ref()
+                                .map(|quota| quota.state.exit_code())
+                                .ok_or("billing.monthly_quota_gib is not configured")
                         } else {
-                            0
-                        };
-                        if json {
-                            let _ = writeln!(out, "{}", report.render_json());
-                        } else if compact {
-                            let _ = out.write_all(report.render_compact().as_bytes());
-                        } else {
-                            let _ = out.write_all(report.render_table(&tz).as_bytes());
+                            Ok(0)
                         }
-                        code
-                    }
-                    Err(e) => {
-                        let _ = writeln!(err, "error: {e}");
-                        1
-                    }
-                }
+                    },
+                )
             }
         }
         Command::Alert {
@@ -1255,41 +1306,25 @@ where
                 by_service,
             };
             if all {
-                match build_all_history_with_query(&cfg, query, snap.wall_time, &store) {
-                    Ok(report) => {
-                        if json {
-                            let _ = writeln!(out, "{}", report.render_json());
-                        } else {
-                            let _ = out.write_all(report.render_table().as_bytes());
-                        }
-                        0
-                    }
-                    Err(e) => {
-                        let _ = writeln!(err, "error: {e}");
-                        1
-                    }
-                }
+                write_history_result(
+                    build_all_history_with_query(&cfg, query, snap.wall_time, &store),
+                    json,
+                    &mut out,
+                    &mut err,
+                )
             } else {
-                match build_history_with_query(
-                    &cfg,
-                    interface.as_deref(),
-                    query,
-                    snap.wall_time,
-                    &store,
-                ) {
-                    Ok(report) => {
-                        if json {
-                            let _ = writeln!(out, "{}", report.render_json());
-                        } else {
-                            let _ = out.write_all(report.render_table().as_bytes());
-                        }
-                        0
-                    }
-                    Err(e) => {
-                        let _ = writeln!(err, "error: {e}");
-                        1
-                    }
-                }
+                write_history_result(
+                    build_history_with_query(
+                        &cfg,
+                        interface.as_deref(),
+                        query,
+                        snap.wall_time,
+                        &store,
+                    ),
+                    json,
+                    &mut out,
+                    &mut err,
+                )
             }
         }
         Command::Live {
@@ -4071,13 +4106,14 @@ mod tests {
         assert_eq!(code, 1);
         assert!(err.contains("monthly_quota_gib"), "{err}");
 
-        let (code, _, err) = run_cli(&[
+        let (code, out, err) = run_cli(&[
             "status",
             "-c",
             no_quota_cfg_path.to_str().unwrap(),
             "--check-quota",
         ]);
         assert_eq!(code, 1);
+        assert!(out.is_empty(), "{out}");
         assert!(err.contains("monthly_quota_gib"), "{err}");
 
         // 7. Invalid CLI combinations -> exit 2
@@ -4092,5 +4128,40 @@ mod tests {
         assert!(out.contains("netledger alert"), "{out}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_status_result_skips_stdout_when_exit_code_check_fails() {
+        struct DummyStatus;
+        impl StatusOutput for DummyStatus {
+            fn render_json(&self) -> String {
+                "{}".to_string()
+            }
+            fn render_compact(&self) -> String {
+                "compact\n".to_string()
+            }
+            fn render_table(&self, _tz: &TimeZone) -> String {
+                "table\n".to_string()
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = write_status_result(
+            Ok(DummyStatus),
+            &TimeZone::UTC,
+            true,
+            false,
+            &mut out,
+            &mut err,
+            |_| Err("billing.monthly_quota_gib is not configured"),
+        );
+
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "error: billing.monthly_quota_gib is not configured\n"
+        );
     }
 }
