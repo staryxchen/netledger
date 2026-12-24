@@ -367,27 +367,6 @@ impl InterfaceSelection<'_> {
     }
 }
 
-pub fn resolve_interface<'a>(
-    config: &'a Config,
-    requested: Option<&str>,
-) -> Result<&'a str, ReportError> {
-    match requested {
-        None => Ok(&config.primary_interface().name),
-        Some(name) => {
-            if let Some(iface) = config.interfaces.iter().find(|iface| iface.name == name) {
-                Ok(iface.name.as_str())
-            } else {
-                let configured: Vec<&str> =
-                    config.interfaces.iter().map(|i| i.name.as_str()).collect();
-                Err(ReportError::new(format!(
-                    "interface '{name}' is not configured (configured: {})",
-                    configured.join(", ")
-                )))
-            }
-        }
-    }
-}
-
 fn resolve_interfaces<'a>(
     config: &'a Config,
     requested: Option<&str>,

@@ -355,7 +355,8 @@ fn parse_err(message: impl Into<String>, subcommand: Option<&str>) -> ParseError
     }
 }
 
-pub fn parse_args<I, S>(args: I) -> Result<Command, String>
+#[cfg(test)]
+fn parse_args<I, S>(args: I) -> Result<Command, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
