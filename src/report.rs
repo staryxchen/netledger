@@ -15,7 +15,6 @@ pub use aggregate::{
     MonthStatus, QuotaLevel, QuotaStatus, REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS,
     ServiceStatusRow, SignedByteCount, StatusReport, UnattributedStatus, build_alert,
     build_all_history_with_query, build_all_status, build_history_with_query, build_status,
-    resolve_interface,
 };
 pub use format::{format_local_minute, format_stale_age};
 

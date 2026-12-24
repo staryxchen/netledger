@@ -656,10 +656,6 @@ pub fn render_sample_line(record: &LiveSampleRecord) -> String {
     }
 }
 
-pub fn render_sample_text(record: &LiveSampleRecord) -> String {
-    format!("{}\n", render_sample_line(record))
-}
-
 pub fn render_sample_output(
     record: &LiveSampleRecord,
     interactive_tty: bool,
