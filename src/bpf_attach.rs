@@ -313,69 +313,56 @@ fn ensure_clsact(ifindex: u32) -> Result<bool, String> {
     }
 }
 
-fn attach_clsact(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, String> {
-    let _ = tc::qdisc_detach_program(ifindex, TcAttachType::Egress.into(), "netledger_egress");
-    let program = ebpf.program_mut("netledger_egress").ok_or_else(|| {
-        format_attach_message(
-            AttachStage::ClsactEgressAttach,
-            "missing netledger_egress program",
-        )
-    })?;
-    let program: &mut SchedClassifier =
-        program
-            .try_into()
-            .map_err(|err: aya::programs::ProgramError| {
-                format_attach_error(AttachStage::ClsactEgressAttach, &err)
-            })?;
+fn attach_egress(
+    ebpf: &mut Ebpf,
+    ifindex: u32,
+    stage: AttachStage,
+    attach: TcAttach,
+) -> Result<SchedClassifierLink, String> {
+    let program = ebpf
+        .program_mut("netledger_egress")
+        .ok_or_else(|| format_attach_message(stage, "missing netledger_egress program"))?;
+    let program: &mut SchedClassifier = program
+        .try_into()
+        .map_err(|err: aya::programs::ProgramError| format_attach_error(stage, &err))?;
     program
         .load()
-        .map_err(|err| format_attach_error(AttachStage::ClsactEgressAttach, &err))?;
+        .map_err(|err| format_attach_error(stage, &err))?;
     let id = program
-        .attach(
-            ifindex,
-            TcAttach::Netlink {
-                parent: TcAttachType::Egress.into(),
-                options: NlOptions {
-                    priority: CLS_PRIORITY,
-                    handle: TcHandle::new(0, 1),
-                    classid: None,
-                },
-            },
-        )
-        .map_err(|err| format_attach_error(AttachStage::ClsactEgressAttach, &err))?;
+        .attach(ifindex, attach)
+        .map_err(|err| format_attach_error(stage, &err))?;
     program
         .take_link(id)
-        .map_err(|err| format_attach_error(AttachStage::ClsactEgressAttach, &err))
+        .map_err(|err| format_attach_error(stage, &err))
+}
+
+fn attach_clsact(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, String> {
+    let _ = tc::qdisc_detach_program(ifindex, TcAttachType::Egress.into(), "netledger_egress");
+    attach_egress(
+        ebpf,
+        ifindex,
+        AttachStage::ClsactEgressAttach,
+        TcAttach::Netlink {
+            parent: TcAttachType::Egress.into(),
+            options: NlOptions {
+                priority: CLS_PRIORITY,
+                handle: TcHandle::new(0, 1),
+                classid: None,
+            },
+        },
+    )
 }
 
 fn attach_tcx(ebpf: &mut Ebpf, ifindex: u32) -> Result<SchedClassifierLink, String> {
-    let program = ebpf.program_mut("netledger_egress").ok_or_else(|| {
-        format_attach_message(
-            AttachStage::TcxEgressAttach,
-            "missing netledger_egress program",
-        )
-    })?;
-    let program: &mut SchedClassifier =
-        program
-            .try_into()
-            .map_err(|err: aya::programs::ProgramError| {
-                format_attach_error(AttachStage::TcxEgressAttach, &err)
-            })?;
-    program
-        .load()
-        .map_err(|err| format_attach_error(AttachStage::TcxEgressAttach, &err))?;
-    let id = program
-        .attach(
-            ifindex,
-            TcAttach::Tcx {
-                attach_type: TcAttachType::Egress,
-                order: LinkOrder::default(),
-            },
-        )
-        .map_err(|err| format_attach_error(AttachStage::TcxEgressAttach, &err))?;
-    program
-        .take_link(id)
-        .map_err(|err| format_attach_error(AttachStage::TcxEgressAttach, &err))
+    attach_egress(
+        ebpf,
+        ifindex,
+        AttachStage::TcxEgressAttach,
+        TcAttach::Tcx {
+            attach_type: TcAttachType::Egress,
+            order: LinkOrder::default(),
+        },
+    )
 }
 
 #[cfg(test)]
