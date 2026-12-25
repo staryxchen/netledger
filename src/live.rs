@@ -197,6 +197,10 @@ pub struct DirectionSummary {
     pub total_bytes: u64,
 }
 
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LiveSummaryRecord {
     pub schema_version: u32,
@@ -205,6 +209,8 @@ pub struct LiveSummaryRecord {
     pub timestamp: String,
     pub interface: String,
     pub samples: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub partial_samples: u64,
     pub elapsed_secs: f64,
     pub rx: DirectionSummary,
     pub tx: DirectionSummary,
@@ -269,6 +275,7 @@ pub struct LiveTracker {
     members: Vec<MemberTracker>,
     last_boot_time_ns: Option<u64>,
     samples: u64,
+    partial_samples: u64,
     elapsed_secs: f64,
     rx: RateAccumulator,
     tx: RateAccumulator,
@@ -300,6 +307,7 @@ impl LiveTracker {
             members,
             last_boot_time_ns: None,
             samples: 0,
+            partial_samples: 0,
             elapsed_secs: 0.0,
             rx: RateAccumulator::default(),
             tx: RateAccumulator::default(),
@@ -326,12 +334,17 @@ impl LiveTracker {
         self.members.iter().any(|member| member.baseline.is_some())
     }
 
-    /// Returns an immediate `waiting` status record when no target interface was present at `seed`.
+    /// Returns an immediate `waiting` status record when any target interface was missing at `seed`.
     pub fn initial_waiting_record(&self, snap: &ClockSnapshot) -> Option<LiveSampleRecord> {
-        if self.has_baseline() {
+        let missing: Vec<&str> = self
+            .members
+            .iter()
+            .filter(|m| m.baseline.is_none())
+            .map(|m| m.name.as_str())
+            .collect();
+        if missing.is_empty() {
             return None;
         }
-        let missing: Vec<&str> = self.members.iter().map(|m| m.name.as_str()).collect();
         Some(self.status_record(
             snap.wall_time,
             0.0,
@@ -404,6 +417,9 @@ impl LiveTracker {
             self.total.record(total_bytes, total_rate);
 
             let note = combine_partial_notes(&missing_names, &reset_notes);
+            if note.is_some() {
+                self.partial_samples = self.partial_samples.saturating_add(1);
+            }
             return LiveSampleRecord {
                 schema_version: LIVE_SCHEMA_VERSION,
                 kind: "sample",
@@ -448,6 +464,7 @@ impl LiveTracker {
             timestamp: timestamp.to_string(),
             interface: self.interface.clone(),
             samples: self.samples,
+            partial_samples: self.partial_samples,
             elapsed_secs: self.elapsed_secs,
             rx: self.rx.finish(self.elapsed_secs),
             tx: self.tx.finish(self.elapsed_secs),
@@ -604,13 +621,19 @@ fn format_local_second(rfc3339: &str, tz: &TimeZone) -> String {
 
 pub fn render_sample_line(record: &LiveSampleRecord) -> String {
     match record.status {
-        LiveSampleStatus::Ok => format!(
-            "  rx: {:>width$}  |  tx: {:>width$}  |  total: {:>width$}",
-            format_rate_per_sec(record.rx_bytes_per_sec),
-            format_rate_per_sec(record.tx_bytes_per_sec),
-            format_rate_per_sec(record.total_bytes_per_sec),
-            width = MIN_RATE_COL_WIDTH,
-        ),
+        LiveSampleStatus::Ok => {
+            let mut line = format!(
+                "  rx: {:>width$}  |  tx: {:>width$}  |  total: {:>width$}",
+                format_rate_per_sec(record.rx_bytes_per_sec),
+                format_rate_per_sec(record.tx_bytes_per_sec),
+                format_rate_per_sec(record.total_bytes_per_sec),
+                width = MIN_RATE_COL_WIDTH,
+            );
+            if let Some(note) = record.note.as_deref().filter(|s| !s.is_empty()) {
+                let _ = write!(line, "  [partial: {note}]");
+            }
+            line
+        }
         LiveSampleStatus::Waiting => format!(
             "  waiting: {}",
             record.note.as_deref().unwrap_or("interface is not present")
@@ -699,6 +722,13 @@ pub fn render_summary_text(summary: &LiveSummaryRecord) -> String {
             out,
             "  {:<8} {:>col_width$} / {:>col_width$} / {:>col_width$}",
             label, rx, tx, total
+        );
+    }
+    if summary.partial_samples > 0 {
+        let _ = writeln!(
+            out,
+            "  note: {} of {} {} had partial interface data",
+            summary.partial_samples, summary.samples, sample_word
         );
     }
     out
@@ -1539,6 +1569,362 @@ mod tests {
         .unwrap();
         assert!(!cont);
         assert!(!wrote_tty_line);
+    }
+
+    #[test]
+    fn run_live_partial_startup_missing_emits_waiting_before_sleep_and_clean_early_summary() {
+        struct RecordingSleeper {
+            observed_out_before_sleep: Rc<RefCell<usize>>,
+            out_buf: Rc<RefCell<Vec<u8>>>,
+        }
+        impl LiveSleeper for RecordingSleeper {
+            fn sleep_or_signal(&mut self, _duration: Duration) -> Result<bool, String> {
+                *self.observed_out_before_sleep.borrow_mut() = self.out_buf.borrow().len();
+                Ok(true)
+            }
+        }
+        struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+        impl Write for SharedWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let clock_snap = Rc::new(RefCell::new(snap("2026-12-04T04:00:00Z", 100)));
+        // eth0 is present at seed, wg99 is missing (e.g. typo or down tunnel).
+        let samples = Rc::new(RefCell::new(vec![sample("eth0", 1_000, 2_000, 2)]));
+        let clock = ScriptedClock {
+            snap: Rc::clone(&clock_snap),
+        };
+        let source = ScriptedSource {
+            samples: Rc::clone(&samples),
+        };
+
+        let out_buf = Rc::new(RefCell::new(Vec::new()));
+        let observed = Rc::new(RefCell::new(0usize));
+        let mut sleeper = RecordingSleeper {
+            observed_out_before_sleep: Rc::clone(&observed),
+            out_buf: Rc::clone(&out_buf),
+        };
+        let mut writer = SharedWriter(Rc::clone(&out_buf));
+
+        let opts = LiveOptions {
+            interface: "eth0+wg99".to_string(),
+            interfaces: vec!["eth0".to_string(), "wg99".to_string()],
+            interval_secs: 60,
+            duration_secs: None,
+            json: false,
+            interactive_tty: false,
+            timezone: TimeZone::UTC,
+        };
+
+        let summary = run_live(&opts, &source, &clock, &mut sleeper, &mut writer).unwrap();
+        assert_eq!(summary.samples, 0);
+        assert_eq!(summary.partial_samples, 0);
+
+        let before_sleep_len = *observed.borrow();
+        let full_text = String::from_utf8(out_buf.borrow().clone()).unwrap();
+        let before_sleep = &full_text[..before_sleep_len];
+        assert!(
+            before_sleep.contains("2026-12-04 04:00:00  waiting: interface 'wg99' is not present"),
+            "partial missing member waiting must be emitted before 60s sleep; got: {before_sleep:?}"
+        );
+        assert!(!before_sleep.contains("eth0' is not present"));
+        assert!(
+            full_text.contains("eth0+wg99 summary (0 samples):\n  no valid samples collected\n")
+        );
+        assert!(!full_text.contains("0 B/s"));
+        assert!(!full_text.contains("note:"));
+    }
+
+    #[test]
+    fn run_live_tty_merged_displays_and_clears_partial_warning_with_summary_note() {
+        let clock_snap = Rc::new(RefCell::new(snap("2026-12-04T04:00:00Z", 100)));
+        let samples = Rc::new(RefCell::new(vec![
+            sample("eth0", 1_000, 2_000, 2),
+            sample("wg0", 500, 600, 5),
+        ]));
+        let clock = ScriptedClock {
+            snap: Rc::clone(&clock_snap),
+        };
+        let source = ScriptedSource {
+            samples: Rc::clone(&samples),
+        };
+        let mut sleeper = ScriptedSleeper {
+            clock_snap,
+            samples,
+            steps: VecDeque::from([
+                // 1. Both healthy
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:01Z", 101),
+                    samples: vec![
+                        sample("eth0", 2_024, 2_512, 2),
+                        sample("wg0", 1_524, 1_112, 5),
+                    ],
+                    signal: false,
+                },
+                // 2. wg0 disappears
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:02Z", 102),
+                    samples: vec![sample("eth0", 3_048, 3_024, 2)],
+                    signal: false,
+                },
+                // 3. wg0 reappears -> re-baselined
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:03Z", 103),
+                    samples: vec![
+                        sample("eth0", 4_072, 3_536, 2),
+                        sample("wg0", 50_000, 60_000, 9),
+                    ],
+                    signal: false,
+                },
+                // 4. Both healthy again -> [partial: ...] cleared
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:04Z", 104),
+                    samples: vec![
+                        sample("eth0", 5_096, 4_048, 2),
+                        sample("wg0", 51_024, 60_512, 9),
+                    ],
+                    signal: false,
+                },
+            ]),
+            slept_durations: Vec::new(),
+        };
+
+        let opts = LiveOptions {
+            interface: "eth0+wg0".to_string(),
+            interfaces: vec!["eth0".to_string(), "wg0".to_string()],
+            interval_secs: 1,
+            duration_secs: Some(4),
+            json: false,
+            interactive_tty: true,
+            timezone: TimeZone::UTC,
+        };
+        let mut out = Vec::new();
+        let summary = run_live(&opts, &source, &clock, &mut sleeper, &mut out).unwrap();
+        assert_eq!(summary.samples, 4);
+        assert_eq!(summary.partial_samples, 2);
+
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("\r\x1b[2K").count(), 4);
+        let (before_summary, after_summary) = text
+            .split_once("\n\neth0+wg0 summary (4 samples, 4.00s):\n")
+            .expect("TTY output must terminate in-place line before summary");
+        // Only the header newline should appear before the summary separator.
+        assert_eq!(before_summary.matches('\n').count(), 1);
+
+        let frames: Vec<&str> = before_summary.split("\r\x1b[2K").skip(1).collect();
+        assert_eq!(frames.len(), 4);
+        assert!(!frames[0].contains("[partial:"));
+        assert!(frames[1].contains("  [partial: interface 'wg0' is not present]"));
+        assert!(
+            frames[2].contains("  [partial: wg0: interface reappeared; baseline re-established]")
+        );
+        assert!(!frames[3].contains("[partial:"));
+
+        assert!(after_summary.contains("  note: 2 of 4 samples had partial interface data\n"));
+    }
+
+    #[test]
+    fn run_live_stream_merged_preserves_timestamps_and_partial_warnings() {
+        let clock_snap = Rc::new(RefCell::new(snap("2026-12-04T04:00:00Z", 100)));
+        // Start with wg0 missing, eth0 present.
+        let samples = Rc::new(RefCell::new(vec![sample("eth0", 1_000, 2_000, 2)]));
+        let clock = ScriptedClock {
+            snap: Rc::clone(&clock_snap),
+        };
+        let source = ScriptedSource {
+            samples: Rc::clone(&samples),
+        };
+        let mut sleeper = ScriptedSleeper {
+            clock_snap,
+            samples,
+            steps: VecDeque::from([
+                // 1. wg0 still missing
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:01Z", 101),
+                    samples: vec![sample("eth0", 2_024, 4_048, 2)],
+                    signal: false,
+                },
+                // 2. wg0 appears -> re-baselined
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:02Z", 102),
+                    samples: vec![
+                        sample("eth0", 3_048, 6_096, 2),
+                        sample("wg0", 10_000, 20_000, 7),
+                    ],
+                    signal: false,
+                },
+                // 3. Both healthy
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:03Z", 103),
+                    samples: vec![
+                        sample("eth0", 4_072, 8_144, 2),
+                        sample("wg0", 11_024, 22_048, 7),
+                    ],
+                    signal: false,
+                },
+            ]),
+            slept_durations: Vec::new(),
+        };
+
+        let opts = LiveOptions {
+            interface: "eth0+wg0".to_string(),
+            interfaces: vec!["eth0".to_string(), "wg0".to_string()],
+            interval_secs: 1,
+            duration_secs: Some(3),
+            json: false,
+            interactive_tty: false,
+            timezone: TimeZone::get("Asia/Shanghai").unwrap(),
+        };
+        let mut out = Vec::new();
+        let summary = run_live(&opts, &source, &clock, &mut sleeper, &mut out).unwrap();
+        assert_eq!(summary.samples, 3);
+        assert_eq!(summary.partial_samples, 2);
+
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\r'));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[1],
+            "2026-12-04 12:00:00  waiting: interface 'wg0' is not present"
+        );
+        assert!(lines[2].starts_with("2026-12-04 12:00:01  rx:"));
+        assert!(lines[2].ends_with("  [partial: interface 'wg0' is not present]"));
+        assert!(lines[3].starts_with("2026-12-04 12:00:02  rx:"));
+        assert!(
+            lines[3].ends_with("  [partial: wg0: interface reappeared; baseline re-established]")
+        );
+        assert!(lines[4].starts_with("2026-12-04 12:00:03  rx:"));
+        assert!(!lines[4].contains("[partial:"));
+        assert!(text.contains("  note: 2 of 3 samples had partial interface data\n"));
+    }
+
+    #[test]
+    fn run_live_summary_json_and_text_partial_samples_presence() {
+        // Case 1: All members healthy -> partial_samples omitted in JSON and no note in text.
+        let clock_snap = Rc::new(RefCell::new(snap("2026-12-04T04:00:00Z", 100)));
+        let samples = Rc::new(RefCell::new(vec![
+            sample("eth0", 1_000, 2_000, 2),
+            sample("wg0", 500, 600, 5),
+        ]));
+        let clock = ScriptedClock {
+            snap: Rc::clone(&clock_snap),
+        };
+        let source = ScriptedSource {
+            samples: Rc::clone(&samples),
+        };
+        let mut sleeper = ScriptedSleeper {
+            clock_snap: Rc::clone(&clock_snap),
+            samples: Rc::clone(&samples),
+            steps: VecDeque::from([
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:01Z", 101),
+                    samples: vec![
+                        sample("eth0", 2_024, 3_024, 2),
+                        sample("wg0", 1_524, 1_624, 5),
+                    ],
+                    signal: false,
+                },
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:02Z", 102),
+                    samples: vec![
+                        sample("eth0", 3_048, 4_048, 2),
+                        sample("wg0", 2_548, 2_648, 5),
+                    ],
+                    signal: false,
+                },
+            ]),
+            slept_durations: Vec::new(),
+        };
+
+        let healthy_opts = LiveOptions {
+            interface: "eth0+wg0".to_string(),
+            interfaces: vec!["eth0".to_string(), "wg0".to_string()],
+            interval_secs: 1,
+            duration_secs: Some(2),
+            json: true,
+            interactive_tty: false,
+            timezone: TimeZone::UTC,
+        };
+        let mut healthy_out = Vec::new();
+        let healthy_summary = run_live(
+            &healthy_opts,
+            &source,
+            &clock,
+            &mut sleeper,
+            &mut healthy_out,
+        )
+        .unwrap();
+        assert_eq!(healthy_summary.samples, 2);
+        assert_eq!(healthy_summary.partial_samples, 0);
+        assert!(!render_summary_text(&healthy_summary).contains("note:"));
+
+        let healthy_json = String::from_utf8(healthy_out).unwrap();
+        let healthy_lines: Vec<&str> = healthy_json.lines().collect();
+        assert_eq!(healthy_lines.len(), 3);
+        let healthy_sum_v: serde_json::Value = serde_json::from_str(healthy_lines[2]).unwrap();
+        assert_eq!(healthy_sum_v["schema_version"], 1);
+        assert_eq!(healthy_sum_v["type"], "summary");
+        assert_eq!(healthy_sum_v["samples"], 2);
+        assert!(
+            healthy_sum_v.get("partial_samples").is_none(),
+            "partial_samples must be omitted when 0; got: {healthy_sum_v}"
+        );
+
+        // Case 2: Partial samples occurred -> partial_samples included in JSON and note in text.
+        *clock_snap.borrow_mut() = snap("2026-12-04T04:00:00Z", 100);
+        *samples.borrow_mut() = vec![sample("eth0", 1_000, 2_000, 2), sample("wg0", 500, 600, 5)];
+        let mut partial_sleeper = ScriptedSleeper {
+            clock_snap,
+            samples,
+            steps: VecDeque::from([
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:01Z", 101),
+                    samples: vec![sample("eth0", 2_024, 3_024, 2)],
+                    signal: false,
+                },
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:02Z", 102),
+                    samples: vec![
+                        sample("eth0", 3_048, 4_048, 2),
+                        sample("wg0", 9_000, 9_000, 8),
+                    ],
+                    signal: false,
+                },
+            ]),
+            slept_durations: Vec::new(),
+        };
+
+        let mut partial_out = Vec::new();
+        let partial_summary = run_live(
+            &healthy_opts,
+            &source,
+            &clock,
+            &mut partial_sleeper,
+            &mut partial_out,
+        )
+        .unwrap();
+        assert_eq!(partial_summary.samples, 2);
+        assert_eq!(partial_summary.partial_samples, 2);
+        assert!(
+            render_summary_text(&partial_summary)
+                .contains("  note: 2 of 2 samples had partial interface data\n")
+        );
+
+        let partial_json = String::from_utf8(partial_out).unwrap();
+        let partial_lines: Vec<&str> = partial_json.lines().collect();
+        assert_eq!(partial_lines.len(), 3);
+        let partial_sum_v: serde_json::Value = serde_json::from_str(partial_lines[2]).unwrap();
+        assert_eq!(partial_sum_v["schema_version"], 1);
+        assert_eq!(partial_sum_v["type"], "summary");
+        assert_eq!(partial_sum_v["samples"], 2);
+        assert_eq!(partial_sum_v["partial_samples"], 2);
     }
 
     #[test]
