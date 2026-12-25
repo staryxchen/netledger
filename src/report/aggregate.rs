@@ -185,6 +185,8 @@ pub struct AlertReport {
     pub schema_version: u32,
     pub interface: String,
     pub timezone: String,
+    pub updated_at: Option<String>,
+    pub missing: bool,
     pub period: String,
     pub reset_day: u8,
     pub mode: AlertMode,
@@ -203,6 +205,18 @@ pub struct AlertReport {
     pub stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale_age_seconds: Option<u64>,
+}
+
+impl AlertReport {
+    pub fn is_unhealthy(&self) -> bool {
+        self.missing || self.updated_at.is_none() || self.stale
+    }
+
+    pub fn apply_fail_on_unhealthy(&mut self) {
+        if self.status == QuotaLevel::Ok && self.is_unhealthy() {
+            self.exit_code = 1;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -488,6 +502,8 @@ pub fn build_alert(
         schema_version: REPORT_SCHEMA_VERSION,
         interface: status.interface,
         timezone: status.timezone,
+        updated_at: status.updated_at,
+        missing: status.missing,
         period: quota.period,
         reset_day: quota.reset_day,
         mode,

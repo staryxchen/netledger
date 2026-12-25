@@ -349,6 +349,12 @@ impl AlertReport {
                 self.warn_percent,
             ),
         };
+        if self.missing {
+            line.push_str(" [missing]");
+        }
+        if self.updated_at.is_none() {
+            line.push_str(" [no samples]");
+        }
         if self.stale {
             match self.stale_age_seconds {
                 Some(age) => {

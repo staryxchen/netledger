@@ -3070,4 +3070,229 @@ units = ["app.service"]
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn alert_propagates_health_fields_renders_tags_in_order_and_applies_strict_mode() {
+        use crate::config::BYTES_PER_GIB;
+        use std::collections::BTreeSet;
+
+        let dir = temp_dir("alert-health");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [billing]
+            monthly_quota_gib = 100
+            warn_percent = 80
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let store = LedgerStore::new(&dir);
+        let now: Timestamp = "2026-12-24T12:00:00Z".parse().unwrap();
+
+        // 1. Empty data_dir -> updated_at = None, missing = false, stale = false, [no samples]
+        let mut empty_actual = build_alert(&cfg, None, AlertMode::Actual, now, &store).unwrap();
+        assert_eq!(empty_actual.updated_at, None);
+        assert!(!empty_actual.missing);
+        assert!(!empty_actual.stale);
+        assert_eq!(empty_actual.stale_age_seconds, None);
+        assert_eq!(empty_actual.status, QuotaLevel::Ok);
+        assert_eq!(empty_actual.exit_code, 0);
+        assert!(empty_actual.is_unhealthy());
+        assert!(
+            empty_actual.render_text().ends_with("-> OK [no samples]\n"),
+            "{}",
+            empty_actual.render_text()
+        );
+        let empty_json: serde_json::Value =
+            serde_json::from_str(&empty_actual.render_json()).unwrap();
+        assert_eq!(empty_json["schema_version"], 1);
+        assert!(empty_json["updated_at"].is_null());
+        assert_eq!(empty_json["missing"], false);
+        assert_eq!(empty_json["stale"], false);
+        assert_eq!(empty_json["exit_code"], 0);
+
+        empty_actual.apply_fail_on_unhealthy();
+        assert_eq!(empty_actual.exit_code, 1);
+        let strict_empty_json: serde_json::Value =
+            serde_json::from_str(&empty_actual.render_json()).unwrap();
+        assert_eq!(strict_empty_json["exit_code"], 1);
+
+        let empty_est = build_alert(&cfg, None, AlertMode::Estimate, now, &store).unwrap();
+        assert!(
+            empty_est.render_text().ends_with("-> OK [no samples]\n"),
+            "{}",
+            empty_est.render_text()
+        );
+
+        // 2. Seed healthy eth0 + missing wg0 at 12:00:00Z
+        let lock = store.lock_exclusive().unwrap();
+        let today = Date::constant(2026, 12, 24);
+        let mut bucket = DayBucket::new(today);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(10 * BYTES_PER_GIB, 10 * BYTES_PER_GIB),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-24T12:00:00Z".to_string());
+        state.active_day = Some(bucket);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 2,
+                boot_time_ns: 10,
+                wall_time: "2026-12-24T12:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        state.cursors.interfaces.insert(
+            "wg0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 3,
+                boot_time_ns: 10,
+                wall_time: "2026-12-24T12:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: true,
+            },
+        );
+        state.missing_interfaces = BTreeSet::from(["wg0".to_string()]);
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        // Healthy eth0 -> exit 0 even with apply_fail_on_unhealthy
+        let mut healthy = build_alert(&cfg, None, AlertMode::Actual, now, &store).unwrap();
+        assert_eq!(healthy.updated_at.as_deref(), Some("2026-12-24T12:00:00Z"));
+        assert!(!healthy.missing);
+        assert!(!healthy.stale);
+        assert!(!healthy.is_unhealthy());
+        assert!(healthy.render_text().ends_with("-> OK\n"));
+        healthy.apply_fail_on_unhealthy();
+        assert_eq!(healthy.exit_code, 0);
+
+        // Single missing interface wg0 -> [missing], strict exit 1
+        let mut missing_single =
+            build_alert(&cfg, Some("wg0"), AlertMode::Actual, now, &store).unwrap();
+        assert!(missing_single.missing);
+        assert_eq!(
+            missing_single.updated_at.as_deref(),
+            Some("2026-12-24T12:00:00Z")
+        );
+        assert!(
+            missing_single.render_text().ends_with("-> OK [missing]\n"),
+            "{}",
+            missing_single.render_text()
+        );
+        let missing_json: serde_json::Value =
+            serde_json::from_str(&missing_single.render_json()).unwrap();
+        assert_eq!(missing_json["schema_version"], 1);
+        assert_eq!(missing_json["missing"], true);
+        assert_eq!(missing_json["updated_at"], "2026-12-24T12:00:00Z");
+        missing_single.apply_fail_on_unhealthy();
+        assert_eq!(missing_single.exit_code, 1);
+
+        // Merged interface eth0+wg0 with partial missing -> [missing], strict exit 1
+        let mut missing_merged =
+            build_alert(&cfg, Some("eth0+wg0"), AlertMode::Actual, now, &store).unwrap();
+        assert!(missing_merged.missing);
+        assert!(
+            missing_merged.render_text().ends_with("-> OK [missing]\n"),
+            "{}",
+            missing_merged.render_text()
+        );
+        missing_merged.apply_fail_on_unhealthy();
+        assert_eq!(missing_merged.exit_code, 1);
+
+        // 3. Stale + missing tag ordering: [missing] before [stale 10m]
+        let stale_now: Timestamp = "2026-12-24T12:10:00Z".parse().unwrap();
+        let mut stale_missing =
+            build_alert(&cfg, Some("eth0+wg0"), AlertMode::Actual, stale_now, &store).unwrap();
+        assert!(stale_missing.missing);
+        assert!(stale_missing.stale);
+        assert_eq!(stale_missing.stale_age_seconds, Some(600));
+        assert!(
+            stale_missing
+                .render_text()
+                .ends_with("-> OK [missing] [stale 10m]\n"),
+            "{}",
+            stale_missing.render_text()
+        );
+        stale_missing.apply_fail_on_unhealthy();
+        assert_eq!(stale_missing.exit_code, 1);
+
+        // 4. Warning (3) and Exceeded (4) keep quota exit code even when missing + stale
+        let lock = store.lock_exclusive().unwrap();
+        let mut warn_bucket = DayBucket::new(today);
+        warn_bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(40 * BYTES_PER_GIB, 45 * BYTES_PER_GIB),
+        );
+        warn_bucket.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(60 * BYTES_PER_GIB, 45 * BYTES_PER_GIB),
+        );
+        state.seq = 2;
+        state.active_day = Some(warn_bucket);
+        state.missing_interfaces.insert("eth0".to_string());
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let mut warn_alert =
+            build_alert(&cfg, Some("eth0"), AlertMode::Actual, stale_now, &store).unwrap();
+        assert_eq!(warn_alert.status, QuotaLevel::Warning);
+        assert_eq!(warn_alert.exit_code, 3);
+        assert!(warn_alert.missing && warn_alert.stale);
+        warn_alert.apply_fail_on_unhealthy();
+        assert_eq!(warn_alert.exit_code, 3);
+        assert!(
+            warn_alert
+                .render_text()
+                .ends_with("-> WARNING [missing] [stale 10m]\n"),
+            "{}",
+            warn_alert.render_text()
+        );
+
+        let mut exceeded_alert =
+            build_alert(&cfg, Some("wg0"), AlertMode::Actual, stale_now, &store).unwrap();
+        assert_eq!(exceeded_alert.status, QuotaLevel::Exceeded);
+        assert_eq!(exceeded_alert.exit_code, 4);
+        exceeded_alert.apply_fail_on_unhealthy();
+        assert_eq!(exceeded_alert.exit_code, 4);
+        assert!(
+            exceeded_alert
+                .render_text()
+                .ends_with("-> EXCEEDED [missing] [stale 10m]\n"),
+            "{}",
+            exceeded_alert.render_text()
+        );
+
+        // 5. Tag order when missing and no samples are both set on AlertReport
+        let mut synthetic = empty_actual;
+        synthetic.missing = true;
+        assert!(
+            synthetic
+                .render_text()
+                .ends_with("-> OK [missing] [no samples]\n"),
+            "{}",
+            synthetic.render_text()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

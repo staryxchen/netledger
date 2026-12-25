@@ -240,14 +240,18 @@ netledger live --duration 3 --json
 ```sh
 netledger alert
 netledger alert --quiet
+netledger alert --quiet --fail-on-unhealthy
 netledger alert --estimate --json
 netledger alert -i wg0
 ```
 
 - `-i, --interface <NAME>` 指定已配置网卡（支持 `iface1+iface2` 合并），默认主网卡。
 - `--estimate` 评估当前周期的线性预估期末流量（周期内尚无样本无法预估时回退到当前实际流量）。
+- `--fail-on-unhealthy` 启用严格健康检查：当配额状态为 `ok` 且存在网卡缺失（`missing = true`）、尚无采样（`updated_at = null`）或数据过期（`stale = true`）时，以退出码 `1` 退出（`--json` 输出中的 `exit_code` 同步为 `1`）；若配额已达 `warning`（`3`）或 `exceeded`（`4`），仍优先返回配额退出码。
 - `--quiet` 静默输出，仅通过退出码返回结果（不能与 `--json` 同时使用，退出码 `2`）。
-- `--json` 输出结构化 JSON 报告（`schema_version` 为 `1`）。
+- `--json` 输出结构化 JSON 报告（`schema_version` 为 `1`），包含与 `status` 对齐的健康度字段 `updated_at`（无样本时为 `null`）、`missing`、`stale` 及可选的 `stale_age_seconds`。
+
+文本模式在配额状态之后按固定顺序追加健康度标记：目标网卡（或合并网卡中任一网卡）缺失时追加 `[missing]`，尚无任何采样时追加 `[no samples]`，数据过期时追加 `[stale <age>]`（或 `[stale]`）。默认不改变既有 `0/3/4` 配额退出码语义；需要无人值守严格巡检时显式加上 `--fail-on-unhealthy`。
 
 未配置 `[billing] monthly_quota_gib` 时，`alert` 以退出码 `1` 报错退出。
 
@@ -255,7 +259,7 @@ netledger alert -i wg0
 
 退出码 0 表示成功，或在 `alert` / `status --check-quota` 中表示流量低于预警阈值。`check-config` 只有警告时也是 0。网卡还没出现在 `/sys/class/net`、相对路径 `data_dir`、`data_dir` 尚不存在但最近的已存在上级目录可写、`services.units` 为空，以及 unit 暂未出现在 `/sys/fs/cgroup` 中，都属于这种情况。
 
-退出码 1 表示失败。常见原因是配置错误、读写或权限失败、`/proc/net/dev` 不可读、`data_dir` 已存在但不能写、指定了未配置的网卡、未配置 `monthly_quota_gib` 时调用 `alert` 或 `status --check-quota`，或者在服务统计关闭、非主网卡上使用 `--by-service`。数据文件损坏、无法解析，或者 `schema_version` 不受支持时，`status`、`history`、`alert`、`sample` 和 `collect` 也会以 1 退出。程序不会跳过这个文件，也不会自动重建。
+退出码 1 表示失败。常见原因是配置错误、读写或权限失败、`/proc/net/dev` 不可读、`data_dir` 已存在但不能写、指定了未配置的网卡、未配置 `monthly_quota_gib` 时调用 `alert` 或 `status --check-quota`、`alert --fail-on-unhealthy` 在配额为 `ok` 时检测到网卡缺失/无样本/数据过期，或者在服务统计关闭、非主网卡上使用 `--by-service`。数据文件损坏、无法解析，或者 `schema_version` 不受支持时，`status`、`history`、`alert`、`sample` 和 `collect` 也会以 1 退出。程序不会跳过这个文件，也不会自动重建。
 
 退出码 2 表示命令行参数或选项组合不合法。
 
