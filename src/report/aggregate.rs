@@ -108,7 +108,10 @@ pub struct UnattributedStatus {
     pub month: Option<SignedByteCount>,
 }
 
-/// Collector health shown by a query. `bpf = ok` with an empty reason is omitted.
+/// Collector health shown by a query. Omitted when healthy and aligned with config
+/// (`bpf = ok` with an empty reason when `services.enabled = true`, or `bpf = off` /
+/// missing when `services.enabled = false`); reverse drift still surfaces `bpf = ok`
+/// with a restart hint when `services.enabled = false`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HealthSurface {
     pub bpf: String,
@@ -363,7 +366,7 @@ struct InterfaceSelection<'a> {
 
 impl InterfaceSelection<'_> {
     fn is_single_primary(&self, config: &Config) -> bool {
-        self.interfaces.len() == 1 && self.interfaces[0] == config.primary_interface().name
+        is_primary_view(config, &self.interfaces)
     }
 }
 
