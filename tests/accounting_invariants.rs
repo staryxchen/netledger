@@ -271,16 +271,16 @@ fn zoned_timestamp(tz: &TimeZone, y: i16, m: i8, d: i8, hh: i8, mm: i8, ss: i8) 
     Date::new(y, m, d)
         .unwrap()
         .at(hh, mm, ss, 0)
-        .to_zoned(tz.clone())
+        .to_zoned_datetime(tz.clone())
         .unwrap()
         .timestamp()
 }
 
 fn next_midnight(wall: Timestamp, tz: &TimeZone) -> Timestamp {
-    let date = wall.to_zoned(tz.clone()).date();
+    let date = wall.to_zoned_datetime(tz.clone()).date();
     date.tomorrow()
         .unwrap()
-        .to_zoned(tz.clone())
+        .to_zoned_datetime(tz.clone())
         .unwrap()
         .timestamp()
 }
@@ -305,11 +305,11 @@ fn spec_split(
     tz: &TimeZone,
     delta: TrafficBytes,
 ) -> Vec<(Date, TrafficBytes)> {
-    let end_date = end.to_zoned(tz.clone()).date();
+    let end_date = end.to_zoned_datetime(tz.clone()).date();
     if delta.is_zero() || end <= start {
         return vec![(end_date, delta)];
     }
-    let start_date = start.to_zoned(tz.clone()).date();
+    let start_date = start.to_zoned_datetime(tz.clone()).date();
     if start_date == end_date {
         return vec![(end_date, delta)];
     }
@@ -319,7 +319,7 @@ fn spec_split(
     let mut cur_date = start_date;
     while cur_date < end_date {
         let next_date = cur_date.tomorrow().unwrap();
-        let next_midnight = next_date.to_zoned(tz.clone()).unwrap().timestamp();
+        let next_midnight = next_date.to_zoned_datetime(tz.clone()).unwrap().timestamp();
         let slice_end = if next_midnight < end {
             next_midnight
         } else {
@@ -891,7 +891,7 @@ impl World {
             .iter()
             .map(|sample| (&sample.entity, sample))
             .collect();
-        let curr_date = snap.wall_time.to_zoned(self.tz.clone()).date();
+        let curr_date = snap.wall_time.to_zoned_datetime(self.tz.clone()).date();
 
         let mut anomalies = AnomalyCounts::default();
         let mut clock_jump_recorded = false;
@@ -1049,7 +1049,7 @@ impl World {
         );
         assert_eq!(
             outcome.active_date,
-            snap.wall_time.to_zoned(self.tz.clone()).date(),
+            snap.wall_time.to_zoned_datetime(self.tz.clone()).date(),
             "seed {:#x} step {index}",
             self.seed
         );
@@ -1283,7 +1283,7 @@ impl World {
 
     fn assert_reports(&self) {
         let status = build_status(&self.cfg, None, self.wall, &self.store).unwrap();
-        let today = self.wall.to_zoned(self.tz.clone()).date();
+        let today = self.wall.to_zoned_datetime(self.tz.clone()).date();
         let month_start = Date::new(today.year(), today.month(), 1).unwrap();
         let range = read_range(&self.store, month_start, today).unwrap();
         let (today_primary, today_units) = sum_primary_and_units(&range, |date| date == &today);

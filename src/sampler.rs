@@ -98,12 +98,12 @@ pub fn split_across_days(
     tz: &TimeZone,
     delta: TrafficBytes,
 ) -> Result<Vec<(Date, TrafficBytes)>, SamplerError> {
-    let end_date = end.to_zoned(tz.clone()).date();
+    let end_date = end.to_zoned_datetime(tz.clone()).date();
     if delta.is_zero() || end <= start {
         return Ok(vec![(end_date, delta)]);
     }
 
-    let start_date = start.to_zoned(tz.clone()).date();
+    let start_date = start.to_zoned_datetime(tz.clone()).date();
     if start_date == end_date {
         return Ok(vec![(end_date, delta)]);
     }
@@ -117,7 +117,7 @@ pub fn split_across_days(
             .tomorrow()
             .map_err(|err| SamplerError::State(format!("date overflow after {cur_date}: {err}")))?;
         let next_midnight = next_date
-            .to_zoned(tz.clone())
+            .to_zoned_datetime(tz.clone())
             .map_err(|err| {
                 SamplerError::State(format!("failed to resolve midnight for {next_date}: {err}"))
             })?
@@ -250,7 +250,7 @@ pub fn sample_once_with(
         )
     })?;
     let tz = config.timezone();
-    let curr_date = snap.wall_time.to_zoned(tz.clone()).date();
+    let curr_date = snap.wall_time.to_zoned_datetime(tz.clone()).date();
 
     let mut next_state = prev_state.clone();
     next_state.seq = next_seq;

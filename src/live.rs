@@ -587,7 +587,7 @@ pub fn render_header(options: &LiveOptions) -> String {
 fn format_local_second(rfc3339: &str, tz: &TimeZone) -> String {
     match rfc3339.parse::<Timestamp>() {
         Ok(ts) => {
-            let z = ts.to_zoned(tz.clone());
+            let z = ts.to_zoned_datetime(tz.clone());
             format!(
                 "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
                 z.year(),

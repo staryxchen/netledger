@@ -712,7 +712,7 @@ pub fn format_stale_age(age_secs: u64) -> String {
 pub fn format_local_minute(rfc3339: &str, tz: &TimeZone) -> String {
     match rfc3339.parse::<Timestamp>() {
         Ok(ts) => {
-            let z = ts.to_zoned(tz.clone());
+            let z = ts.to_zoned_datetime(tz.clone());
             format!(
                 "{:04}-{:02}-{:02} {:02}:{:02}",
                 z.year(),

@@ -425,7 +425,7 @@ pub fn build_status(
 ) -> Result<StatusReport, ReportError> {
     let selection = resolve_interfaces(config, requested_iface)?;
     let tz = config.timezone();
-    let today = now_ts.to_zoned(tz.clone()).date();
+    let today = now_ts.to_zoned_datetime(tz.clone()).date();
 
     let period = cycle_period_for_date(today, config.cycle.reset_day)?;
     let snapshot = store.read_range_with_state(period.start, today)?;
@@ -511,7 +511,7 @@ pub fn build_all_status(
     store: &LedgerStore,
 ) -> Result<AllStatusReport, ReportError> {
     let tz = config.timezone();
-    let today = now_ts.to_zoned(tz.clone()).date();
+    let today = now_ts.to_zoned_datetime(tz.clone()).date();
 
     let period = cycle_period_for_date(today, config.cycle.reset_day)?;
     let snapshot = store.read_range_with_state(period.start, today)?;
@@ -737,7 +737,7 @@ fn load_history_snapshot(
     store: &LedgerStore,
 ) -> Result<HistoryWindowSnapshot, ReportError> {
     let tz = config.timezone();
-    let today = now_ts.to_zoned(tz).date();
+    let today = now_ts.to_zoned_datetime(tz).date();
     let has_range_or_top = query.begin.is_some() || query.end.is_some() || query.top.is_some();
 
     if has_range_or_top {
@@ -1312,14 +1312,14 @@ fn day_elapsed_secs(
     tz: &TimeZone,
 ) -> Result<Option<(u64, u64)>, ReportError> {
     let start = today
-        .to_zoned(tz.clone())
+        .to_zoned_datetime(tz.clone())
         .map_err(|err| ReportError::new(format!("failed to resolve start of {today}: {err}")))?
         .timestamp();
     let tomorrow = today
         .tomorrow()
         .map_err(|err| ReportError::new(format!("date overflow after {today}: {err}")))?;
     let end = tomorrow
-        .to_zoned(tz.clone())
+        .to_zoned_datetime(tz.clone())
         .map_err(|err| ReportError::new(format!("failed to resolve start of {tomorrow}: {err}")))?
         .timestamp();
     Ok(period_elapsed_secs(start, end, obs_ts))
@@ -1458,7 +1458,7 @@ fn month_elapsed_secs(
 ) -> Result<Option<(u64, u64)>, ReportError> {
     let start = period
         .start
-        .to_zoned(tz.clone())
+        .to_zoned_datetime(tz.clone())
         .map_err(|err| {
             ReportError::new(format!(
                 "failed to resolve start of {}: {err}",
@@ -1468,7 +1468,7 @@ fn month_elapsed_secs(
         .timestamp();
     let end = period
         .next_start
-        .to_zoned(tz.clone())
+        .to_zoned_datetime(tz.clone())
         .map_err(|err| {
             ReportError::new(format!(
                 "failed to resolve start of {}: {err}",
