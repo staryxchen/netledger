@@ -121,6 +121,55 @@ where
     Ok(true)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DegradedLogPolicy {
+    Always,
+    DedupeUnchanged,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_reattach_outcome<W: Write>(
+    opened: Opened,
+    config: &Config,
+    clock: &dyn Clock,
+    link: &mut Link,
+    tracked: &mut Vec<Tracked>,
+    pending_zero_slots: &mut BTreeSet<u32>,
+    health: &mut HealthState,
+    degraded_policy: DegradedLogPolicy,
+    mut err_out: W,
+) -> Result<bool, CollectError> {
+    match opened {
+        Opened::Ready {
+            link: next_link,
+            reason,
+        } => {
+            *link = next_link;
+            tracked.clear();
+            pending_zero_slots.clear();
+            let _ = writeln!(
+                err_out,
+                "{}",
+                format_reattach_recovery_log(&config.primary_interface().name, &reason)
+            );
+            let next = fresh_health(clock, BpfHealth::Ok, &reason)?;
+            health.update_and_persist(&config.general.data_dir, next);
+            Ok(true)
+        }
+        Opened::Degraded(reason) => {
+            if degraded_policy == DegradedLogPolicy::Always
+                || health.current.bpf != BpfHealth::Degraded
+                || health.current.reason != reason
+            {
+                let _ = writeln!(err_out, "{}", format_degraded_log(&reason));
+                let next = fresh_health(clock, BpfHealth::Degraded, &reason)?;
+                health.update_and_persist(&config.general.data_dir, next);
+            }
+            Ok(false)
+        }
+    }
+}
+
 fn interface_names(config: &Config) -> Vec<String> {
     config
         .interfaces
@@ -374,32 +423,17 @@ pub fn run(
                                 tracked.clear();
                                 pending_zero_slots.clear();
                             }
-                            match open_enabled(&config, &prepared) {
-                                Opened::Ready {
-                                    link: opened,
-                                    reason,
-                                } => {
-                                    link = opened;
-                                    tracked.clear();
-                                    pending_zero_slots.clear();
-                                    let _ = writeln!(
-                                        io::stderr(),
-                                        "{}",
-                                        format_reattach_recovery_log(
-                                            &config.primary_interface().name,
-                                            &reason
-                                        )
-                                    );
-                                    let next = fresh_health(clock, BpfHealth::Ok, &reason)?;
-                                    health.update_and_persist(&config.general.data_dir, next);
-                                }
-                                Opened::Degraded(reason) => {
-                                    let _ =
-                                        writeln!(io::stderr(), "{}", format_degraded_log(&reason));
-                                    let next = fresh_health(clock, BpfHealth::Degraded, &reason)?;
-                                    health.update_and_persist(&config.general.data_dir, next);
-                                }
-                            }
+                            let _ = apply_reattach_outcome(
+                                open_enabled(&config, &prepared),
+                                &config,
+                                clock,
+                                &mut link,
+                                &mut tracked,
+                                &mut pending_zero_slots,
+                                &mut health,
+                                DegradedLogPolicy::Always,
+                                io::stderr(),
+                            )?;
                         } else if link.is_live() {
                             reconcile_tracked_slots_for_reload(
                                 &mut tracked,
@@ -503,33 +537,17 @@ pub fn run(
         }
 
         if config.services.enabled && !link.is_live() && (tick_due || overflow_due) {
-            match open_enabled(&config, &prepared) {
-                Opened::Ready {
-                    link: opened,
-                    reason,
-                } => {
-                    link = opened;
-                    tracked.clear();
-                    pending_zero_slots.clear();
-                    baseline = true;
-                    let _ = writeln!(
-                        io::stderr(),
-                        "{}",
-                        format_reattach_recovery_log(&config.primary_interface().name, &reason)
-                    );
-                    let next = fresh_health(clock, BpfHealth::Ok, &reason)?;
-                    health.update_and_persist(&config.general.data_dir, next);
-                }
-                Opened::Degraded(reason) => {
-                    baseline = false;
-                    if health.current.bpf != BpfHealth::Degraded || health.current.reason != reason
-                    {
-                        let _ = writeln!(io::stderr(), "{}", format_degraded_log(&reason));
-                        let next = fresh_health(clock, BpfHealth::Degraded, &reason)?;
-                        health.update_and_persist(&config.general.data_dir, next);
-                    }
-                }
-            }
+            baseline = apply_reattach_outcome(
+                open_enabled(&config, &prepared),
+                &config,
+                clock,
+                &mut link,
+                &mut tracked,
+                &mut pending_zero_slots,
+                &mut health,
+                DegradedLogPolicy::DedupeUnchanged,
+                io::stderr(),
+            )?;
         }
 
         let wake = if tick_due || baseline {
@@ -1168,6 +1186,242 @@ mod tests {
         assert!(should_allow_fallback_bfs(true, false));
         assert!(should_allow_fallback_bfs(false, true));
         assert!(should_allow_fallback_bfs(true, true));
+    }
+
+    struct FailingClock;
+
+    impl Clock for FailingClock {
+        fn now(&self) -> Result<crate::clock::ClockSnapshot, crate::clock::ClockError> {
+            Err(crate::clock::ClockError::new("clock unavailable"))
+        }
+    }
+
+    fn sample_tracked() -> Vec<Tracked> {
+        vec![Tracked {
+            slot: 0,
+            state: crate::cgroup::UnitSlot {
+                unit: "edge-proxy.service".to_string(),
+                generation_id: 42,
+                rx_bytes: 128,
+                tx_bytes: 64,
+            },
+        }]
+    }
+
+    #[test]
+    fn apply_reattach_outcome_ready_clears_state_logs_recovery_persists_health_and_sets_baseline() {
+        let dir = crate::test_support::temp_dir("reattach-ready");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = test_util::enabled_config(&dir);
+        let clock = test_util::TestClock::new("2026-04-01T12:00:00Z", 100);
+        let mut link = Link::empty();
+        let mut tracked = sample_tracked();
+        let mut pending_zero_slots = BTreeSet::from([0, 1]);
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Degraded,
+            "attach failed",
+            "2026-04-01T11:59:00Z",
+        ));
+        let mut err_out = Vec::new();
+
+        let baseline = apply_reattach_outcome(
+            Opened::Ready {
+                link: Link::empty(),
+                reason: "cgroup map cap exceeded".to_string(),
+            },
+            &config,
+            &clock,
+            &mut link,
+            &mut tracked,
+            &mut pending_zero_slots,
+            &mut health,
+            DegradedLogPolicy::DedupeUnchanged,
+            &mut err_out,
+        )
+        .unwrap();
+
+        assert!(baseline);
+        assert!(tracked.is_empty());
+        assert!(pending_zero_slots.is_empty());
+        assert_eq!(
+            String::from_utf8(err_out).unwrap(),
+            "info: service attribution recovered on 'eth0' (warning: cgroup map cap exceeded)\n"
+        );
+        assert_eq!(health.current.bpf, BpfHealth::Ok);
+        assert_eq!(health.current.reason, "cgroup map cap exceeded");
+        assert_eq!(health.current.updated_at, "2026-04-01T12:00:00Z");
+        assert!(!health.pending_persist);
+        let on_disk = read_health(&dir).expect("health file persisted");
+        assert_eq!(on_disk, health.current);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_reattach_outcome_degraded_dedupes_identical_reason_and_logs_changes() {
+        let dir = crate::test_support::temp_dir("reattach-dedupe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = test_util::enabled_config(&dir);
+        let clock = test_util::TestClock::new("2026-04-01T12:00:00Z", 100);
+        let mut link = Link::empty();
+        let mut tracked = sample_tracked();
+        let mut pending_zero_slots = BTreeSet::from([1]);
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Ok,
+            "",
+            "2026-04-01T11:59:00Z",
+        ));
+
+        // Transition Ok -> Degraded logs and persists.
+        let mut err_out = Vec::new();
+        let baseline = apply_reattach_outcome(
+            Opened::Degraded("missing interface".to_string()),
+            &config,
+            &clock,
+            &mut link,
+            &mut tracked,
+            &mut pending_zero_slots,
+            &mut health,
+            DegradedLogPolicy::DedupeUnchanged,
+            &mut err_out,
+        )
+        .unwrap();
+        assert!(!baseline);
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(pending_zero_slots, BTreeSet::from([1]));
+        assert_eq!(
+            String::from_utf8(err_out).unwrap(),
+            "warning: service attribution degraded: missing interface\n"
+        );
+        assert_eq!(health.current.bpf, BpfHealth::Degraded);
+        assert_eq!(health.current.reason, "missing interface");
+        assert_eq!(health.current.updated_at, "2026-04-01T12:00:00Z");
+        let first_persisted = read_health(&dir).unwrap();
+        assert_eq!(first_persisted, health.current);
+
+        // Consecutive identical reason with DedupeUnchanged skips log, clock.now(), and disk write.
+        let mut err_out = Vec::new();
+        let baseline = apply_reattach_outcome(
+            Opened::Degraded("missing interface".to_string()),
+            &config,
+            &FailingClock,
+            &mut link,
+            &mut tracked,
+            &mut pending_zero_slots,
+            &mut health,
+            DegradedLogPolicy::DedupeUnchanged,
+            &mut err_out,
+        )
+        .unwrap();
+        assert!(!baseline);
+        assert!(err_out.is_empty());
+        assert_eq!(health.current, first_persisted);
+        assert_eq!(read_health(&dir).unwrap(), first_persisted);
+
+        // Changed degraded reason logs and persists with updated timestamp.
+        clock.set("2026-04-01T12:05:00Z", 400);
+        let mut err_out = Vec::new();
+        let baseline = apply_reattach_outcome(
+            Opened::Degraded("attach failed: clsact".to_string()),
+            &config,
+            &clock,
+            &mut link,
+            &mut tracked,
+            &mut pending_zero_slots,
+            &mut health,
+            DegradedLogPolicy::DedupeUnchanged,
+            &mut err_out,
+        )
+        .unwrap();
+        assert!(!baseline);
+        assert_eq!(
+            String::from_utf8(err_out).unwrap(),
+            "warning: service attribution degraded: attach failed: clsact\n"
+        );
+        assert_eq!(health.current.bpf, BpfHealth::Degraded);
+        assert_eq!(health.current.reason, "attach failed: clsact");
+        assert_eq!(health.current.updated_at, "2026-04-01T12:05:00Z");
+        assert_eq!(read_health(&dir).unwrap(), health.current);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_reattach_outcome_degraded_without_dedupe_always_logs_and_persists() {
+        let dir = crate::test_support::temp_dir("reattach-no-dedupe");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = test_util::enabled_config(&dir);
+        let clock = test_util::TestClock::new("2026-04-01T12:10:00Z", 700);
+        let mut link = Link::empty();
+        let mut tracked = Vec::new();
+        let mut pending_zero_slots = BTreeSet::new();
+        let mut health = HealthState::new(CollectHealth::new(
+            BpfHealth::Degraded,
+            "missing interface",
+            "2026-04-01T12:00:00Z",
+        ));
+        let mut err_out = Vec::new();
+
+        let baseline = apply_reattach_outcome(
+            Opened::Degraded("missing interface".to_string()),
+            &config,
+            &clock,
+            &mut link,
+            &mut tracked,
+            &mut pending_zero_slots,
+            &mut health,
+            DegradedLogPolicy::Always,
+            &mut err_out,
+        )
+        .unwrap();
+
+        assert!(!baseline);
+        assert_eq!(
+            String::from_utf8(err_out).unwrap(),
+            "warning: service attribution degraded: missing interface\n"
+        );
+        assert_eq!(health.current.bpf, BpfHealth::Degraded);
+        assert_eq!(health.current.reason, "missing interface");
+        assert_eq!(health.current.updated_at, "2026-04-01T12:10:00Z");
+        assert_eq!(read_health(&dir).unwrap(), health.current);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_reattach_outcome_ready_propagates_clock_error_without_updating_health() {
+        let dir = crate::test_support::temp_dir("reattach-clock-err");
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = test_util::enabled_config(&dir);
+        let mut link = Link::empty();
+        let mut tracked = sample_tracked();
+        let mut pending_zero_slots = BTreeSet::from([0]);
+        let initial_health =
+            CollectHealth::new(BpfHealth::Degraded, "attach failed", "2026-04-01T11:59:00Z");
+        let mut health = HealthState::new(initial_health.clone());
+        let mut err_out = Vec::new();
+
+        let err = apply_reattach_outcome(
+            Opened::Ready {
+                link: Link::empty(),
+                reason: String::new(),
+            },
+            &config,
+            &FailingClock,
+            &mut link,
+            &mut tracked,
+            &mut pending_zero_slots,
+            &mut health,
+            DegradedLogPolicy::Always,
+            &mut err_out,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("clock unavailable"));
+        assert_eq!(health.current, initial_health);
+        assert!(!health_path(&dir).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
