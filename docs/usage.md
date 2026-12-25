@@ -112,7 +112,7 @@ netledger collect --quiet
 
 改了 `interfaces`、`general.timezone` 或 `services.units` 之后，可以执行 `systemctl reload netledger.service`（或直接向进程发送 `SIGHUP`）原地重载，无需重启采集进程。`netledger.service` 会在发送 `SIGHUP` 前先运行 `netledger -c /etc/netledger/config.toml check-config` 同步校验配置；配置存在语法或参数错误或 `data_dir` 不可写时，`systemctl reload netledger.service` 会直接以非 0 退出码返回，不会向采集进程发送 `SIGHUP`。收到 `SIGHUP` 时，`collect` 仍会再次解析并校验配置文件；若配置无效则向 stderr 输出错误并保持当前生效配置不变。校验通过且存在可热重载变更时，先按旧配置将待落盘的网卡和服务增量写盘，再原地应用新配置、同步 cgroup 监听并对账 eBPF 槽位；如果 eBPF 正在运行且主网卡名称变化，会卸载旧挂载并重新挂到新主网卡（挂载失败时将 `collect-health.json` 记为 `degraded`）。
 
-`services.enabled` 和 `general.data_dir` 不支持热重载。修改这两项后触发重载时，`collect` 会输出告警提示执行 `systemctl restart netledger.service`，保留这两项的当前生效值（权限已丢弃时绝不尝试重新获取权限或挂载 eBPF）；如果同一文件中没有其他可热重载变更，`collect` 会直接跳过写盘与 cgroup 扫描并记录未应用热变更日志（不会误报已重载），而若同时包含可热重载变更则会正常应用其余变更。此外，当配置中已将 `services.enabled` 改为 `true` 但采集进程尚未重启（`collect-health.json` 仍为 `off`）时，`netledger status`（含默认表格、`--compact` 和 `--json`）也会在健康状态中明确提示执行 `systemctl restart netledger.service`。
+`services.enabled` 和 `general.data_dir` 不支持热重载。修改这两项后触发重载时，`collect` 会输出告警提示执行 `systemctl restart netledger.service`，保留这两项的当前生效值（权限已丢弃时绝不尝试重新获取权限或挂载 eBPF）；如果同一文件中没有其他可热重载变更，`collect` 会直接跳过写盘与 cgroup 扫描并记录未应用热变更日志（不会误报已重载），而若同时包含可热重载变更则会正常应用其余变更。此外，当配置中已将 `services.enabled` 由 `false` 改为 `true`（`collect-health.json` 仍为 `off`）或由 `true` 改为 `false`（`collect-health.json` 仍为 `ok` 或 `degraded`）但采集进程尚未重启时，`netledger status`（含默认表格、`--compact`、`--json` 与 `--all` 的主网卡条目）也会在健康状态中明确提示执行 `systemctl restart netledger.service`。
 
 收到 `SIGTERM` 或 `SIGINT` 时，先把当前增量写完再退出（与 `SIGHUP` 同时到达时退出信号优先）。`netledger.service` 用 `SIGTERM` 代替关机前再采一次。
 
@@ -138,7 +138,7 @@ netledger status --check-quota
 
 `-i`/`--interface` 支持用 `+` 合并查询多块已配置网卡（例如 `-i eth0+wg0`），会将所选网卡的今日与本月流量累加输出。解析时会先按精确名称匹配已配置网卡（以兼容名称本身包含 `+` 的网卡），再按 `+` 拆分并拒绝空分段、重复网卡或未配置网卡（退出码 1）。合并查询中，只要任一所选网卡当前缺失就会标记 `missing = true`，线性估算以所选网卡中最新的游标时刻为锚点，且不展示服务核对段（服务归属仍仅限单个主网卡）。
 
-加上 `--all` 时，按配置文件里的顺序一次列出所有已配置网卡，并在主网卡标题后标出 `[primary]`，各网卡共用列宽且保留缺失网卡提示。`--all --compact` 为每块网卡输出一行紧凑摘要；`--all --json` 输出带 `schema_version`（1）、`timezone`、`updated_at`、`anomalies`、`stale`（以及过期时的 `stale_age_seconds`）和 `interfaces` 数组的 JSON 对象，全局 `anomalies` 只出现在顶层而不在各网卡条目里重复。开启服务统计时，`--all` 只在主网卡条目里展示服务核对和 `collect_health`，次要网卡省略服务段。`--all` 不能和 `-i`/`--interface` 同时使用（退出码 2）。
+加上 `--all` 时，按配置文件里的顺序一次列出所有已配置网卡，并在主网卡标题后标出 `[primary]`，各网卡共用列宽且保留缺失网卡提示。`--all --compact` 为每块网卡输出一行紧凑摘要；`--all --json` 输出带 `schema_version`（1）、`timezone`、`updated_at`、`anomalies`、`stale`（以及过期时的 `stale_age_seconds`）和 `interfaces` 数组的 JSON 对象，全局 `anomalies` 只出现在顶层而不在各网卡条目里重复。开启服务统计时，`--all` 只在主网卡条目里展示服务核对和 `collect_health`，次要网卡省略服务段；当配置已关闭服务统计但采集进程尚未重启（`collect-health.json` 仍为 `ok` 或 `degraded`）或健康文件不可读时，`--all` 同样仅在主网卡条目里展示 `collect_health` 提示。`--all` 不能和 `-i`/`--interface` 同时使用（退出码 2）。
 
 ```text
 eth0 (Asia/Shanghai, updated 2026-12-04 15:45)
@@ -170,11 +170,11 @@ services (primary eth0):
 
 今天和本月共用同一套列宽。`--compact` 在行尾追加 `svc=<服务数> unattributed=<流量>`。这里的 `unattributed=` 只表示今天的差额。今天还没有服务数据时，不追加 `svc=` 和 `unattributed=`。
 
-`--json` 可以多出 `quota`、`services`、`unattributed`、`stale_age_seconds` 和 `collect_health`。这些可选字段在不需要时不出现，`stale` 始终输出布尔值，`schema_version` 仍是 1。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，`services` 和 `unattributed` 不会出现。
+`--json` 可以多出 `quota`、`services`、`unattributed`、`stale_age_seconds` 和 `collect_health`。这些可选字段在不需要时不出现，`stale` 始终输出布尔值，`schema_version` 仍是 1。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，`services` 和 `unattributed` 不会出现；其中关闭服务统计时，若 `collect-health.json` 仍为 `ok` 或 `degraded`（尚未重启）或文件不可读，主网卡视图仍会输出 `collect_health`，而正常关闭态（`off` 或无健康文件）不输出。
 
 如果 `current.json` 的最后更新时间距今超过 3 个采集周期（180 秒），`status` 标题会在更新时间后标出 `stale <时长>`，`--compact` 会在行尾追加 `[stale <时长>]`，`--json` 会将 `stale` 设为 `true` 并附带 `stale_age_seconds`。还没有任何样本，或时间戳超前于当前系统时间时，不会误报过期。
 
-`collect-health.json` 里 `bpf` 为 `degraded` 或 `off`，或者 `bpf` 为 `ok` 但 `reason` 非空（例如 cgroup 扫描触及节点上限）时，服务段会先打印这个状态和原因。没有真实的服务字节时，不打印全是 0 的服务表。`--compact` 把同一条原因放在行尾，例如 `bpf=degraded (attach failed: clsact)` 或 `bpf=ok (...)`。原因是空的时候只写 `bpf=degraded` 或 `bpf=off`（`bpf=ok` 且原因为空时不输出）。原因里的换行和多余空白会并成一个空格，整行仍然只有一行。
+`collect-health.json` 里 `bpf` 为 `degraded` 或 `off`，或者 `bpf` 为 `ok` 但 `reason` 非空（例如 cgroup 扫描触及节点上限）时，服务段会先打印这个状态和原因；当配置已关闭 `services.enabled` 但 `collect-health.json` 仍为 `ok` 或 `degraded` 时，主网卡视图也会打印该状态并附带需执行 `systemctl restart netledger.service` 的提示（原原因非空时以 `"; "` 拼接保留），而正常 `off` 或无健康文件时保持静默。没有真实的服务字节时，不打印全是 0 的服务表。`--compact` 把同一条原因放在行尾，例如 `bpf=degraded (attach failed: clsact)` 或 `bpf=ok (...)`。原因是空的时候只写 `bpf=degraded` 或 `bpf=off`（开启服务统计且 `bpf=ok` 且原因为空时不输出）。原因里的换行和多余空白会并成一个空格，整行仍然只有一行。
 
 ### 2.5 `history`
 

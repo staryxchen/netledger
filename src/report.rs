@@ -2817,4 +2817,257 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn disabled_services_surfaces_ebpf_drift_only_on_primary_status() {
+        let dir = temp_dir("disabled-drift");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+[general]
+data_dir = "{}"
+timezone = "UTC"
+
+[[interfaces]]
+name = "wg0"
+primary = false
+
+[[interfaces]]
+name = "eth0"
+primary = true
+
+[services]
+enabled = false
+units = ["app.service"]
+"#,
+            dir.display()
+        ))
+        .unwrap();
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let today = Date::constant(2026, 12, 4);
+        let mut bucket = DayBucket::new(today);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes {
+                rx_bytes: 2_048,
+                tx_bytes: 1_024,
+            },
+        );
+        bucket.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes {
+                rx_bytes: 512,
+                tx_bytes: 256,
+            },
+        );
+        // Existing historical service bytes should still stay hidden when services.enabled = false.
+        bucket.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes {
+                rx_bytes: 500,
+                tx_bytes: 200,
+            },
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(bucket);
+        for iface in ["eth0", "wg0"] {
+            state.cursors.interfaces.insert(
+                iface.to_string(),
+                EntityCursor {
+                    boot_id: "b1".to_string(),
+                    generation_id: 2,
+                    boot_time_ns: 10,
+                    wall_time: "2026-12-04T12:00:00Z".to_string(),
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    missing: false,
+                },
+            );
+        }
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let hint = "services disabled in config; run 'systemctl restart netledger.service'";
+
+        // 1. Missing collect-health.json: clean pure-interface output everywhere.
+        let missing = build_status(&cfg, None, now, &store).unwrap();
+        assert!(missing.collect_health.is_none());
+        assert!(missing.services.is_none());
+        assert!(missing.unattributed.is_none());
+        let missing_table = missing.render_table(&cfg.timezone());
+        assert!(!missing_table.contains("services (primary"));
+        assert!(!missing_table.contains("collect:"));
+        let missing_compact = missing.render_compact();
+        assert_eq!(missing_compact.lines().count(), 1);
+        assert!(!missing_compact.contains("bpf="));
+        assert!(!missing_compact.contains("svc="));
+        let missing_json: serde_json::Value = serde_json::from_str(&missing.render_json()).unwrap();
+        assert_eq!(missing_json["schema_version"], 1);
+        assert!(missing_json.get("collect_health").is_none());
+        assert!(missing_json.get("services").is_none());
+        assert!(missing_json.get("unattributed").is_none());
+
+        // 2. Normal disabled state (BpfHealth::Off): clean pure-interface output everywhere.
+        crate::collect::write_health(
+            &dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Off,
+                "services disabled",
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+        let off = build_status(&cfg, None, now, &store).unwrap();
+        assert!(off.collect_health.is_none());
+        assert!(off.services.is_none());
+        assert!(off.unattributed.is_none());
+        assert!(!off.render_table(&cfg.timezone()).contains("collect:"));
+        assert!(!off.render_compact().contains("bpf="));
+        let off_json: serde_json::Value = serde_json::from_str(&off.render_json()).unwrap();
+        assert!(off_json.get("collect_health").is_none());
+        assert!(off_json.get("services").is_none());
+        assert!(off_json.get("unattributed").is_none());
+        let off_all = build_all_status(&cfg, now, &store).unwrap();
+        assert!(
+            off_all
+                .interfaces
+                .iter()
+                .all(|e| e.collect_health.is_none())
+        );
+
+        // 3. Reverse drift with BpfHealth::Ok (empty reason): surfaces hint without service rows.
+        crate::collect::write_health(
+            &dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Ok,
+                "",
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+        let ok_drift = build_status(&cfg, None, now, &store).unwrap();
+        assert!(ok_drift.services.is_none());
+        assert!(ok_drift.unattributed.is_none());
+        let ok_table = ok_drift.render_table(&cfg.timezone());
+        assert!(ok_table.contains("services (primary eth0):"), "{ok_table}");
+        assert!(
+            ok_table.contains(&format!("collect: ok ({hint})")),
+            "{ok_table}"
+        );
+        assert!(!ok_table.contains("unattributed"), "{ok_table}");
+        assert!(!ok_table.contains("app.service"), "{ok_table}");
+        let ok_compact = ok_drift.render_compact();
+        assert_eq!(ok_compact.lines().count(), 1, "{ok_compact}");
+        assert!(
+            ok_compact.contains(&format!("bpf=ok ({hint})")),
+            "{ok_compact}"
+        );
+        assert!(!ok_compact.contains("svc="), "{ok_compact}");
+        let ok_json: serde_json::Value = serde_json::from_str(&ok_drift.render_json()).unwrap();
+        assert_eq!(ok_json["schema_version"], 1);
+        assert_eq!(ok_json["collect_health"]["bpf"], "ok");
+        assert_eq!(ok_json["collect_health"]["reason"], hint);
+        assert!(ok_json.get("services").is_none());
+        assert!(ok_json.get("unattributed").is_none());
+
+        // status --all surfaces drift only on the primary interface entry.
+        let all_ok = build_all_status(&cfg, now, &store).unwrap();
+        assert!(all_ok.interfaces[0].collect_health.is_none());
+        assert_eq!(
+            all_ok.interfaces[1].collect_health.as_ref().unwrap().bpf,
+            "ok"
+        );
+        assert_eq!(
+            all_ok.interfaces[1].collect_health.as_ref().unwrap().reason,
+            hint
+        );
+        let all_ok_table = all_ok.render_table(&cfg.timezone());
+        assert!(all_ok_table.contains("services (primary eth0):"));
+        assert!(!all_ok_table.contains("services (primary wg0):"));
+        let all_ok_compact = all_ok.render_compact();
+        let all_ok_lines: Vec<&str> = all_ok_compact.lines().collect();
+        assert_eq!(all_ok_lines.len(), 2, "{all_ok_compact}");
+        assert!(!all_ok_lines[0].contains("bpf="));
+        assert!(all_ok_lines[1].contains(&format!("bpf=ok ({hint})")));
+        let all_ok_json: serde_json::Value = serde_json::from_str(&all_ok.render_json()).unwrap();
+        assert!(all_ok_json["interfaces"][0].get("collect_health").is_none());
+        assert_eq!(all_ok_json["interfaces"][1]["collect_health"]["bpf"], "ok");
+        assert_eq!(
+            all_ok_json["interfaces"][1]["collect_health"]["reason"],
+            hint
+        );
+        assert!(all_ok_json["interfaces"][1].get("services").is_none());
+        assert!(all_ok_json["interfaces"][1].get("unattributed").is_none());
+
+        // Secondary interface and merged interface queries do not surface primary health drift.
+        let secondary = build_status(&cfg, Some("wg0"), now, &store).unwrap();
+        assert!(secondary.collect_health.is_none());
+        let merged = build_status(&cfg, Some("eth0+wg0"), now, &store).unwrap();
+        assert!(merged.collect_health.is_none());
+
+        // 4. Reverse drift with BpfHealth::Ok (non-empty warning) & BpfHealth::Degraded (multi-line reason):
+        // preserves original diagnostic after "; " and folds whitespace to keep --compact single-line.
+        crate::collect::write_health(
+            &dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Ok,
+                "cgroup map cap (256) exceeded\n(2 dropped): app.service",
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+        let ok_warn = build_status(&cfg, None, now, &store).unwrap();
+        let ok_warn_compact = ok_warn.render_compact();
+        assert_eq!(ok_warn_compact.lines().count(), 1, "{ok_warn_compact}");
+        assert!(
+            ok_warn_compact.contains(&format!(
+                "bpf=ok ({hint}; cgroup map cap (256) exceeded (2 dropped): app.service)"
+            )),
+            "{ok_warn_compact}"
+        );
+
+        crate::collect::write_health(
+            &dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Degraded,
+                "attach failed:\nclsact",
+                "2026-12-04T12:00:00Z",
+            ),
+        )
+        .unwrap();
+        let degraded = build_status(&cfg, None, now, &store).unwrap();
+        let degraded_table = degraded.render_table(&cfg.timezone());
+        assert!(
+            degraded_table.contains(&format!(
+                "collect: degraded ({hint}; attach failed: clsact)"
+            )),
+            "{degraded_table}"
+        );
+        let degraded_compact = degraded.render_compact();
+        assert_eq!(degraded_compact.lines().count(), 1, "{degraded_compact}");
+        assert!(
+            degraded_compact.contains(&format!("bpf=degraded ({hint}; attach failed: clsact)")),
+            "{degraded_compact}"
+        );
+        let degraded_json: serde_json::Value =
+            serde_json::from_str(&degraded.render_json()).unwrap();
+        assert_eq!(degraded_json["collect_health"]["bpf"], "degraded");
+        assert_eq!(
+            degraded_json["collect_health"]["reason"],
+            format!("{hint}; attach failed:\nclsact")
+        );
+
+        // 5. Corrupted collect-health.json under services.enabled = false surfaces bpf: "unreadable".
+        fs::write(crate::collect::health_path(&dir), b"{").unwrap();
+        let unreadable = build_status(&cfg, None, now, &store).unwrap();
+        assert_eq!(
+            unreadable.collect_health.as_ref().unwrap().bpf,
+            "unreadable"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
