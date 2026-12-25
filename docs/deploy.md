@@ -113,7 +113,7 @@ pid="$(systemctl show -p MainPID --value netledger.service)"
 grep -E '^(CapInh|CapPrm|CapEff|CapAmb):' "/proc/${pid}/status"
 ```
 
-要按服务统计时，把 `enabled` 改成 `true`，并写上 unit，例如 `edge-proxy.service` 和 `app.service`。Ubuntu 24.04 上 ssh 的流量在 `ssh.socket`，它和 `ssh.service` 各占一行。修改 `services.enabled` 或 `general.data_dir` 后需要执行 `systemctl restart netledger.service`；如果把 `services.enabled` 改为 `true` 后只执行了 `systemctl reload netledger.service` 而尚未重启，`netledger status`（含默认表格、`--compact` 和 `--json`）会在服务健康状态里明确提示执行 `systemctl restart netledger.service`。之后再增删 `services.units`、调整网卡或时区时，可直接执行 `systemctl reload netledger.service`。重启后 `bpf` 应为 `ok`。`netledger status` 会在主网卡表后面给出各 unit 和 `unattributed`。挂载失败时 `bpf` 为 `degraded`。进程继续只统计已配置网卡，不会因为挂载失败而退出。
+要按服务统计时，把 `enabled` 改成 `true`，并写上 unit，例如 `edge-proxy.service` 和 `app.service`。Ubuntu 24.04 上 ssh 的流量在 `ssh.socket`，它和 `ssh.service` 各占一行。修改 `services.enabled` 或 `general.data_dir` 后需要执行 `systemctl restart netledger.service`；如果把 `services.enabled` 由 `false` 改为 `true` 或由 `true` 改为 `false` 后只执行了 `systemctl reload netledger.service` 而尚未重启，`netledger status`（含默认表格、`--compact`、`--json` 与 `--all` 的主网卡条目）会在健康状态里明确提示执行 `systemctl restart netledger.service`。之后再增删 `services.units`、调整网卡或时区时，可直接执行 `systemctl reload netledger.service`。重启后 `bpf` 应为 `ok`。`netledger status` 会在主网卡表后面给出各 unit 和 `unattributed`。挂载失败时 `bpf` 为 `degraded`。进程继续只统计已配置网卡，不会因为挂载失败而退出。
 
 `netledger status` 和 `netledger history` 不加锁，只读数据文件。`/var/lib/netledger` 保持 `0755` 时，普通用户和巡检脚本可以直接查询。单元里已经设置了 `StateDirectoryMode=0755` 和 `UMask=0022`。
 

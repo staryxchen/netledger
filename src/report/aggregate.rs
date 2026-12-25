@@ -573,6 +573,7 @@ fn build_status_from_snapshot(
     stale: bool,
     stale_age_seconds: Option<u64>,
 ) -> Result<StatusReport, ReportError> {
+    let primary_view = is_primary_view(config, ifaces);
     let show_services = service_view(config, ifaces);
 
     let mut today_bytes = TrafficBytes::ZERO;
@@ -653,7 +654,7 @@ fn build_status_from_snapshot(
     } else {
         (None, None)
     };
-    let collect_health = if show_services {
+    let collect_health = if primary_view {
         health_surface(&config.general.data_dir, config.services.enabled)
     } else {
         None
@@ -1079,8 +1080,12 @@ fn collect_monthly_rows(
         .map(|rows| rows.into_iter().flatten().collect())
 }
 
+fn is_primary_view(config: &Config, ifaces: &[&str]) -> bool {
+    ifaces.len() == 1 && ifaces[0] == config.primary_interface().name
+}
+
 fn service_view(config: &Config, ifaces: &[&str]) -> bool {
-    config.services.enabled && ifaces.len() == 1 && ifaces[0] == config.primary_interface().name
+    config.services.enabled && is_primary_view(config, ifaces)
 }
 
 fn add_service_map(dst: &mut BTreeMap<String, TrafficBytes>, src: &BTreeMap<String, TrafficBytes>) {
@@ -1237,6 +1242,17 @@ fn compute_staleness(
 
 const SERVICES_RESTART_HINT: &str =
     "services enabled in config; run 'systemctl restart netledger.service'";
+const SERVICES_DISABLE_RESTART_HINT: &str =
+    "services disabled in config; run 'systemctl restart netledger.service'";
+
+fn disable_drift_reason(reason: &str) -> String {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        SERVICES_DISABLE_RESTART_HINT.to_string()
+    } else {
+        format!("{SERVICES_DISABLE_RESTART_HINT}; {trimmed}")
+    }
+}
 
 fn health_surface(data_dir: &Path, services_enabled: bool) -> Option<HealthSurface> {
     if !collect::health_path(data_dir).exists() {
@@ -1245,7 +1261,12 @@ fn health_surface(data_dir: &Path, services_enabled: bool) -> Option<HealthSurfa
     match collect::read_health(data_dir) {
         Ok(health) => match health.bpf {
             BpfHealth::Ok => {
-                if health.reason.trim().is_empty() {
+                if !services_enabled {
+                    Some(HealthSurface {
+                        bpf: "ok".to_string(),
+                        reason: disable_drift_reason(&health.reason),
+                    })
+                } else if health.reason.trim().is_empty() {
                     None
                 } else {
                     Some(HealthSurface {
@@ -1256,16 +1277,22 @@ fn health_surface(data_dir: &Path, services_enabled: bool) -> Option<HealthSurfa
             }
             BpfHealth::Degraded => Some(HealthSurface {
                 bpf: "degraded".to_string(),
-                reason: health.reason,
-            }),
-            BpfHealth::Off => Some(HealthSurface {
-                bpf: "off".to_string(),
                 reason: if services_enabled {
-                    SERVICES_RESTART_HINT.to_string()
-                } else {
                     health.reason
+                } else {
+                    disable_drift_reason(&health.reason)
                 },
             }),
+            BpfHealth::Off => {
+                if services_enabled {
+                    Some(HealthSurface {
+                        bpf: "off".to_string(),
+                        reason: SERVICES_RESTART_HINT.to_string(),
+                    })
+                } else {
+                    None
+                }
+            }
         },
         Err(err) => Some(HealthSurface {
             bpf: "unreadable".to_string(),
@@ -1629,17 +1656,24 @@ mod tests {
         );
         assert_eq!(drifted.reason, SERVICES_RESTART_HINT);
 
-        let disabled = health_surface(&dir, false).unwrap();
-        assert_eq!(disabled.bpf, "off");
-        assert_eq!(disabled.reason, "services disabled");
+        assert!(health_surface(&dir, false).is_none());
 
-        // BpfHealth::Ok and BpfHealth::Degraded are unchanged when services are enabled.
+        // BpfHealth::Ok and BpfHealth::Degraded are unchanged when services are enabled,
+        // and surface a symmetric restart hint when services are disabled in config.
         collect::write_health(
             &dir,
             &collect::CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T12:01:00Z"),
         )
         .unwrap();
         assert!(health_surface(&dir, true).is_none());
+        let ok_disabled = health_surface(&dir, false).unwrap();
+        assert_eq!(ok_disabled.bpf, "ok");
+        assert!(
+            ok_disabled
+                .reason
+                .contains("systemctl restart netledger.service")
+        );
+        assert_eq!(ok_disabled.reason, SERVICES_DISABLE_RESTART_HINT);
 
         collect::write_health(
             &dir,
@@ -1656,6 +1690,14 @@ mod tests {
             ok_warn.reason,
             "cgroup map cap (256) exceeded (2 dropped): app.service"
         );
+        let ok_warn_disabled = health_surface(&dir, false).unwrap();
+        assert_eq!(ok_warn_disabled.bpf, "ok");
+        assert_eq!(
+            ok_warn_disabled.reason,
+            format!(
+                "{SERVICES_DISABLE_RESTART_HINT}; cgroup map cap (256) exceeded (2 dropped): app.service"
+            )
+        );
 
         collect::write_health(
             &dir,
@@ -1669,6 +1711,31 @@ mod tests {
         let degraded = health_surface(&dir, true).unwrap();
         assert_eq!(degraded.bpf, "degraded");
         assert_eq!(degraded.reason, "attach failed: clsact");
+        let degraded_disabled = health_surface(&dir, false).unwrap();
+        assert_eq!(degraded_disabled.bpf, "degraded");
+        assert_eq!(
+            degraded_disabled.reason,
+            format!("{SERVICES_DISABLE_RESTART_HINT}; attach failed: clsact")
+        );
+
+        collect::write_health(
+            &dir,
+            &collect::CollectHealth::new(BpfHealth::Degraded, "  ", "2026-12-04T12:04:00Z"),
+        )
+        .unwrap();
+        let degraded_blank_disabled = health_surface(&dir, false).unwrap();
+        assert_eq!(degraded_blank_disabled.bpf, "degraded");
+        assert_eq!(
+            degraded_blank_disabled.reason,
+            SERVICES_DISABLE_RESTART_HINT
+        );
+
+        fs::write(collect::health_path(&dir), b"{").unwrap();
+        let unreadable_disabled = health_surface(&dir, false).unwrap();
+        assert_eq!(unreadable_disabled.bpf, "unreadable");
+
+        fs::remove_file(collect::health_path(&dir)).unwrap();
+        assert!(health_surface(&dir, false).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
