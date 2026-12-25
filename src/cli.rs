@@ -105,6 +105,7 @@ pub enum Command {
         estimate: bool,
         quiet: bool,
         json: bool,
+        fail_on_unhealthy: bool,
     },
     History {
         config_path: PathBuf,
@@ -222,6 +223,7 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
              \x20   -i, --interface <NAME>   Target configured interface (supports iface1+iface2 merge)\n\
              \x20   --estimate               Evaluate projected end-of-period traffic instead of actual usage\n\
+             \x20   --fail-on-unhealthy      Exit with code 1 when quota is ok and interface is missing, has no samples, or data is stale\n\
              \x20   --quiet                  Suppress normal output (cannot be combined with --json)\n\
              \x20   --json                   Emit JSON output (cannot be combined with --quiet)\n\
              \x20   -h, --help               Print this help message\n",
@@ -317,6 +319,7 @@ const OPT_JSON: u32 = 1 << 17;
 const OPT_CHECK_QUOTA: u32 = 1 << 18;
 const OPT_ESTIMATE: u32 = 1 << 19;
 const OPT_STREAM: u32 = 1 << 20;
+const OPT_FAIL_ON_UNHEALTHY: u32 = 1 << 21;
 
 const ALLOWED_NONE: u32 = 0;
 const ALLOWED_INIT: u32 =
@@ -325,7 +328,8 @@ const ALLOWED_CHECK_CONFIG: u32 = OPT_CONFIG | OPT_JSON;
 const ALLOWED_SAMPLE_OR_COLLECT: u32 = OPT_CONFIG | OPT_QUIET;
 const ALLOWED_STATUS: u32 =
     OPT_CONFIG | OPT_INTERFACE | OPT_ALL | OPT_COMPACT | OPT_JSON | OPT_CHECK_QUOTA;
-const ALLOWED_ALERT: u32 = OPT_CONFIG | OPT_INTERFACE | OPT_ESTIMATE | OPT_QUIET | OPT_JSON;
+const ALLOWED_ALERT: u32 =
+    OPT_CONFIG | OPT_INTERFACE | OPT_ESTIMATE | OPT_QUIET | OPT_JSON | OPT_FAIL_ON_UNHEALTHY;
 const ALLOWED_HISTORY: u32 = OPT_CONFIG
     | OPT_INTERFACE
     | OPT_ALL
@@ -397,6 +401,7 @@ where
     let mut by_service = false;
     let mut check_quota = false;
     let mut estimate = false;
+    let mut fail_on_unhealthy = false;
     let mut help = false;
     let mut version = false;
     let mut seen_opts: Vec<(u32, &str)> = Vec::new();
@@ -422,9 +427,19 @@ where
                 i += 1;
             }
             (
-                "--help" | "--version" | "--write" | "--force" | "--all" | "--compact"
-                | "--by-service" | "--quiet" | "--stream" | "--json" | "--check-quota"
-                | "--estimate",
+                "--help"
+                | "--version"
+                | "--write"
+                | "--force"
+                | "--all"
+                | "--compact"
+                | "--by-service"
+                | "--quiet"
+                | "--stream"
+                | "--json"
+                | "--check-quota"
+                | "--estimate"
+                | "--fail-on-unhealthy",
                 Some(_),
             ) => {
                 return Err(parse_err(
@@ -567,6 +582,11 @@ where
             ("--estimate", None) => {
                 estimate = true;
                 seen_opts.push((OPT_ESTIMATE, flag));
+                i += 1;
+            }
+            ("--fail-on-unhealthy", None) => {
+                fail_on_unhealthy = true;
+                seen_opts.push((OPT_FAIL_ON_UNHEALTHY, flag));
                 i += 1;
             }
             _ if arg.starts_with('-') => {
@@ -712,6 +732,7 @@ where
                 estimate,
                 quiet,
                 json,
+                fail_on_unhealthy,
             }
         }
         Some("history") => {
@@ -1234,6 +1255,7 @@ where
             estimate,
             quiet,
             json,
+            fail_on_unhealthy,
         } => {
             let cfg = match Config::load(&config_path) {
                 Ok(cfg) => cfg,
@@ -1256,7 +1278,10 @@ where
                 AlertMode::Actual
             };
             match build_alert(&cfg, interface.as_deref(), mode, snap.wall_time, &store) {
-                Ok(report) => {
+                Ok(mut report) => {
+                    if fail_on_unhealthy {
+                        report.apply_fail_on_unhealthy();
+                    }
                     if json {
                         let _ = writeln!(out, "{}", report.render_json());
                     } else if !quiet {
@@ -3895,6 +3920,7 @@ mod tests {
             (OPT_JSON, &["--json"]),
             (OPT_CHECK_QUOTA, &["--check-quota"]),
             (OPT_ESTIMATE, &["--estimate"]),
+            (OPT_FAIL_ON_UNHEALTHY, &["--fail-on-unhealthy"]),
         ];
 
         for &(_, opt_args) in all_opts {
@@ -4163,5 +4189,295 @@ mod tests {
             String::from_utf8(err).unwrap(),
             "error: billing.monthly_quota_gib is not configured\n"
         );
+    }
+
+    #[test]
+    fn alert_health_tags_json_fields_and_fail_on_unhealthy_combinations() {
+        use crate::config::BYTES_PER_GIB;
+        use crate::ledger::{CurrentState, DayBucket, EntityCursor};
+        use crate::source::TrafficBytes;
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let dir = temp_dir("cli-alert-health");
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let cfg_path = dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                r#"
+                [general]
+                data_dir = "{}"
+                timezone = "UTC"
+
+                [[interfaces]]
+                name = "eth0"
+                primary = true
+
+                [[interfaces]]
+                name = "wg0"
+                primary = false
+
+                [billing]
+                monthly_quota_gib = 100
+                warn_percent = 80
+                "#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let cfg_str = cfg_path.to_str().unwrap();
+
+        let run_with_time = |now: &str, args: &[&str]| -> (u8, String, String) {
+            let rt = MockRuntime::new(now, 100, vec![]);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(args.iter().copied(), &rt, &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+
+        // 1. Empty data_dir -> default exit 0 with [no samples], --fail-on-unhealthy -> exit 1
+        let (code, out, err) = run_with_time("2026-12-24T12:00:00Z", &["alert", "-c", cfg_str]);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.ends_with("-> OK [no samples]\n"), "{out}");
+
+        let (code, out, err) =
+            run_with_time("2026-12-24T12:00:00Z", &["alert", "-c", cfg_str, "--json"]);
+        assert_eq!(code, 0, "stderr: {err}");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["schema_version"], 1);
+        assert!(parsed["updated_at"].is_null());
+        assert_eq!(parsed["missing"], false);
+        assert_eq!(parsed["stale"], false);
+        assert_eq!(parsed["exit_code"], 0);
+
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:00:00Z",
+            &["alert", "-c", cfg_str, "--fail-on-unhealthy"],
+        );
+        assert_eq!(code, 1, "stderr: {err}");
+        assert!(out.ends_with("-> OK [no samples]\n"), "{out}");
+
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:00:00Z",
+            &["alert", "-c", cfg_str, "--fail-on-unhealthy", "--quiet"],
+        );
+        assert_eq!(code, 1, "stderr: {err}");
+        assert!(out.is_empty(), "{out}");
+
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:00:00Z",
+            &["alert", "-c", cfg_str, "--fail-on-unhealthy", "--json"],
+        );
+        assert_eq!(code, 1, "stderr: {err}");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["exit_code"], 1);
+        assert!(parsed["updated_at"].is_null());
+        assert_eq!(parsed["missing"], false);
+
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:00:00Z",
+            &["alert", "-c", cfg_str, "--estimate", "--fail-on-unhealthy"],
+        );
+        assert_eq!(code, 1, "stderr: {err}");
+        assert!(out.contains("estimate: unavailable"), "{out}");
+        assert!(out.ends_with("-> OK [no samples]\n"), "{out}");
+
+        // 2. Seed eth0 healthy (20 GiB), wg0 missing (0 B) at 12:00:00Z
+        let store = LedgerStore::new(&data_dir);
+        let lock = store.lock_exclusive().unwrap();
+        let today = Date::constant(2026, 12, 24);
+        let mut bucket = DayBucket::new(today);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(10 * BYTES_PER_GIB, 10 * BYTES_PER_GIB),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-24T12:00:00Z".to_string());
+        state.active_day = Some(bucket);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 2,
+                boot_time_ns: 10,
+                wall_time: "2026-12-24T12:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        state.cursors.interfaces.insert(
+            "wg0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 3,
+                boot_time_ns: 10,
+                wall_time: "2026-12-24T12:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: true,
+            },
+        );
+        state.missing_interfaces = BTreeSet::from(["wg0".to_string()]);
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        // Healthy eth0 with --fail-on-unhealthy stays exit 0
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:00:00Z",
+            &["alert", "-c", cfg_str, "--fail-on-unhealthy"],
+        );
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.ends_with("-> OK\n"), "{out}");
+
+        // Single missing interface wg0
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:00:00Z",
+            &["alert", "-c", cfg_str, "-i", "wg0"],
+        );
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.ends_with("-> OK [missing]\n"), "{out}");
+
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:00:00Z",
+            &[
+                "alert",
+                "-c",
+                cfg_str,
+                "-i",
+                "wg0",
+                "--fail-on-unhealthy",
+                "--json",
+            ],
+        );
+        assert_eq!(code, 1, "stderr: {err}");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["exit_code"], 1);
+        assert_eq!(parsed["missing"], true);
+        assert_eq!(parsed["updated_at"], "2026-12-24T12:00:00Z");
+
+        // Merged interface eth0+wg0 with partial missing
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:00:00Z",
+            &["alert", "-c", cfg_str, "-i", "eth0+wg0"],
+        );
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.ends_with("-> OK [missing]\n"), "{out}");
+
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:00:00Z",
+            &[
+                "alert",
+                "-c",
+                cfg_str,
+                "-i",
+                "eth0+wg0",
+                "--fail-on-unhealthy",
+                "--quiet",
+            ],
+        );
+        assert_eq!(code, 1, "stderr: {err}");
+        assert!(out.is_empty(), "{out}");
+
+        // 3. Stale data (15m old) on healthy eth0
+        let (code, out, err) = run_with_time("2026-12-24T12:15:00Z", &["alert", "-c", cfg_str]);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.ends_with("-> OK [stale 15m]\n"), "{out}");
+
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:15:00Z",
+            &["alert", "-c", cfg_str, "--fail-on-unhealthy", "--json"],
+        );
+        assert_eq!(code, 1, "stderr: {err}");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["exit_code"], 1);
+        assert_eq!(parsed["stale"], true);
+        assert_eq!(parsed["stale_age_seconds"], 900);
+
+        // 4. Warning (3) and Exceeded (4) retain quota exit codes even with --fail-on-unhealthy
+        let lock = store.lock_exclusive().unwrap();
+        let mut high_bucket = DayBucket::new(today);
+        high_bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(40 * BYTES_PER_GIB, 45 * BYTES_PER_GIB),
+        );
+        high_bucket.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(60 * BYTES_PER_GIB, 45 * BYTES_PER_GIB),
+        );
+        state.seq = 2;
+        state.active_day = Some(high_bucket);
+        state.missing_interfaces.insert("eth0".to_string());
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:15:00Z",
+            &["alert", "-c", cfg_str, "--fail-on-unhealthy"],
+        );
+        assert_eq!(code, 3, "stderr: {err}");
+        assert!(out.ends_with("-> WARNING [missing] [stale 15m]\n"), "{out}");
+
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:15:00Z",
+            &["alert", "-c", cfg_str, "--fail-on-unhealthy", "--json"],
+        );
+        assert_eq!(code, 3, "stderr: {err}");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["exit_code"], 3);
+        assert_eq!(parsed["missing"], true);
+        assert_eq!(parsed["stale"], true);
+
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:15:00Z",
+            &["alert", "-c", cfg_str, "-i", "wg0", "--fail-on-unhealthy"],
+        );
+        assert_eq!(code, 4, "stderr: {err}");
+        assert!(
+            out.ends_with("-> EXCEEDED [missing] [stale 15m]\n"),
+            "{out}"
+        );
+
+        let (code, out, err) = run_with_time(
+            "2026-12-24T12:15:00Z",
+            &[
+                "alert",
+                "-c",
+                cfg_str,
+                "-i",
+                "wg0",
+                "--fail-on-unhealthy",
+                "--json",
+            ],
+        );
+        assert_eq!(code, 4, "stderr: {err}");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["exit_code"], 4);
+        assert_eq!(parsed["missing"], true);
+        assert_eq!(parsed["stale"], true);
+
+        // 5. Reject --fail-on-unhealthy=<value> and verify help text
+        let (code, _, err) = run_with_time(
+            "2026-12-24T12:00:00Z",
+            &["alert", "--fail-on-unhealthy=true"],
+        );
+        assert_eq!(code, 2);
+        assert!(
+            err.contains("'--fail-on-unhealthy' does not take a value"),
+            "{err}"
+        );
+
+        let (code, out, err) = run_with_time("2026-12-24T12:00:00Z", &["help", "alert"]);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert!(out.contains("--fail-on-unhealthy"), "{out}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
