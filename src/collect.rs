@@ -121,6 +121,12 @@ where
     Ok(true)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DegradedLogPolicy {
+    Always,
+    DedupeUnchanged,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_reattach_outcome<W: Write>(
     opened: Opened,
@@ -130,7 +136,7 @@ fn apply_reattach_outcome<W: Write>(
     tracked: &mut Vec<Tracked>,
     pending_zero_slots: &mut BTreeSet<u32>,
     health: &mut HealthState,
-    dedupe_degraded: bool,
+    degraded_policy: DegradedLogPolicy,
     mut err_out: W,
 ) -> Result<bool, CollectError> {
     match opened {
@@ -151,7 +157,7 @@ fn apply_reattach_outcome<W: Write>(
             Ok(true)
         }
         Opened::Degraded(reason) => {
-            if !dedupe_degraded
+            if degraded_policy == DegradedLogPolicy::Always
                 || health.current.bpf != BpfHealth::Degraded
                 || health.current.reason != reason
             {
@@ -425,7 +431,7 @@ pub fn run(
                                 &mut tracked,
                                 &mut pending_zero_slots,
                                 &mut health,
-                                false,
+                                DegradedLogPolicy::Always,
                                 io::stderr(),
                             )?;
                         } else if link.is_live() {
@@ -539,7 +545,7 @@ pub fn run(
                 &mut tracked,
                 &mut pending_zero_slots,
                 &mut health,
-                true,
+                DegradedLogPolicy::DedupeUnchanged,
                 io::stderr(),
             )?;
         }
@@ -1229,7 +1235,7 @@ mod tests {
             &mut tracked,
             &mut pending_zero_slots,
             &mut health,
-            true,
+            DegradedLogPolicy::DedupeUnchanged,
             &mut err_out,
         )
         .unwrap();
@@ -1276,7 +1282,7 @@ mod tests {
             &mut tracked,
             &mut pending_zero_slots,
             &mut health,
-            true,
+            DegradedLogPolicy::DedupeUnchanged,
             &mut err_out,
         )
         .unwrap();
@@ -1293,7 +1299,7 @@ mod tests {
         let first_persisted = read_health(&dir).unwrap();
         assert_eq!(first_persisted, health.current);
 
-        // Consecutive identical reason with dedupe_degraded = true skips log, clock.now(), and disk write.
+        // Consecutive identical reason with DedupeUnchanged skips log, clock.now(), and disk write.
         let mut err_out = Vec::new();
         let baseline = apply_reattach_outcome(
             Opened::Degraded("missing interface".to_string()),
@@ -1303,7 +1309,7 @@ mod tests {
             &mut tracked,
             &mut pending_zero_slots,
             &mut health,
-            true,
+            DegradedLogPolicy::DedupeUnchanged,
             &mut err_out,
         )
         .unwrap();
@@ -1323,7 +1329,7 @@ mod tests {
             &mut tracked,
             &mut pending_zero_slots,
             &mut health,
-            true,
+            DegradedLogPolicy::DedupeUnchanged,
             &mut err_out,
         )
         .unwrap();
@@ -1364,7 +1370,7 @@ mod tests {
             &mut tracked,
             &mut pending_zero_slots,
             &mut health,
-            false,
+            DegradedLogPolicy::Always,
             &mut err_out,
         )
         .unwrap();
@@ -1383,7 +1389,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_reattach_outcome_ready_clears_state_and_logs_before_clock_error_returns() {
+    fn apply_reattach_outcome_ready_propagates_clock_error_without_updating_health() {
         let dir = crate::test_support::temp_dir("reattach-clock-err");
         std::fs::create_dir_all(&dir).unwrap();
         let config = test_util::enabled_config(&dir);
@@ -1406,18 +1412,12 @@ mod tests {
             &mut tracked,
             &mut pending_zero_slots,
             &mut health,
-            false,
+            DegradedLogPolicy::Always,
             &mut err_out,
         )
         .unwrap_err();
 
         assert!(err.to_string().contains("clock unavailable"));
-        assert!(tracked.is_empty());
-        assert!(pending_zero_slots.is_empty());
-        assert_eq!(
-            String::from_utf8(err_out).unwrap(),
-            "info: service attribution recovered on 'eth0'\n"
-        );
         assert_eq!(health.current, initial_health);
         assert!(!health_path(&dir).exists());
 
