@@ -37,6 +37,54 @@ pub trait Runtime {
     fn stdout_is_terminal(&self) -> bool {
         false
     }
+
+    fn stdout_terminal_width(&self) -> Option<usize> {
+        None
+    }
+}
+
+const STDOUT_FILENO: std::ffi::c_int = 1;
+
+#[cfg(target_env = "musl")]
+type IoctlRequest = std::ffi::c_int;
+#[cfg(not(target_env = "musl"))]
+type IoctlRequest = std::ffi::c_ulong;
+
+const TIOCGWINSZ: IoctlRequest = 0x5413;
+
+#[repr(C)]
+#[allow(dead_code)]
+struct WinSize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+unsafe extern "C" {
+    fn ioctl(fd: std::ffi::c_int, request: IoctlRequest, ...) -> std::ffi::c_int;
+}
+
+fn parse_terminal_columns(raw: &str) -> Option<usize> {
+    raw.trim().parse::<usize>().ok().filter(|&cols| cols > 0)
+}
+
+fn detect_stdout_terminal_width() -> Option<usize> {
+    let mut ws = WinSize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `ws` is a valid, properly aligned `struct winsize` buffer for `TIOCGWINSZ`.
+    let rc = unsafe { ioctl(STDOUT_FILENO, TIOCGWINSZ, &raw mut ws) };
+    if rc == 0 && ws.ws_col > 0 {
+        return Some(usize::from(ws.ws_col));
+    }
+    std::env::var("COLUMNS")
+        .ok()
+        .as_deref()
+        .and_then(parse_terminal_columns)
 }
 
 #[derive(Debug, Default)]
@@ -64,6 +112,10 @@ impl Runtime for LinuxRuntime {
 
     fn stdout_is_terminal(&self) -> bool {
         std::io::stdout().is_terminal()
+    }
+
+    fn stdout_terminal_width(&self) -> Option<usize> {
+        detect_stdout_terminal_width()
     }
 }
 
@@ -1412,6 +1464,9 @@ where
             };
             let source = runtime.counter_source(&interfaces);
             let interactive_tty = !json && !stream && runtime.stdout_is_terminal();
+            let tty_width = interactive_tty
+                .then(|| runtime.stdout_terminal_width())
+                .flatten();
             let opts = LiveOptions {
                 interface: label,
                 interfaces,
@@ -1419,6 +1474,7 @@ where
                 duration_secs,
                 json,
                 interactive_tty,
+                tty_width,
                 timezone,
             };
             match run_live(
@@ -1516,6 +1572,7 @@ mod tests {
         samples: Rc<RefCell<Vec<RawCounterSample>>>,
         live_steps: Rc<RefCell<VecDeque<MockLiveStep>>>,
         stdout_tty: bool,
+        stdout_width: Option<usize>,
     }
 
     impl MockRuntime {
@@ -1532,11 +1589,17 @@ mod tests {
                 samples: Rc::new(RefCell::new(samples)),
                 live_steps: Rc::new(RefCell::new(VecDeque::new())),
                 stdout_tty: false,
+                stdout_width: None,
             }
         }
 
         fn with_stdout_tty(mut self, stdout_tty: bool) -> Self {
             self.stdout_tty = stdout_tty;
+            self
+        }
+
+        fn with_stdout_width(mut self, stdout_width: Option<usize>) -> Self {
+            self.stdout_width = stdout_width;
             self
         }
 
@@ -1593,6 +1656,10 @@ mod tests {
 
         fn stdout_is_terminal(&self) -> bool {
             self.stdout_tty
+        }
+
+        fn stdout_terminal_width(&self) -> Option<usize> {
+            self.stdout_width
         }
     }
 
@@ -3503,6 +3570,164 @@ mod tests {
             assert!(out.is_empty());
             assert!(!err.is_empty());
         }
+    }
+
+    #[test]
+    fn parse_terminal_columns_handles_valid_and_invalid_values() {
+        assert_eq!(parse_terminal_columns("80"), Some(80));
+        assert_eq!(parse_terminal_columns("  120 \n"), Some(120));
+        assert_eq!(parse_terminal_columns("1"), Some(1));
+        assert_eq!(parse_terminal_columns("0"), None);
+        assert_eq!(parse_terminal_columns("-10"), None);
+        assert_eq!(parse_terminal_columns(""), None);
+        assert_eq!(parse_terminal_columns("   "), None);
+        assert_eq!(parse_terminal_columns("80px"), None);
+    }
+
+    #[test]
+    fn live_passes_stdout_terminal_width_only_in_interactive_tty_mode() {
+        // 80-col TTY: partial note degrades to compact [partial] and stays <= 79 chars.
+        let rt_80 = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            100,
+            vec![
+                iface_sample("eth0", 1_000, 2_000),
+                iface_sample("wg0", 500, 600),
+            ],
+        )
+        .with_stdout_tty(true)
+        .with_stdout_width(Some(80));
+        rt_80.push_live_step(
+            "2026-12-04T04:00:01Z",
+            101,
+            vec![iface_sample("eth0", 2_024, 4_048)],
+            false,
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "eth0+wg0", "--duration", "1"],
+                &rt_80,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let text_80 = String::from_utf8(out).unwrap();
+        let (before_summary, _) = text_80
+            .split_once("\n\neth0+wg0 summary")
+            .expect("TTY output must contain summary");
+        let frames: Vec<&str> = before_summary.split("\r\x1b[2K").skip(1).collect();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].ends_with("  [partial]"));
+        assert!(frames[0].chars().count() <= 79);
+
+        // 100-col TTY: partial note is truncated with ...] and stays <= 99 chars.
+        let rt_100 = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            100,
+            vec![
+                iface_sample("eth0", 1_000, 2_000),
+                iface_sample("wg0", 500, 600),
+            ],
+        )
+        .with_stdout_tty(true)
+        .with_stdout_width(Some(100));
+        rt_100.push_live_step(
+            "2026-12-04T04:00:01Z",
+            101,
+            vec![iface_sample("eth0", 2_024, 4_048)],
+            false,
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "eth0+wg0", "--duration", "1"],
+                &rt_100,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let text_100 = String::from_utf8(out).unwrap();
+        let (before_summary, _) = text_100
+            .split_once("\n\neth0+wg0 summary")
+            .expect("TTY output must contain summary");
+        let frames: Vec<&str> = before_summary.split("\r\x1b[2K").skip(1).collect();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].contains("  [partial: "));
+        assert!(frames[0].ends_with("...]"));
+        assert!(frames[0].chars().count() <= 99);
+
+        // Same narrow TTY runtime with --stream preserves the full untruncated partial note.
+        let rt_stream = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            100,
+            vec![
+                iface_sample("eth0", 1_000, 2_000),
+                iface_sample("wg0", 500, 600),
+            ],
+        )
+        .with_stdout_tty(true)
+        .with_stdout_width(Some(40));
+        rt_stream.push_live_step(
+            "2026-12-04T04:00:01Z",
+            101,
+            vec![iface_sample("eth0", 2_024, 4_048)],
+            false,
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "eth0+wg0", "--duration", "1", "--stream"],
+                &rt_stream,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let stream_text = String::from_utf8(out).unwrap();
+        assert!(stream_text.contains("  [partial: interface 'wg0' is not present]\n"));
+
+        // Same narrow TTY runtime with --json preserves the full note field.
+        let rt_json = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            100,
+            vec![
+                iface_sample("eth0", 1_000, 2_000),
+                iface_sample("wg0", 500, 600),
+            ],
+        )
+        .with_stdout_tty(true)
+        .with_stdout_width(Some(40));
+        rt_json.push_live_step(
+            "2026-12-04T04:00:01Z",
+            101,
+            vec![iface_sample("eth0", 2_024, 4_048)],
+            false,
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "eth0+wg0", "--duration", "1", "--json"],
+                &rt_json,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        let ndjson = String::from_utf8(out).unwrap();
+        let first_line = ndjson.lines().next().unwrap();
+        let v: serde_json::Value = serde_json::from_str(first_line).unwrap();
+        assert_eq!(v["note"], "interface 'wg0' is not present");
     }
 
     #[test]
