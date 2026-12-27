@@ -24,6 +24,7 @@ pub const LIVE_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_LIVE_INTERVAL_SECS: u32 = 1;
 pub const MAX_LIVE_INTERVAL_SECS: u32 = 60;
 pub const MAX_LIVE_DURATION_SECS: u32 = 86_400;
+pub const DEFAULT_TTY_WIDTH: usize = 80;
 
 const MIN_RATE_COL_WIDTH: usize = 12;
 
@@ -37,6 +38,7 @@ pub struct LiveOptions {
     pub duration_secs: Option<u32>,
     pub json: bool,
     pub interactive_tty: bool,
+    pub tty_width: Option<usize>,
     pub timezone: TimeZone,
 }
 
@@ -619,16 +621,78 @@ fn format_local_second(rfc3339: &str, tz: &TimeZone) -> String {
     }
 }
 
+fn format_rate_line(record: &LiveSampleRecord) -> String {
+    format!(
+        "  rx: {:>width$}  |  tx: {:>width$}  |  total: {:>width$}",
+        format_rate_per_sec(record.rx_bytes_per_sec),
+        format_rate_per_sec(record.tx_bytes_per_sec),
+        format_rate_per_sec(record.total_bytes_per_sec),
+        width = MIN_RATE_COL_WIDTH,
+    )
+}
+
+fn effective_tty_line_width(tty_width: Option<usize>) -> usize {
+    let cols = tty_width.filter(|&w| w > 0).unwrap_or(DEFAULT_TTY_WIDTH);
+    if cols > 1 { cols.saturating_sub(1) } else { 1 }
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut out: String = text.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+fn render_sample_line_for_tty(record: &LiveSampleRecord, max_width: usize) -> String {
+    match record.status {
+        LiveSampleStatus::Ok => {
+            let base = format_rate_line(record);
+            let Some(note) = record.note.as_deref().filter(|s| !s.is_empty()) else {
+                return truncate_with_ellipsis(&base, max_width);
+            };
+
+            let base_len = base.chars().count();
+            let note_len = note.chars().count();
+            const PARTIAL_PREFIX: &str = "  [partial: ";
+            const PARTIAL_SUFFIX: &str = "]";
+            const PARTIAL_TRUNCATED_SUFFIX: &str = "...]";
+            const PARTIAL_COMPACT: &str = "  [partial]";
+
+            if base_len + PARTIAL_PREFIX.len() + note_len + PARTIAL_SUFFIX.len() <= max_width {
+                return format!("{base}{PARTIAL_PREFIX}{note}{PARTIAL_SUFFIX}");
+            }
+
+            let truncated_overhead =
+                base_len + PARTIAL_PREFIX.len() + PARTIAL_TRUNCATED_SUFFIX.len();
+            if max_width > truncated_overhead {
+                let avail_note_chars = max_width - truncated_overhead;
+                let prefix: String = note.chars().take(avail_note_chars).collect();
+                return format!("{base}{PARTIAL_PREFIX}{prefix}{PARTIAL_TRUNCATED_SUFFIX}");
+            }
+
+            let compact = format!("{base}{PARTIAL_COMPACT}");
+            if base_len + PARTIAL_COMPACT.len() <= max_width {
+                compact
+            } else {
+                truncate_with_ellipsis(&compact, max_width)
+            }
+        }
+        LiveSampleStatus::Waiting | LiveSampleStatus::Reset => {
+            let full = render_sample_line(record);
+            truncate_with_ellipsis(&full, max_width)
+        }
+    }
+}
+
 pub fn render_sample_line(record: &LiveSampleRecord) -> String {
     match record.status {
         LiveSampleStatus::Ok => {
-            let mut line = format!(
-                "  rx: {:>width$}  |  tx: {:>width$}  |  total: {:>width$}",
-                format_rate_per_sec(record.rx_bytes_per_sec),
-                format_rate_per_sec(record.tx_bytes_per_sec),
-                format_rate_per_sec(record.total_bytes_per_sec),
-                width = MIN_RATE_COL_WIDTH,
-            );
+            let mut line = format_rate_line(record);
             if let Some(note) = record.note.as_deref().filter(|s| !s.is_empty()) {
                 let _ = write!(line, "  [partial: {note}]");
             }
@@ -651,12 +715,15 @@ pub fn render_sample_line(record: &LiveSampleRecord) -> String {
 pub fn render_sample_output(
     record: &LiveSampleRecord,
     interactive_tty: bool,
+    tty_width: Option<usize>,
     tz: &TimeZone,
 ) -> String {
-    let body = render_sample_line(record);
     if interactive_tty {
+        let max_width = effective_tty_line_width(tty_width);
+        let body = render_sample_line_for_tty(record, max_width);
         format!("\r\x1b[2K{body}")
     } else {
+        let body = render_sample_line(record);
         format!("{}{body}\n", format_local_second(&record.timestamp, tz))
     }
 }
@@ -757,7 +824,12 @@ fn emit_live_record<W: Write>(
         json.push('\n');
         json
     } else {
-        render_sample_output(record, interactive_tty, &options.timezone)
+        render_sample_output(
+            record,
+            interactive_tty,
+            options.tty_width,
+            &options.timezone,
+        )
     };
     if !write_and_flush(out, &line)? {
         return Ok(false);
@@ -1054,6 +1126,7 @@ mod tests {
             duration_secs: Some(6),
             json: true,
             interactive_tty: false,
+            tty_width: None,
             timezone: TimeZone::UTC,
         };
         let mut out = Vec::new();
@@ -1119,6 +1192,7 @@ mod tests {
             duration_secs: None,
             json: false,
             interactive_tty: false,
+            tty_width: None,
             timezone: TimeZone::UTC,
         };
         let mut out = Vec::new();
@@ -1178,6 +1252,7 @@ mod tests {
                 duration_secs,
                 json: false,
                 interactive_tty: false,
+                tty_width: None,
                 timezone: TimeZone::UTC,
             };
             let mut out = Vec::new();
@@ -1220,6 +1295,7 @@ mod tests {
             duration_secs: Some(5),
             json: false,
             interactive_tty: true,
+            tty_width: None,
             timezone: TimeZone::UTC,
         };
         let mut out = Vec::new();
@@ -1281,6 +1357,7 @@ mod tests {
             duration_secs: Some(3),
             json: false,
             interactive_tty: false,
+            tty_width: None,
             timezone: tz,
         };
         let mut out = Vec::new();
@@ -1341,6 +1418,7 @@ mod tests {
             duration_secs: None,
             json: false,
             interactive_tty: false,
+            tty_width: None,
             timezone: TimeZone::UTC,
         };
 
@@ -1556,6 +1634,7 @@ mod tests {
             duration_secs: None,
             json: false,
             interactive_tty: true,
+            tty_width: None,
             timezone: TimeZone::UTC,
         };
         let mut wrote_tty_line = false;
@@ -1619,6 +1698,7 @@ mod tests {
             duration_secs: None,
             json: false,
             interactive_tty: false,
+            tty_width: None,
             timezone: TimeZone::UTC,
         };
 
@@ -1702,6 +1782,7 @@ mod tests {
             duration_secs: Some(4),
             json: false,
             interactive_tty: true,
+            tty_width: Some(140),
             timezone: TimeZone::UTC,
         };
         let mut out = Vec::new();
@@ -1719,6 +1800,13 @@ mod tests {
 
         let frames: Vec<&str> = before_summary.split("\r\x1b[2K").skip(1).collect();
         assert_eq!(frames.len(), 4);
+        for frame in &frames {
+            assert!(
+                frame.chars().count() <= 139,
+                "frame exceeded 140-col TTY limit: {frame:?} ({} chars)",
+                frame.chars().count()
+            );
+        }
         assert!(!frames[0].contains("[partial:"));
         assert!(frames[1].contains("  [partial: interface 'wg0' is not present]"));
         assert!(
@@ -1727,6 +1815,140 @@ mod tests {
         assert!(!frames[3].contains("[partial:"));
 
         assert!(after_summary.contains("  note: 2 of 4 samples had partial interface data\n"));
+    }
+
+    #[test]
+    fn render_sample_output_tty_truncates_partial_waiting_and_reset_by_terminal_width() {
+        let partial_record = LiveSampleRecord {
+            schema_version: LIVE_SCHEMA_VERSION,
+            kind: "sample",
+            timestamp: "2026-12-04T04:00:02Z".to_string(),
+            interface: "eth0+wg0".to_string(),
+            interval_secs: 1.0,
+            status: LiveSampleStatus::Ok,
+            rx_bytes: 1_024,
+            tx_bytes: 512,
+            total_bytes: 1_536,
+            rx_bytes_per_sec: 1_024.0,
+            tx_bytes_per_sec: 512.0,
+            total_bytes_per_sec: 1_536.0,
+            note: Some("wg0: interface reappeared; baseline re-established".to_string()),
+        };
+        let waiting_record = LiveSampleRecord {
+            status: LiveSampleStatus::Waiting,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            total_bytes: 0,
+            rx_bytes_per_sec: 0.0,
+            tx_bytes_per_sec: 0.0,
+            total_bytes_per_sec: 0.0,
+            note: Some(
+                "interfaces 'enp1s0f0, wireguard0, tailscale0, docker_br0' are not present"
+                    .to_string(),
+            ),
+            ..partial_record.clone()
+        };
+        let reset_record = LiveSampleRecord {
+            status: LiveSampleStatus::Reset,
+            note: Some(
+                "eth0: interface reappeared; baseline re-established; wg0: interface reappeared; baseline re-established"
+                    .to_string(),
+            ),
+            ..waiting_record.clone()
+        };
+
+        // 1. Default (None / Some(0)) falls back to 80 cols -> max 79 chars.
+        for width in [None, Some(0), Some(80)] {
+            let out = render_sample_output(&partial_record, true, width, &TimeZone::UTC);
+            let body = out.strip_prefix("\r\x1b[2K").unwrap();
+            assert!(body.ends_with("  [partial]"), "got: {body:?}");
+            assert!(body.chars().count() <= 79);
+
+            let wait_out = render_sample_output(&waiting_record, true, width, &TimeZone::UTC);
+            let wait_body = wait_out.strip_prefix("\r\x1b[2K").unwrap();
+            assert!(wait_body.starts_with("  waiting: "));
+            assert!(wait_body.ends_with("..."));
+            assert_eq!(wait_body.chars().count(), 79);
+
+            let reset_out = render_sample_output(&reset_record, true, width, &TimeZone::UTC);
+            let reset_body = reset_out.strip_prefix("\r\x1b[2K").unwrap();
+            assert!(reset_body.starts_with("  reset: "));
+            assert!(reset_body.ends_with("..."));
+            assert_eq!(reset_body.chars().count(), 79);
+        }
+
+        // 2. 100 cols -> max 99 chars: partial note truncated with ...], waiting fits, reset truncated.
+        let out_100 = render_sample_output(&partial_record, true, Some(100), &TimeZone::UTC);
+        let body_100 = out_100.strip_prefix("\r\x1b[2K").unwrap();
+        assert!(body_100.contains("  [partial: wg0: interface"));
+        assert!(body_100.ends_with("...]"));
+        assert_eq!(body_100.chars().count(), 99);
+
+        let wait_100 = render_sample_output(&waiting_record, true, Some(100), &TimeZone::UTC);
+        let wait_body_100 = wait_100.strip_prefix("\r\x1b[2K").unwrap();
+        assert_eq!(wait_body_100, render_sample_line(&waiting_record));
+        assert!(wait_body_100.chars().count() <= 99);
+
+        let reset_100 = render_sample_output(&reset_record, true, Some(100), &TimeZone::UTC);
+        let reset_body_100 = reset_100.strip_prefix("\r\x1b[2K").unwrap();
+        assert!(reset_body_100.ends_with("..."));
+        assert_eq!(reset_body_100.chars().count(), 99);
+
+        // 3. 140 cols -> max 139 chars: full partial note preserved, reset fits.
+        let out_140 = render_sample_output(&partial_record, true, Some(140), &TimeZone::UTC);
+        let body_140 = out_140.strip_prefix("\r\x1b[2K").unwrap();
+        assert!(
+            body_140.ends_with("  [partial: wg0: interface reappeared; baseline re-established]")
+        );
+        assert!(body_140.chars().count() <= 139);
+
+        let reset_140 = render_sample_output(&reset_record, true, Some(140), &TimeZone::UTC);
+        let reset_body_140 = reset_140.strip_prefix("\r\x1b[2K").unwrap();
+        assert_eq!(reset_body_140, render_sample_line(&reset_record));
+        assert!(reset_body_140.chars().count() <= 139);
+
+        // 4. Very narrow terminal (40 cols -> max 39 chars) truncates entire line with ellipsis.
+        let out_40 = render_sample_output(&partial_record, true, Some(40), &TimeZone::UTC);
+        let body_40 = out_40.strip_prefix("\r\x1b[2K").unwrap();
+        assert!(body_40.ends_with("..."));
+        assert_eq!(body_40.chars().count(), 39);
+
+        let wait_40 = render_sample_output(&waiting_record, true, Some(40), &TimeZone::UTC);
+        let wait_body_40 = wait_40.strip_prefix("\r\x1b[2K").unwrap();
+        assert!(wait_body_40.ends_with("..."));
+        assert_eq!(wait_body_40.chars().count(), 39);
+
+        // 5. Extreme narrow widths and multi-byte UTF-8 notes never panic or exceed limit.
+        let unicode_record = LiveSampleRecord {
+            note: Some("网卡eth0重新上线；基线已重建".to_string()),
+            ..partial_record.clone()
+        };
+        for cols in [1usize, 2, 3, 4, 5, 10, 65, 74, 75, 80, 85] {
+            let expected_max = if cols > 1 { cols - 1 } else { 1 };
+            for rec in [
+                &partial_record,
+                &waiting_record,
+                &reset_record,
+                &unicode_record,
+            ] {
+                let rendered = render_sample_output(rec, true, Some(cols), &TimeZone::UTC);
+                let body = rendered.strip_prefix("\r\x1b[2K").unwrap();
+                assert!(
+                    body.chars().count() <= expected_max,
+                    "cols={cols} expected <= {expected_max}, got {} ({body:?})",
+                    body.chars().count()
+                );
+            }
+        }
+
+        // 6. Non-TTY (--stream / pipe) ignores tty_width and preserves full untruncated notes.
+        let stream_partial = render_sample_output(&partial_record, false, Some(40), &TimeZone::UTC);
+        assert!(
+            stream_partial
+                .ends_with("  [partial: wg0: interface reappeared; baseline re-established]\n")
+        );
+        let stream_reset = render_sample_output(&reset_record, false, Some(40), &TimeZone::UTC);
+        assert!(stream_reset.contains(reset_record.note.as_deref().unwrap()));
     }
 
     #[test]
@@ -1779,6 +2001,7 @@ mod tests {
             duration_secs: Some(3),
             json: false,
             interactive_tty: false,
+            tty_width: None,
             timezone: TimeZone::get("Asia/Shanghai").unwrap(),
         };
         let mut out = Vec::new();
@@ -1850,6 +2073,7 @@ mod tests {
             duration_secs: Some(2),
             json: true,
             interactive_tty: false,
+            tty_width: None,
             timezone: TimeZone::UTC,
         };
         let mut healthy_out = Vec::new();
