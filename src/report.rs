@@ -188,6 +188,10 @@ mod tests {
         let table = report.render_table(&cfg.timezone());
         assert!(table.contains("no samples yet"));
         assert!(table.contains("--"));
+        let compact = report.render_compact();
+        assert_eq!(compact.lines().count(), 1, "{compact}");
+        assert!(compact.ends_with(" [no samples]\n"), "{compact}");
+        assert!(!compact.contains("[stale"), "{compact}");
 
         // Missing interface note rendered in table and compact output
         let mut missing_report = report.clone();
@@ -197,11 +201,140 @@ mod tests {
                 .render_table(&cfg.timezone())
                 .contains("is currently missing")
         );
-        assert!(missing_report.render_compact().contains("[missing]"));
+        let missing_compact = missing_report.render_compact();
+        assert_eq!(missing_compact.lines().count(), 1, "{missing_compact}");
+        assert!(
+            missing_compact.ends_with(" [missing] [no samples]\n"),
+            "{missing_compact}"
+        );
 
         // Unknown interface rejected clearly
         let err = build_status(&cfg, Some("eth9"), midnight, &store).unwrap_err();
         assert!(err.to_string().contains("not configured"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_status_unifies_no_samples_missing_health_and_sampled_zero_traffic() {
+        let dir = temp_dir("compact-health-tags");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [services]
+            enabled = true
+            units = ["app.service"]
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let store = LedgerStore::new(&dir);
+        let midnight: Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
+
+        // 1. Empty ledger: status --all --compact marks every interface with [no samples]
+        //    and never [stale], preserving [missing] before [no samples].
+        let mut all_empty = build_all_status(&cfg, midnight, &store).unwrap();
+        all_empty.interfaces[1].missing = true;
+        let all_empty_compact = all_empty.render_compact();
+        let lines: Vec<&str> = all_empty_compact.lines().collect();
+        assert_eq!(lines.len(), 2, "{all_empty_compact}");
+        assert!(lines[0].starts_with("eth0 "), "{}", lines[0]);
+        assert!(lines[0].ends_with(" [no samples]"), "{}", lines[0]);
+        assert!(!lines[0].contains("[stale"), "{}", lines[0]);
+        assert!(lines[1].starts_with("wg0 "), "{}", lines[1]);
+        assert!(
+            lines[1].ends_with(" [missing] [no samples]"),
+            "{}",
+            lines[1]
+        );
+        assert!(!lines[1].contains("[stale"), "{}", lines[1]);
+
+        // 2. Empty ledger with collect_health (multi-line reason) and missing=true on primary:
+        //    service_compact_suffix (bpf=...) appears before [missing] [no samples], single line.
+        crate::collect::write_health(
+            &dir,
+            &crate::collect::CollectHealth::new(
+                crate::collect::BpfHealth::Degraded,
+                "attach failed:\nclsact",
+                "2026-12-01T00:00:00Z",
+            ),
+        )
+        .unwrap();
+        let mut degraded_empty = build_status(&cfg, None, midnight, &store).unwrap();
+        degraded_empty.missing = true;
+        let degraded_compact = degraded_empty.render_compact();
+        assert_eq!(degraded_compact.lines().count(), 1, "{degraded_compact}");
+        assert!(
+            degraded_compact
+                .ends_with(" bpf=degraded (attach failed: clsact) [missing] [no samples]\n"),
+            "{degraded_compact}"
+        );
+
+        let mut all_degraded_empty = build_all_status(&cfg, midnight, &store).unwrap();
+        all_degraded_empty.interfaces[0].missing = true;
+        let all_degraded_compact = all_degraded_empty.render_compact();
+        let all_degraded_lines: Vec<&str> = all_degraded_compact.lines().collect();
+        assert_eq!(all_degraded_lines.len(), 2, "{all_degraded_compact}");
+        assert!(
+            all_degraded_lines[0]
+                .ends_with(" bpf=degraded (attach failed: clsact) [missing] [no samples]"),
+            "{}",
+            all_degraded_lines[0]
+        );
+        assert!(
+            all_degraded_lines[1].ends_with(" [no samples]"),
+            "{}",
+            all_degraded_lines[1]
+        );
+        assert!(
+            !all_degraded_lines[1].contains("bpf="),
+            "{}",
+            all_degraded_lines[1]
+        );
+
+        // 3. Normal sampled zero-traffic ledger (updated_at = Some, est = --):
+        //    never emits [no samples] or [stale] in status --compact or status --all --compact.
+        let lock = store.lock_exclusive().unwrap();
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-01T00:00:00Z".to_string());
+        state.active_day = Some(DayBucket::new(Date::constant(2026, 12, 1)));
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let zero_status = build_status(&cfg, None, midnight, &store).unwrap();
+        let zero_compact = zero_status.render_compact();
+        assert_eq!(zero_compact.lines().count(), 1, "{zero_compact}");
+        assert!(
+            zero_compact.contains("today=0 B (rx=0 B tx=0 B) month=0 B avg=0 B/d est=--"),
+            "{zero_compact}"
+        );
+        assert!(!zero_compact.contains("[no samples]"), "{zero_compact}");
+        assert!(!zero_compact.contains("[stale"), "{zero_compact}");
+
+        let all_zero = build_all_status(&cfg, midnight, &store).unwrap();
+        let all_zero_compact = all_zero.render_compact();
+        let all_zero_lines: Vec<&str> = all_zero_compact.lines().collect();
+        assert_eq!(all_zero_lines.len(), 2, "{all_zero_compact}");
+        for line in all_zero_lines {
+            assert!(
+                line.contains("today=0 B (rx=0 B tx=0 B) month=0 B avg=0 B/d est=--"),
+                "{line}"
+            );
+            assert!(!line.contains("[no samples]"), "{line}");
+            assert!(!line.contains("[stale"), "{line}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1067,7 +1200,10 @@ mod tests {
         assert!(!empty_status.stale);
         assert_eq!(empty_status.stale_age_seconds, None);
         assert!(!empty_status.render_table(&cfg.timezone()).contains("stale"));
-        assert!(!empty_status.render_compact().contains("[stale"));
+        let empty_compact = empty_status.render_compact();
+        assert_eq!(empty_compact.lines().count(), 1, "{empty_compact}");
+        assert!(empty_compact.contains("[no samples]"), "{empty_compact}");
+        assert!(!empty_compact.contains("[stale"), "{empty_compact}");
         let empty_status_json: serde_json::Value =
             serde_json::from_str(&empty_status.render_json()).unwrap();
         assert_eq!(empty_status_json["stale"], false);
@@ -1130,7 +1266,9 @@ mod tests {
         assert!(!fresh_status.stale);
         assert_eq!(fresh_status.stale_age_seconds, None);
         assert!(!fresh_status.render_table(&cfg.timezone()).contains("stale"));
-        assert!(!fresh_status.render_compact().contains("[stale"));
+        let fresh_compact = fresh_status.render_compact();
+        assert!(!fresh_compact.contains("[stale"), "{fresh_compact}");
+        assert!(!fresh_compact.contains("[no samples]"), "{fresh_compact}");
         let fresh_history = build_history(
             &cfg,
             None,

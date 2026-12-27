@@ -172,7 +172,7 @@ services (primary eth0):
 
 `--json` 可以多出 `quota`、`services`、`unattributed`、`stale_age_seconds` 和 `collect_health`。这些可选字段在不需要时不出现，`stale` 始终输出布尔值，`schema_version` 仍是 1。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，`services` 和 `unattributed` 不会出现；其中关闭服务统计时，若 `collect-health.json` 仍为 `ok` 或 `degraded`（尚未重启）或文件不可读，主网卡视图仍会输出 `collect_health`，而正常关闭态（`off` 或无健康文件）不输出。
 
-如果 `current.json` 的最后更新时间距今超过 3 个采集周期（180 秒），`status` 标题会在更新时间后标出 `stale <时长>`，`--compact` 会在行尾追加 `[stale <时长>]`，`--json` 会将 `stale` 设为 `true` 并附带 `stale_age_seconds`。还没有任何样本，或时间戳超前于当前系统时间时，不会误报过期。
+如果 `current.json` 的最后更新时间距今超过 3 个采集周期（180 秒），`status` 标题会在更新时间后标出 `stale <时长>`，`--json` 会将 `stale` 设为 `true` 并附带 `stale_age_seconds`；还没有任何样本，或时间戳超前于当前系统时间时，不会误报过期。`--compact`（含 `--all --compact`）会在行尾按固定顺序追加健康度标记：目标网卡缺失时追加 `[missing]`，尚无任何采样时追加 `[no samples]`，数据过期时追加 `[stale <时长>]`（或 `[stale]`），与 `alert` 文本模式保持一致。
 
 `collect-health.json` 里 `bpf` 为 `degraded` 或 `off`，或者 `bpf` 为 `ok` 但 `reason` 非空（例如 cgroup 扫描触及节点上限）时，服务段会先打印这个状态和原因；当配置已关闭 `services.enabled` 但 `collect-health.json` 仍为 `ok` 或 `degraded` 时，主网卡视图也会打印该状态并附带需执行 `systemctl restart netledger.service` 的提示（原原因非空时以 `"; "` 拼接保留），而正常 `off` 或无健康文件时保持静默。没有真实的服务字节时，不打印全是 0 的服务表。`--compact` 把同一条原因放在行尾，例如 `bpf=degraded (attach failed: clsact)` 或 `bpf=ok (...)`。原因是空的时候只写 `bpf=degraded` 或 `bpf=off`（开启服务统计且 `bpf=ok` 且原因为空时不输出）。原因里的换行和多余空白会并成一个空格，整行仍然只有一行。
 
