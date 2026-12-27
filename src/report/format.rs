@@ -130,17 +130,13 @@ impl StatusSection<'_> {
             line.push(' ');
             line.push_str(&suffix);
         }
-        if self.missing {
-            line.push_str(" [missing]");
-        }
-        if self.stale {
-            match self.stale_age_seconds {
-                Some(age) => {
-                    let _ = write!(line, " [stale {}]", format_stale_age(age));
-                }
-                None => line.push_str(" [stale]"),
-            }
-        }
+        append_health_tags(
+            &mut line,
+            self.missing,
+            self.updated_at,
+            self.stale,
+            self.stale_age_seconds,
+        );
         line.push('\n');
         line
     }
@@ -349,26 +345,42 @@ impl AlertReport {
                 self.warn_percent,
             ),
         };
-        if self.missing {
-            line.push_str(" [missing]");
-        }
-        if self.updated_at.is_none() {
-            line.push_str(" [no samples]");
-        }
-        if self.stale {
-            match self.stale_age_seconds {
-                Some(age) => {
-                    let _ = write!(line, " [stale {}]", format_stale_age(age));
-                }
-                None => line.push_str(" [stale]"),
-            }
-        }
+        append_health_tags(
+            &mut line,
+            self.missing,
+            self.updated_at.as_deref(),
+            self.stale,
+            self.stale_age_seconds,
+        );
         line.push('\n');
         line
     }
 
     pub fn render_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("AlertReport serialization never fails")
+    }
+}
+
+fn append_health_tags(
+    out: &mut String,
+    missing: bool,
+    updated_at: Option<&str>,
+    stale: bool,
+    stale_age_seconds: Option<u64>,
+) {
+    if missing {
+        out.push_str(" [missing]");
+    }
+    if updated_at.is_none() {
+        out.push_str(" [no samples]");
+    }
+    if stale {
+        match stale_age_seconds {
+            Some(age) => {
+                let _ = write!(out, " [stale {}]", format_stale_age(age));
+            }
+            None => out.push_str(" [stale]"),
+        }
     }
 }
 
