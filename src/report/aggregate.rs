@@ -562,7 +562,7 @@ pub fn build_all_status(
             missing: status.missing,
             today: status.today,
             month: status.month,
-            quota: status.quota,
+            quota: if iface.primary { status.quota } else { None },
             services: status.services,
             unattributed: status.unattributed,
             collect_health: status.collect_health,

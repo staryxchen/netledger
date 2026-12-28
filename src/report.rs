@@ -2938,6 +2938,10 @@ mod tests {
         assert!(all_table.contains("  today:   "), "{all_table}");
         assert!(all_table.contains("  cycle:   "), "{all_table}");
         // Boundary 1000.00 GiB quota with overage + exceeded estimate (eth0: 1100 GiB = 1.07 TiB)
+        assert!(all_report.interfaces[0].primary);
+        assert!(all_report.interfaces[0].quota.is_some());
+        assert!(!all_report.interfaces[1].primary);
+        assert!(all_report.interfaces[1].quota.is_none());
         assert!(
             all_table.contains("  quota: 1.07 TiB / 1000.00 GiB (110.0%, 100.00 GiB over)\n"),
             "{all_table}"
@@ -2946,12 +2950,224 @@ mod tests {
             all_table.contains("         status: exceeded, est: 151.6% (exceeded)\n"),
             "{all_table}"
         );
-        // No-estimate interface (wg0: 150 GiB / 1000 GiB) shows status-only second line
+        assert_eq!(all_table.matches("  quota: ").count(), 1, "{all_table}");
+        assert!(!all_table.contains("         status: ok\n"), "{all_table}");
+
+        // Explicit secondary query (-i wg0, no cursor -> no estimate) still renders status-only second line within 80 columns.
+        let wg0_report = build_status(&cfg, Some("wg0"), now, &store).unwrap();
+        let wg0_table = wg0_report.render_table(&cfg.timezone());
+        for line in wg0_table.lines() {
+            assert!(
+                line.len() <= 80,
+                "status -i wg0 line exceeded 80 columns ({} chars): {line:?}\n{wg0_table}",
+                line.len()
+            );
+        }
         assert!(
-            all_table.contains("  quota: 150.00 GiB / 1000.00 GiB (15.0%, 850.00 GiB remaining)\n"),
-            "{all_table}"
+            wg0_table.contains("  quota: 150.00 GiB / 1000.00 GiB (15.0%, 850.00 GiB remaining)\n"),
+            "{wg0_table}"
         );
-        assert!(all_table.contains("         status: ok\n"), "{all_table}");
+        assert!(wg0_table.contains("         status: ok\n"), "{wg0_table}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_all_scopes_quota_to_primary_interface_only() {
+        let dir = temp_dir("status-all-primary-quota");
+        let gib = crate::config::BYTES_PER_GIB;
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let dec14 = Date::constant(2026, 12, 14);
+        let mut earlier = DayBucket::new(dec14);
+        earlier.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(500 * gib, 400 * gib),
+        );
+        earlier.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(10 * gib, 5 * gib),
+        );
+
+        let jan5 = Date::constant(2027, 1, 5);
+        let mut active = DayBucket::new(jan5);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(20 * gib, 10 * gib),
+        );
+        active.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(2 * gib, 3 * gib),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2027-01-05T12:00:00Z".to_string());
+        state.active_day = Some(active);
+        for iface in ["eth0", "wg0"] {
+            state.cursors.interfaces.insert(
+                iface.to_string(),
+                EntityCursor {
+                    boot_id: "b1".to_string(),
+                    generation_id: 2,
+                    boot_time_ns: 100,
+                    wall_time: "2027-01-05T12:00:00Z".to_string(),
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    missing: false,
+                },
+            );
+        }
+        store
+            .commit(&lock, &BTreeMap::from([(dec14, earlier)]), &state)
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2027-01-05T12:00:00Z".parse().unwrap();
+
+        // 1. Custom reset_day > 1 with secondary listed before primary to verify config-order independence.
+        let custom_cfg = Config::from_toml_str(&format!(
+            r#"
+[general]
+data_dir = "{}"
+timezone = "UTC"
+
+[[interfaces]]
+name = "wg0"
+primary = false
+
+[[interfaces]]
+name = "eth0"
+primary = true
+
+[billing]
+reset_day = 14
+monthly_quota_gib = 1000
+warn_percent = 80
+"#,
+            dir.display()
+        ))
+        .unwrap();
+
+        let report = build_all_status(&custom_cfg, now, &store).unwrap();
+        assert_eq!(report.interfaces.len(), 2);
+        assert_eq!(report.interfaces[0].interface, "wg0");
+        assert!(!report.interfaces[0].primary);
+        assert!(report.interfaces[0].quota.is_none());
+        assert_eq!(report.interfaces[1].interface, "eth0");
+        assert!(report.interfaces[1].primary);
+        let primary_quota = report.interfaces[1].quota.as_ref().unwrap();
+        assert_eq!(primary_quota.used_bytes, 930 * gib);
+        assert_eq!(primary_quota.state, QuotaLevel::Warning);
+
+        // Table: quota lines appear only under eth0 [primary], never under wg0.
+        let table = report.render_table(&custom_cfg.timezone());
+        let eth0_pos = table.find("eth0 [primary]").unwrap();
+        let (wg0_section, eth0_section) = table.split_at(eth0_pos);
+        assert!(!wg0_section.contains("quota:"), "{table}");
+        assert!(!wg0_section.contains("status:"), "{table}");
+        assert!(
+            wg0_section.contains("  period: 2026-12-14..2027-01-13\n"),
+            "{table}"
+        );
+        assert!(
+            eth0_section
+                .contains("  quota: 930.00 GiB / 1000.00 GiB (93.0%, 70.00 GiB remaining)\n"),
+            "{table}"
+        );
+        assert!(
+            eth0_section.contains("         status: warning,"),
+            "{table}"
+        );
+
+        // Compact: wg0 omits quota=/rem=/over= and keeps period=...; eth0 includes quota= and rem=.
+        let compact = report.render_compact();
+        let lines: Vec<&str> = compact.lines().collect();
+        assert_eq!(lines.len(), 2, "{compact}");
+        assert!(lines[0].starts_with("wg0 "), "{compact}");
+        assert!(!lines[0].contains("quota="), "{compact}");
+        assert!(!lines[0].contains("rem="), "{compact}");
+        assert!(!lines[0].contains("over="), "{compact}");
+        assert!(
+            lines[0].contains("period=2026-12-14..2027-01-13"),
+            "{compact}"
+        );
+        assert!(lines[1].starts_with("eth0 "), "{compact}");
+        assert!(
+            lines[1].contains("quota=930.00 GiB/1000.00 GiB (93.0%, warning)"),
+            "{compact}"
+        );
+        assert!(lines[1].contains("rem=70.00 GiB"), "{compact}");
+
+        // JSON: schema_version stays 1, wg0 omits "quota" key, eth0 includes "quota" object.
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        let ifaces = json["interfaces"].as_array().unwrap();
+        assert_eq!(ifaces.len(), 2);
+        assert_eq!(ifaces[0]["interface"], "wg0");
+        assert!(ifaces[0].get("quota").is_none(), "{json}");
+        assert_eq!(ifaces[1]["interface"], "eth0");
+        assert_eq!(ifaces[1]["quota"]["used_bytes"], 930 * gib);
+        assert_eq!(ifaces[1]["quota"]["state"], "warning");
+
+        // 2. Default reset_day = 1: secondary omits quota= and period= in compact mode.
+        let default_cfg = Config::from_toml_str(&format!(
+            r#"
+[general]
+data_dir = "{}"
+timezone = "UTC"
+
+[[interfaces]]
+name = "eth0"
+primary = true
+
+[[interfaces]]
+name = "wg0"
+primary = false
+
+[billing]
+monthly_quota_gib = 100
+warn_percent = 80
+"#,
+            dir.display()
+        ))
+        .unwrap();
+
+        let default_report = build_all_status(&default_cfg, now, &store).unwrap();
+        assert!(default_report.interfaces[0].quota.is_some());
+        assert!(default_report.interfaces[1].quota.is_none());
+        let default_compact = default_report.render_compact();
+        let default_lines: Vec<&str> = default_compact.lines().collect();
+        assert_eq!(default_lines.len(), 2, "{default_compact}");
+        assert!(
+            default_lines[0].contains("quota=30.00 GiB/100.00 GiB"),
+            "{default_compact}"
+        );
+        assert!(
+            default_lines[0].contains("rem=70.00 GiB"),
+            "{default_compact}"
+        );
+        assert!(default_lines[1].starts_with("wg0 "), "{default_compact}");
+        assert!(!default_lines[1].contains("quota="), "{default_compact}");
+        assert!(!default_lines[1].contains("rem="), "{default_compact}");
+        assert!(!default_lines[1].contains("period="), "{default_compact}");
+
+        // 3. Explicit single-target queries (-i wg0, -i eth0+wg0) and alert keep quota calculation.
+        let wg0_status = build_status(&custom_cfg, Some("wg0"), now, &store).unwrap();
+        assert_eq!(wg0_status.quota.as_ref().unwrap().used_bytes, 20 * gib);
+        let merged_status = build_status(&custom_cfg, Some("eth0+wg0"), now, &store).unwrap();
+        assert_eq!(merged_status.quota.as_ref().unwrap().used_bytes, 950 * gib);
+        let merged_alert = build_alert(
+            &custom_cfg,
+            Some("eth0+wg0"),
+            AlertMode::Actual,
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(merged_alert.used_bytes, 950 * gib);
+        assert_eq!(merged_alert.status, QuotaLevel::Warning);
 
         let _ = fs::remove_dir_all(&dir);
     }
