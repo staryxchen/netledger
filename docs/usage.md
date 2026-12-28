@@ -138,7 +138,7 @@ netledger status --check-quota
 
 `-i`/`--interface` 支持用 `+` 合并查询多块已配置网卡（例如 `-i eth0+wg0`），会将所选网卡的今日与本月流量累加输出。解析时会先按精确名称匹配已配置网卡（以兼容名称本身包含 `+` 的网卡），再按 `+` 拆分并拒绝空分段、重复网卡或未配置网卡（退出码 1）。合并查询中，只要任一所选网卡当前缺失就会标记 `missing = true`，线性估算以所选网卡中最新的游标时刻为锚点，且不展示服务核对段（服务归属仍仅限单个主网卡）。
 
-加上 `--all` 时，按配置文件里的顺序一次列出所有已配置网卡，并在主网卡标题后标出 `[primary]`，各网卡共用列宽且保留缺失网卡提示。`--all --compact` 为每块网卡输出一行紧凑摘要；`--all --json` 输出带 `schema_version`（1）、`timezone`、`updated_at`、`anomalies`、`stale`（以及过期时的 `stale_age_seconds`）和 `interfaces` 数组的 JSON 对象，全局 `anomalies` 只出现在顶层而不在各网卡条目里重复。开启服务统计时，`--all` 只在主网卡条目里展示服务核对和 `collect_health`，次要网卡省略服务段；当配置已关闭服务统计但采集进程尚未重启（`collect-health.json` 仍为 `ok` 或 `degraded`）或健康文件不可读时，`--all` 同样仅在主网卡条目里展示 `collect_health` 提示。`--all` 不能和 `-i`/`--interface` 同时使用（退出码 2）。
+加上 `--all` 时，按配置文件里的顺序一次列出所有已配置网卡，并在主网卡标题后标出 `[primary]`，各网卡共用列宽且保留缺失网卡提示。`--all --compact` 为每块网卡输出一行紧凑摘要；`--all --json` 输出带 `schema_version`（1）、`timezone`、`updated_at`、`anomalies`、`stale`（以及过期时的 `stale_age_seconds`）和 `interfaces` 数组的 JSON 对象，全局 `anomalies` 只出现在顶层而不在各网卡条目里重复。配置了 `[billing] monthly_quota_gib` 时，`--all` 仅在主网卡条目里展示全局配额（含表格 `quota:` 行、`--compact` 的配额字段与 `--json` 的 `quota` 字段），次要网卡省略配额段（`reset_day > 1` 时在 `--compact` 中仍保留 `period=...`）。开启服务统计时，`--all` 只在主网卡条目里展示服务核对和 `collect_health`，次要网卡省略服务段；当配置已关闭服务统计但采集进程尚未重启（`collect-health.json` 仍为 `ok` 或 `degraded`）或健康文件不可读时，`--all` 同样仅在主网卡条目里展示 `collect_health` 提示。`--all` 不能和 `-i`/`--interface` 同时使用（退出码 2）。
 
 ```text
 eth0 (Asia/Shanghai, updated 2026-12-04 15:45)
@@ -170,7 +170,7 @@ services (primary eth0):
 
 今天和本月共用同一套列宽。`--compact` 在行尾追加 `svc=<服务数> unattributed=<流量>`。这里的 `unattributed=` 只表示今天的差额。今天还没有服务数据时，不追加 `svc=` 和 `unattributed=`。
 
-`--json` 可以多出 `quota`、`services`、`unattributed`、`stale_age_seconds` 和 `collect_health`。这些可选字段在不需要时不出现，`stale` 始终输出布尔值，`schema_version` 仍是 1。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，`services` 和 `unattributed` 不会出现；其中关闭服务统计时，若 `collect-health.json` 仍为 `ok` 或 `degraded`（尚未重启）或文件不可读，主网卡视图仍会输出 `collect_health`，而正常关闭态（`off` 或无健康文件）不输出。
+`--json` 可以多出 `quota`、`services`、`unattributed`、`stale_age_seconds` 和 `collect_health`。这些可选字段在不需要时不出现，`stale` 始终输出布尔值，`schema_version` 仍是 1。在 `--all --json` 中，全局 `quota` 仅出现在主网卡条目里，次要网卡条目省略 `quota`（显式 `-i` 单目标或合并查询仍照常输出 `quota`）。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，`services` 和 `unattributed` 不会出现；其中关闭服务统计时，若 `collect-health.json` 仍为 `ok` 或 `degraded`（尚未重启）或文件不可读，主网卡视图仍会输出 `collect_health`，而正常关闭态（`off` 或无健康文件）不输出。
 
 如果 `current.json` 的最后更新时间距今超过 3 个采集周期（180 秒），`status` 标题会在更新时间后标出 `stale <时长>`，`--json` 会将 `stale` 设为 `true` 并附带 `stale_age_seconds`；还没有任何样本，或时间戳超前于当前系统时间时，不会误报过期。`--compact`（含 `--all --compact`）会在行尾按固定顺序追加健康度标记：目标网卡缺失时追加 `[missing]`，尚无任何采样时追加 `[no samples]`，数据过期时追加 `[stale <时长>]`（或 `[stale]`），与 `alert` 文本模式保持一致。
 
