@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
-use crate::check::{EnvProbe, LinuxEnvProbe, run_check};
+use crate::check::{DataDirStatus, EnvProbe, LinuxEnvProbe, run_check};
 use crate::clock::{Clock, LinuxClock};
 use crate::collect;
 use crate::config::{Config, ConfigError, DEFAULT_CONFIG_PATH};
-use crate::init::{InitOptions, run_init};
+use crate::init::{InitOptions, missing_config_hint, run_init};
 use crate::ledger::LedgerStore;
 use crate::live::{
     DEFAULT_LIVE_INTERVAL_SECS, LinuxLiveSleeper, LiveOptions, LiveSleeper, MAX_LIVE_DURATION_SECS,
@@ -1072,19 +1072,61 @@ fn write_history_result<R: HistoryOutput, W: Write, E: Write>(
 }
 
 fn write_config_error<E: Write>(err: &mut E, e: &ConfigError) {
-    if matches!(
-        e,
-        ConfigError::Io {
-            not_found: true,
-            ..
-        }
-    ) {
-        let _ = writeln!(
-            err,
-            "error: {e} (hint: pass '-c <PATH>' to specify a config file)"
-        );
+    if let ConfigError::Io {
+        path,
+        not_found: true,
+        ..
+    } = e
+    {
+        let _ = writeln!(err, "error: {e} (hint: {})", missing_config_hint(path));
     } else {
         let _ = writeln!(err, "error: {e}");
+    }
+}
+
+fn format_check_config_cmd(config_path: &Path) -> String {
+    if config_path == Path::new(DEFAULT_CONFIG_PATH) {
+        "netledger check-config".to_string()
+    } else {
+        format!("netledger check-config -c {}", config_path.display())
+    }
+}
+
+fn write_init_next_steps<W: Write>(
+    out: &mut W,
+    config_path: &Path,
+    data_dir: &str,
+    data_dir_status: &DataDirStatus,
+) {
+    let check_cmd = format_check_config_cmd(config_path);
+    match data_dir_status {
+        DataDirStatus::Writable => {
+            let _ = writeln!(out, "next: run '{check_cmd}'");
+        }
+        DataDirStatus::Creatable { .. } => {
+            let _ = writeln!(out, "next:");
+            let _ = writeln!(
+                out,
+                "  1. create data_dir '{data_dir}' (e.g. install -d -o netledger -g netledger -m 0755 {data_dir})"
+            );
+            let _ = writeln!(out, "  2. run '{check_cmd}'");
+        }
+        DataDirStatus::NotWritable { reason } => {
+            let _ = writeln!(out, "next:");
+            let _ = writeln!(
+                out,
+                "  1. ensure data_dir '{data_dir}' exists and is writable ({reason}; e.g. install -d -o netledger -g netledger -m 0755 {data_dir})"
+            );
+            let _ = writeln!(out, "  2. run '{check_cmd}'");
+        }
+        DataDirStatus::NotADirectory => {
+            let _ = writeln!(out, "next:");
+            let _ = writeln!(
+                out,
+                "  1. replace '{data_dir}' with a writable directory (currently not a directory)"
+            );
+            let _ = writeln!(out, "  2. run '{check_cmd}'");
+        }
     }
 }
 
@@ -1155,8 +1197,23 @@ where
                             outcome.timezone,
                             outcome.data_dir
                         );
+                        for warning in &outcome.warnings {
+                            let _ = writeln!(err, "warning: {warning}");
+                        }
+                        let data_dir_status = runtime
+                            .env_probe()
+                            .check_data_dir(Path::new(&outcome.data_dir));
+                        write_init_next_steps(
+                            &mut out,
+                            &outcome.config_path,
+                            &outcome.data_dir,
+                            &data_dir_status,
+                        );
                     } else {
                         let _ = out.write_all(outcome.toml.as_bytes());
+                        for warning in &outcome.warnings {
+                            let _ = writeln!(err, "warning: {warning}");
+                        }
                     }
                     0
                 }
@@ -1834,7 +1891,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_config_hint_is_only_emitted_by_cli_not_check_config_report() {
+    fn missing_config_guides_init_in_cli_and_check_config_notes() {
         let dir = temp_dir("cli-missing-cfg");
         fs::create_dir_all(&dir).unwrap();
         let missing = dir.join("missing.toml");
@@ -1842,16 +1899,42 @@ mod tests {
         let dir_str = dir.to_string_lossy().to_string();
         let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
 
-        // Non-check-config subcommands get a CLI hint to pass -c <PATH>, without suggesting check-config.
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let code = run(["status", "-c", &missing_str], &rt, &mut out, &mut err);
-        assert_eq!(code, 1);
-        assert!(out.is_empty());
-        let stderr = String::from_utf8(err).unwrap();
-        assert!(stderr.contains("failed to read config"), "{stderr}");
-        assert!(stderr.contains("-c <PATH>"), "{stderr}");
-        assert!(!stderr.contains("netledger check-config"), "{stderr}");
+        // All config-loading subcommands guide users to `netledger init --write` and `-c <PATH>`.
+        for subcmd in ["sample", "collect", "status", "alert", "history", "live"] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run([subcmd, "-c", &missing_str], &rt, &mut out, &mut err);
+            assert_eq!(code, 1, "subcmd={subcmd}");
+            assert!(out.is_empty(), "subcmd={subcmd}");
+            let stderr = String::from_utf8(err).unwrap();
+            assert!(stderr.contains("failed to read config"), "{stderr}");
+            assert!(
+                stderr.contains(&format!("netledger init --write -c {missing_str}")),
+                "subcmd={subcmd}: {stderr}"
+            );
+            assert!(stderr.contains("-c <PATH>"), "subcmd={subcmd}: {stderr}");
+            assert!(
+                !stderr.contains("netledger check-config"),
+                "subcmd={subcmd}: {stderr}"
+            );
+        }
+
+        // Default config path hint omits redundant `-c <DEFAULT_CONFIG_PATH>`.
+        let mut default_err = Vec::new();
+        write_config_error(
+            &mut default_err,
+            &ConfigError::Io {
+                path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                message: "No such file or directory (os error 2)".to_string(),
+                not_found: true,
+            },
+        );
+        let default_stderr = String::from_utf8(default_err).unwrap();
+        assert!(
+            default_stderr.contains("run 'netledger init --write'"),
+            "{default_stderr}"
+        );
+        assert!(default_stderr.contains("-c <PATH>"), "{default_stderr}");
 
         // Non-NotFound I/O errors (e.g. reading a directory) do not emit the missing-file hint.
         let mut out = Vec::new();
@@ -1860,23 +1943,55 @@ mod tests {
         assert_eq!(code, 1);
         let dir_stderr = String::from_utf8(err).unwrap();
         assert!(dir_stderr.contains("failed to read config"), "{dir_stderr}");
+        assert!(
+            !dir_stderr.contains("netledger init --write"),
+            "{dir_stderr}"
+        );
         assert!(!dir_stderr.contains("-c <PATH>"), "{dir_stderr}");
 
-        // check-config (text and JSON) keeps the concise library error without CLI hints.
-        for args in [
-            vec!["check-config", "-c", &missing_str],
-            vec!["check-config", "-c", &missing_str, "--json"],
-        ] {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let code = run(args, &rt, &mut out, &mut err);
-            assert_eq!(code, 1);
-            assert!(err.is_empty());
-            let stdout = String::from_utf8(out).unwrap();
-            assert!(stdout.contains("failed to read config"), "{stdout}");
-            assert!(!stdout.contains("-c <PATH>"), "{stdout}");
-            assert!(!stdout.contains("netledger check-config"), "{stdout}");
-        }
+        // check-config (text and JSON) keeps errors concise and surfaces init guidance in notes.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["check-config", "-c", &missing_str],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(err.is_empty());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("failed to read config"), "{text}");
+        assert!(text.contains("notes:\n"), "{text}");
+        assert!(
+            text.contains(&format!("netledger init --write -c {missing_str}")),
+            "{text}"
+        );
+        assert!(text.contains("-c <PATH>"), "{text}");
+        assert!(!text.contains("netledger check-config"), "{text}");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["check-config", "-c", &missing_str, "--json"],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 1);
+        assert!(err.is_empty());
+        let json: serde_json::Value =
+            serde_json::from_slice(&out).expect("check-config --json must be valid JSON");
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["ok"], false);
+        let notes = json["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0]
+                .as_str()
+                .unwrap()
+                .contains(&format!("netledger init --write -c {missing_str}"))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2973,6 +3088,10 @@ mod tests {
         let summary = String::from_utf8(out).unwrap();
         assert!(summary.contains("wrote "));
         assert!(summary.contains("interface=ens3"));
+        assert!(
+            summary.contains(&format!("next: run 'netledger check-config -c {cfg_str}'")),
+            "{summary}"
+        );
 
         let mut out = Vec::new();
         let mut err = Vec::new();
@@ -3000,7 +3119,7 @@ mod tests {
         assert!(String::from_utf8(err).unwrap().contains("already exists"));
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), before);
 
-        // 4. --write --force overwrites file.
+        // 4. --write --force overwrites file and emits non-blocking stderr warning for missing -i.
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert_eq!(
@@ -3012,7 +3131,17 @@ mod tests {
             ),
             0
         );
-        assert!(err.is_empty());
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(
+            stderr.contains("warning: interface 'eth0' not found under /sys/class/net"),
+            "{stderr}"
+        );
+        let summary = String::from_utf8(out).unwrap();
+        assert!(summary.contains("wrote "), "{summary}");
+        assert!(
+            summary.contains(&format!("netledger check-config -c {cfg_str}")),
+            "{summary}"
+        );
         assert!(
             fs::read_to_string(&cfg_path)
                 .unwrap()
@@ -3051,6 +3180,189 @@ mod tests {
         assert_eq!(run(["init"], &empty_rt, &mut out, &mut err), 1);
         assert!(out.is_empty());
         assert!(String::from_utf8(err).unwrap().contains("-i <NAME>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn init_preview_isolates_stdout_toml_from_stderr_warnings_and_write_guides_next_steps() {
+        struct PrecheckProbe {
+            iface: Option<String>,
+            tz: Option<String>,
+            available: Vec<String>,
+            data_dir_status: DataDirStatus,
+        }
+
+        impl EnvProbe for PrecheckProbe {
+            fn proc_net_dev_readable(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn interface_exists(&self, name: &str) -> bool {
+                self.available.iter().any(|n| n == name)
+            }
+            fn available_interfaces(&self) -> Vec<String> {
+                self.available.clone()
+            }
+            fn check_data_dir(&self, _path: &Path) -> DataDirStatus {
+                self.data_dir_status.clone()
+            }
+            fn detect_primary_interface(&self) -> Option<String> {
+                self.iface.clone()
+            }
+            fn detect_timezone(&self) -> Option<String> {
+                self.tz.clone()
+            }
+        }
+
+        struct PrecheckRuntime {
+            probe: PrecheckProbe,
+            clock: MockClock,
+        }
+
+        impl Runtime for PrecheckRuntime {
+            fn env_probe(&self) -> &dyn EnvProbe {
+                &self.probe
+            }
+            fn clock(&self) -> &dyn Clock {
+                &self.clock
+            }
+            fn counter_source(&self, _interfaces: &[String]) -> Box<dyn CounterSource> {
+                Box::new(SharedSource {
+                    samples: Rc::new(RefCell::new(Vec::new())),
+                })
+            }
+            fn live_sleeper(&self) -> Result<Box<dyn LiveSleeper>, String> {
+                Err("unused in init test".to_string())
+            }
+        }
+
+        let make_rt = |tz: Option<&str>, data_dir_status: DataDirStatus| PrecheckRuntime {
+            probe: PrecheckProbe {
+                iface: Some("eth0".to_string()),
+                tz: tz.map(str::to_string),
+                available: vec!["eth0".to_string(), "wg0".to_string()],
+                data_dir_status,
+            },
+            clock: MockClock {
+                snap: Rc::new(RefCell::new(ClockSnapshot {
+                    wall_time: "2026-12-04T04:00:00Z".parse().unwrap(),
+                    boot_time_ns: 100_000_000_000,
+                    boot_id: "boot-1".to_string(),
+                })),
+            },
+        };
+
+        // 1. Preview mode keeps stdout pure TOML and sends all pre-check warnings to stderr.
+        let rt_preview = make_rt(None, DataDirStatus::Writable);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["init", "-i", "ens99", "--data-dir", "./data"],
+                &rt_preview,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        let stdout = String::from_utf8(out).unwrap();
+        let parsed = Config::from_toml_str(&stdout).expect("preview stdout must be valid TOML");
+        assert_eq!(parsed.primary_interface().name, "ens99");
+        assert_eq!(parsed.general.data_dir, PathBuf::from("./data"));
+        assert_eq!(parsed.general.timezone, "UTC");
+        assert!(stdout.contains("# [billing]"), "{stdout}");
+        assert!(!stdout.contains("warning:"), "{stdout}");
+
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(
+            stderr.contains(
+                "warning: interface 'ens99' not found under /sys/class/net (available: eth0, wg0)"
+            ),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("warning: data_dir './data' is a relative path"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("netledger.service does not inherit"),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("warning: could not detect host timezone; falling back to 'UTC'"),
+            "{stderr}"
+        );
+
+        // 2. Write mode with Creatable data_dir prints write summary + data_dir creation + check-config -c <path>.
+        let dir = temp_dir("cli-init-guidance");
+        let cfg_path = dir.join("config.toml");
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+        let rt_creatable = make_rt(
+            Some("Asia/Shanghai"),
+            DataDirStatus::Creatable {
+                parent: PathBuf::from("/var/lib"),
+            },
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["init", "--write", "-c", &cfg_str],
+                &rt_creatable,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty(), "{}", String::from_utf8_lossy(&err));
+        let summary = String::from_utf8(out).unwrap();
+        assert!(summary.contains(&format!("wrote {cfg_str}")), "{summary}");
+        assert!(
+            summary.contains("create data_dir '/var/lib/netledger'"),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(&format!("run 'netledger check-config -c {cfg_str}'")),
+            "{summary}"
+        );
+
+        // 3. Write mode with NotWritable and NotADirectory data_dir gives actionable next steps.
+        let mut default_next = Vec::new();
+        write_init_next_steps(
+            &mut default_next,
+            Path::new(DEFAULT_CONFIG_PATH),
+            "/var/lib/netledger",
+            &DataDirStatus::NotWritable {
+                reason: "Permission denied".to_string(),
+            },
+        );
+        let default_next_str = String::from_utf8(default_next).unwrap();
+        assert!(
+            default_next_str
+                .contains("ensure data_dir '/var/lib/netledger' exists and is writable"),
+            "{default_next_str}"
+        );
+        assert!(
+            default_next_str.contains("run 'netledger check-config'\n"),
+            "{default_next_str}"
+        );
+
+        let mut not_dir_next = Vec::new();
+        write_init_next_steps(
+            &mut not_dir_next,
+            Path::new(DEFAULT_CONFIG_PATH),
+            "/var/lib/netledger",
+            &DataDirStatus::NotADirectory,
+        );
+        let not_dir_str = String::from_utf8(not_dir_next).unwrap();
+        assert!(
+            not_dir_str.contains("replace '/var/lib/netledger' with a writable directory"),
+            "{not_dir_str}"
+        );
+        assert!(
+            not_dir_str.contains("run 'netledger check-config'\n"),
+            "{not_dir_str}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

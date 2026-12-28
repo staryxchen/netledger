@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use crate::cgroup::{self, CGROUP_MOUNT, CgroupTree};
 use crate::collect::{self, CgroupLayout, FsCgroupTree};
-use crate::config::{Config, DEFAULT_DATA_DIR};
+use crate::config::{Config, ConfigError, DEFAULT_DATA_DIR};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
@@ -591,18 +591,54 @@ pub struct ConfigSummary {
     pub cycle: Option<CycleSummary>,
 }
 
+pub(crate) fn format_missing_interface_warning(name: &str, available: &[String]) -> String {
+    if available.is_empty() {
+        format!("interface '{name}' not found under /sys/class/net")
+    } else {
+        format!(
+            "interface '{name}' not found under /sys/class/net (available: {})",
+            available.join(", ")
+        )
+    }
+}
+
+pub(crate) fn format_relative_data_dir_warning(data_dir: &Path) -> String {
+    match std::env::current_dir() {
+        Ok(cwd) => {
+            let resolved = cwd.join(data_dir);
+            format!(
+                "data_dir '{}' is a relative path (resolved to '{}'); netledger.service does not inherit your interactive shell's working directory",
+                data_dir.display(),
+                resolved.display()
+            )
+        }
+        Err(err) => format!(
+            "data_dir '{}' is a relative path (could not resolve current working directory: {err}); netledger.service does not inherit your interactive shell's working directory",
+            data_dir.display()
+        ),
+    }
+}
+
 pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
     let config_path = path.display().to_string();
     let cfg = match Config::load(path) {
         Ok(cfg) => cfg,
         Err(err) => {
+            let notes = match &err {
+                ConfigError::Io {
+                    path,
+                    not_found: true,
+                    ..
+                } => vec![crate::init::missing_config_hint(path)],
+                _ => Vec::new(),
+            };
             return CheckReport {
                 schema_version: REPORT_SCHEMA_VERSION,
                 ok: false,
                 config_path,
                 summary: None,
                 attribution: None,
-                notes: Vec::new(),
+                notes,
                 warnings: Vec::new(),
                 errors: vec![err.to_string()],
             };
@@ -625,38 +661,12 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
                 names.dedup();
                 names
             });
-            if available.is_empty() {
-                warnings.push(format!(
-                    "interface '{}' not found under /sys/class/net",
-                    iface.name
-                ));
-            } else {
-                warnings.push(format!(
-                    "interface '{}' not found under /sys/class/net (available: {})",
-                    iface.name,
-                    available.join(", ")
-                ));
-            }
+            warnings.push(format_missing_interface_warning(&iface.name, available));
         }
     }
 
     if cfg.general.data_dir.is_relative() {
-        match std::env::current_dir() {
-            Ok(cwd) => {
-                let resolved = cwd.join(&cfg.general.data_dir);
-                warnings.push(format!(
-                    "data_dir '{}' is a relative path (resolved to '{}'); netledger.service does not inherit your interactive shell's working directory",
-                    cfg.general.data_dir.display(),
-                    resolved.display()
-                ));
-            }
-            Err(err) => {
-                warnings.push(format!(
-                    "data_dir '{}' is a relative path (could not resolve current working directory: {err}); netledger.service does not inherit your interactive shell's working directory",
-                    cfg.general.data_dir.display()
-                ));
-            }
-        }
+        warnings.push(format_relative_data_dir_warning(&cfg.general.data_dir));
     } else if let Some(warning) = systemd_data_dir_sandbox_warning(&cfg.general.data_dir) {
         warnings.push(warning);
     }
@@ -1201,6 +1211,30 @@ mod tests {
         assert!(!report.ok);
         assert!(report.summary.is_none());
         assert_eq!(report.errors.len(), 1);
+        assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+        assert!(
+            report.notes[0]
+                .contains("netledger init --write -c /nonexistent/netledger/config.toml"),
+            "{}",
+            report.notes[0]
+        );
+        assert!(report.notes[0].contains("-c <PATH>"), "{}", report.notes[0]);
+        let text = report.render_text();
+        assert!(text.contains("notes:\n"), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["notes"].as_array().unwrap().len(), 1);
+
+        // Non-NotFound I/O error (e.g. reading a directory) keeps notes empty.
+        let dir = temp_dir("check-dir-err");
+        fs::create_dir_all(&dir).unwrap();
+        let dir_report = run_check(&dir, &probe);
+        assert!(!dir_report.ok);
+        assert!(dir_report.notes.is_empty(), "{:?}", dir_report.notes);
+        let dir_json: serde_json::Value = serde_json::from_str(&dir_report.render_json()).unwrap();
+        assert!(dir_json.get("notes").is_none(), "{dir_json}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

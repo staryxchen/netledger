@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use jiff::tz::TimeZone;
 
-use crate::check::EnvProbe;
-use crate::config::{Config, DEFAULT_DATA_DIR, DEFAULT_TIMEZONE};
+use crate::check::{EnvProbe, format_missing_interface_warning, format_relative_data_dir_warning};
+use crate::config::{Config, DEFAULT_CONFIG_PATH, DEFAULT_DATA_DIR, DEFAULT_TIMEZONE};
 
 const CONFIG_FILE_MODE: u32 = 0o644;
 const CONFIG_DIR_MODE: u32 = 0o755;
@@ -30,6 +30,18 @@ pub struct InitOutcome {
     pub data_dir: String,
     pub toml: String,
     pub wrote: bool,
+    pub warnings: Vec<String>,
+}
+
+pub(crate) fn missing_config_hint(path: &Path) -> String {
+    if path == Path::new(DEFAULT_CONFIG_PATH) {
+        "run 'netledger init --write' to create a default config, or pass '-c <PATH>' to specify an existing config file".to_string()
+    } else {
+        format!(
+            "run 'netledger init --write -c {}' to create a config here, or pass '-c <PATH>' to specify an existing config file",
+            path.display()
+        )
+    }
 }
 
 fn format_toml_basic_string(raw: &str) -> String {
@@ -55,7 +67,7 @@ fn format_toml_basic_string(raw: &str) -> String {
 }
 
 /// Renders a commented `config.toml` matching `deploy/config.toml.example` with
-/// `services.enabled = false` commented out by default.
+/// `services.enabled = false` and optional `[billing]` commented out by default.
 pub fn render_config_toml(data_dir: &str, timezone: &str, interface: &str) -> String {
     let data_dir_toml = format_toml_basic_string(data_dir);
     let timezone_toml = format_toml_basic_string(timezone);
@@ -81,7 +93,15 @@ pub fn render_config_toml(data_dir: &str, timezone: &str, interface: &str) -> St
          # on ssh.socket. Names below are placeholders.\n\
          # [services]\n\
          # enabled = false\n\
-         # units = [\"edge-proxy.service\", \"ssh.socket\"]\n"
+         # units = [\"edge-proxy.service\", \"ssh.socket\"]\n\
+         \n\
+         # Optional billing cycle and monthly quota (IEC GiB, 1024^3 bytes).\n\
+         # reset_day accepts 1..=28 (default: 1, calendar month).\n\
+         # warn_percent accepts 1..=100 (default: 80 when monthly_quota_gib is set).\n\
+         # [billing]\n\
+         # reset_day = 14\n\
+         # monthly_quota_gib = 1000\n\
+         # warn_percent = 80\n"
     )
 }
 
@@ -94,6 +114,7 @@ pub fn run_init(opts: &InitOptions, probe: &dyn EnvProbe) -> Result<InitOutcome,
         })?,
     };
 
+    let mut timezone_fell_back = false;
     let timezone = match &opts.timezone {
         Some(tz) => {
             let trimmed = tz.trim();
@@ -104,10 +125,16 @@ pub fn run_init(opts: &InitOptions, probe: &dyn EnvProbe) -> Result<InitOutcome,
             }
             trimmed.to_string()
         }
-        None => probe
+        None => match probe
             .detect_timezone()
             .filter(|tz| TimeZone::get(tz).is_ok())
-            .unwrap_or_else(|| DEFAULT_TIMEZONE.to_string()),
+        {
+            Some(tz) => tz,
+            None => {
+                timezone_fell_back = true;
+                DEFAULT_TIMEZONE.to_string()
+            }
+        },
     };
 
     let data_dir = match &opts.data_dir {
@@ -127,6 +154,28 @@ pub fn run_init(opts: &InitOptions, probe: &dyn EnvProbe) -> Result<InitOutcome,
     // Round-trip validate the rendered TOML before printing or writing anything.
     let validated = Config::from_toml_str(&toml_text).map_err(|err| err.to_string())?;
 
+    let mut warnings = Vec::new();
+    let validated_iface = validated.primary_interface().name.as_str();
+    if opts.interface.is_some() && !probe.interface_exists(validated_iface) {
+        let mut available = probe.available_interfaces();
+        available.sort();
+        available.dedup();
+        warnings.push(format_missing_interface_warning(
+            validated_iface,
+            &available,
+        ));
+    }
+    if validated.general.data_dir.is_relative() {
+        warnings.push(format_relative_data_dir_warning(
+            &validated.general.data_dir,
+        ));
+    }
+    if timezone_fell_back {
+        warnings.push(format!(
+            "could not detect host timezone; falling back to '{DEFAULT_TIMEZONE}' (pass '--timezone <IANA>' to override)"
+        ));
+    }
+
     if opts.write {
         if fs::symlink_metadata(&opts.config_path).is_ok() && !opts.force {
             return Err(format!(
@@ -144,6 +193,7 @@ pub fn run_init(opts: &InitOptions, probe: &dyn EnvProbe) -> Result<InitOutcome,
         data_dir: validated.general.data_dir.display().to_string(),
         toml: toml_text,
         wrote: opts.write,
+        warnings,
     })
 }
 
@@ -204,6 +254,7 @@ mod tests {
         iface: Option<String>,
         tz: Option<String>,
         existing_iface: Option<String>,
+        available_ifaces: Vec<String>,
     }
 
     impl EnvProbe for StaticProbe {
@@ -213,6 +264,10 @@ mod tests {
 
         fn interface_exists(&self, name: &str) -> bool {
             self.existing_iface.as_deref() == Some(name)
+        }
+
+        fn available_interfaces(&self) -> Vec<String> {
+            self.available_ifaces.clone()
         }
 
         fn check_data_dir(&self, _path: &Path) -> DataDirStatus {
@@ -229,6 +284,13 @@ mod tests {
     }
 
     #[test]
+    fn render_config_toml_matches_example_file() {
+        let expected = include_str!("../deploy/config.toml.example");
+        let rendered = render_config_toml("/var/lib/netledger", "Asia/Shanghai", "eth0");
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
     fn renders_valid_toml_with_services_commented_out_and_no_disk_writes_by_default() {
         let dir = temp_dir("init-preview");
         let cfg_path = dir.join("nested").join("config.toml");
@@ -236,6 +298,7 @@ mod tests {
             iface: Some("ens3".to_string()),
             tz: Some("America/New_York".to_string()),
             existing_iface: Some("ens3".to_string()),
+            available_ifaces: vec!["ens3".to_string()],
         };
         let opts = InitOptions {
             config_path: cfg_path.clone(),
@@ -248,12 +311,14 @@ mod tests {
 
         let outcome = run_init(&opts, &probe).unwrap();
         assert!(!outcome.wrote);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
         assert_eq!(outcome.interface, "ens3");
         assert_eq!(outcome.timezone, "America/New_York");
         assert_eq!(outcome.data_dir, DEFAULT_DATA_DIR);
         assert!(outcome.toml.contains("name = \"ens3\""));
         assert!(outcome.toml.contains("timezone = \"America/New_York\""));
         assert!(outcome.toml.contains("# [services]\n# enabled = false"));
+        assert!(outcome.toml.contains("# [billing]\n# reset_day = 14"));
         assert!(
             !dir.exists(),
             "preview mode must not create any directories"
@@ -271,6 +336,7 @@ mod tests {
             iface: Some("enp1s0".to_string()),
             tz: None,
             existing_iface: Some("enp1s0".to_string()),
+            available_ifaces: vec!["enp1s0".to_string()],
         };
         let opts = InitOptions {
             config_path: PathBuf::from("/etc/netledger/config.toml"),
@@ -284,6 +350,108 @@ mod tests {
         let outcome = run_init(&opts, &probe).unwrap();
         assert_eq!(outcome.timezone, DEFAULT_TIMEZONE);
         assert!(outcome.toml.contains("timezone = \"UTC\""));
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        assert!(
+            outcome.warnings[0].contains("UTC"),
+            "{}",
+            outcome.warnings[0]
+        );
+        assert!(
+            outcome.warnings[0].contains("--timezone <IANA>"),
+            "{}",
+            outcome.warnings[0]
+        );
+    }
+
+    #[test]
+    fn precheck_warnings_cover_missing_interface_relative_data_dir_and_timezone_fallback() {
+        let probe = StaticProbe {
+            iface: Some("eth0".to_string()),
+            tz: Some("Mars/Olympus".to_string()),
+            existing_iface: Some("eth0".to_string()),
+            available_ifaces: vec!["wg0".to_string(), "eth0".to_string(), "eth0".to_string()],
+        };
+        let opts = InitOptions {
+            config_path: PathBuf::from("/etc/netledger/config.toml"),
+            write: false,
+            force: false,
+            interface: Some("ens99".to_string()),
+            timezone: None,
+            data_dir: Some("./data".to_string()),
+        };
+
+        let outcome = run_init(&opts, &probe).unwrap();
+        assert_eq!(outcome.warnings.len(), 3, "{:?}", outcome.warnings);
+        assert!(
+            outcome.warnings[0].contains(
+                "interface 'ens99' not found under /sys/class/net (available: eth0, wg0)"
+            ),
+            "{}",
+            outcome.warnings[0]
+        );
+        assert!(
+            outcome.warnings[1].contains("data_dir './data' is a relative path"),
+            "{}",
+            outcome.warnings[1]
+        );
+        assert!(
+            outcome.warnings[1].contains("netledger.service does not inherit"),
+            "{}",
+            outcome.warnings[1]
+        );
+        assert!(
+            outcome.warnings[2].contains("falling back to 'UTC'"),
+            "{}",
+            outcome.warnings[2]
+        );
+        assert!(
+            outcome.warnings[2].contains("--timezone <IANA>"),
+            "{}",
+            outcome.warnings[2]
+        );
+
+        // No available interfaces omits the "(available: ...)" suffix.
+        let empty_probe = StaticProbe {
+            iface: None,
+            tz: Some("UTC".to_string()),
+            existing_iface: None,
+            available_ifaces: Vec::new(),
+        };
+        let no_avail_opts = InitOptions {
+            config_path: PathBuf::from("/etc/netledger/config.toml"),
+            write: false,
+            force: false,
+            interface: Some("ens99".to_string()),
+            timezone: None,
+            data_dir: None,
+        };
+        let no_avail = run_init(&no_avail_opts, &empty_probe).unwrap();
+        assert_eq!(
+            no_avail.warnings,
+            vec!["interface 'ens99' not found under /sys/class/net".to_string()]
+        );
+
+        // Explicit --timezone UTC does not warn even when probe returns None.
+        let explicit_tz_opts = InitOptions {
+            config_path: PathBuf::from("/etc/netledger/config.toml"),
+            write: false,
+            force: false,
+            interface: None,
+            timezone: Some("UTC".to_string()),
+            data_dir: None,
+        };
+        let utc_probe = StaticProbe {
+            iface: Some("eth0".to_string()),
+            tz: None,
+            existing_iface: Some("eth0".to_string()),
+            available_ifaces: vec!["eth0".to_string()],
+        };
+        let explicit_tz = run_init(&explicit_tz_opts, &utc_probe).unwrap();
+        assert!(
+            explicit_tz.warnings.is_empty(),
+            "{:?}",
+            explicit_tz.warnings
+        );
     }
 
     #[test]
@@ -292,6 +460,7 @@ mod tests {
             iface: None,
             tz: Some("UTC".to_string()),
             existing_iface: None,
+            available_ifaces: Vec::new(),
         };
         let opts = InitOptions {
             config_path: PathBuf::from("/etc/netledger/config.toml"),
@@ -317,6 +486,7 @@ mod tests {
             iface: Some("ens3".to_string()),
             tz: Some("America/New_York".to_string()),
             existing_iface: Some("ens3".to_string()),
+            available_ifaces: vec!["ens3".to_string()],
         };
         let opts = InitOptions {
             config_path: cfg_path.clone(),
@@ -393,6 +563,7 @@ mod tests {
             iface: Some("ens3".to_string()),
             tz: Some("UTC".to_string()),
             existing_iface: Some("ens3".to_string()),
+            available_ifaces: vec!["ens3".to_string()],
         };
 
         let no_force = InitOptions {
@@ -428,6 +599,7 @@ mod tests {
             iface: Some("ens3".to_string()),
             tz: Some("UTC".to_string()),
             existing_iface: Some("ens3".to_string()),
+            available_ifaces: vec!["ens3".to_string()],
         };
 
         // Invalid timezone
@@ -473,6 +645,7 @@ mod tests {
             iface: Some("ens3".to_string()),
             tz: Some("UTC".to_string()),
             existing_iface: Some("ens3".to_string()),
+            available_ifaces: vec!["ens3".to_string()],
         };
         let special_dir = r#"/var/lib/net"ledger\data"#;
         let opts = InitOptions {
