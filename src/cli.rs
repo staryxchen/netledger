@@ -5108,10 +5108,24 @@ mod tests {
             }
         }
 
+        fn has_flag_token(text: &str, flag: &str) -> bool {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .any(|tok| tok == flag)
+        }
+
+        fn has_fish_flag(text: &str, flag_kind: &str, name: &str) -> bool {
+            text.lines().any(|line| {
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                tokens.windows(2).any(|w| w[0] == flag_kind && w[1] == name)
+            })
+        }
+
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let man_raw =
             fs::read_to_string(root.join("man/netledger.1")).expect("man/netledger.1 must exist");
         let man_text = man_raw.replace("\\-", "-");
+        let usage_doc =
+            fs::read_to_string(root.join("docs/usage.md")).expect("docs/usage.md must exist");
         let bash_text = fs::read_to_string(root.join("completions/netledger.bash"))
             .expect("completions/netledger.bash must exist");
         let zsh_text = fs::read_to_string(root.join("completions/_netledger"))
@@ -5125,7 +5139,10 @@ mod tests {
             "man/netledger.1 missing default config path {DEFAULT_CONFIG_PATH}"
         );
         for flag in ["-c", "--config", "-V", "--version", "-h", "--help"] {
-            assert!(man_text.contains(flag), "man/netledger.1 missing {flag}");
+            assert!(
+                has_flag_token(&man_text, flag),
+                "man/netledger.1 missing {flag}"
+            );
         }
         for code in ["0", "1", "2", "3", "4"] {
             let marker = format!(".B {code}\n");
@@ -5147,39 +5164,95 @@ mod tests {
                 .unwrap_or(rest.len());
             let section = &rest[..section_end];
 
+            // Collect `.TP` option-definition header lines (the line immediately following `.TP`)
+            // so positive and negative option checks target actual option definitions rather than
+            // prose cross-references.
+            let mut tp_headers = Vec::new();
+            let mut lines = section.lines();
+            while let Some(line) = lines.next() {
+                if line.trim() == ".TP" {
+                    if let Some(header) = lines.next() {
+                        tp_headers.push(header);
+                    }
+                }
+            }
+            let tp_headers_text = tp_headers.join("\n");
+
             for &(bit, short, long) in ALL_OPTIONS {
                 if mask & bit != 0 {
                     assert!(
-                        section.contains(long),
-                        "man/netledger.1 section '{cmd}' missing {long}"
+                        has_flag_token(&tp_headers_text, long),
+                        "man/netledger.1 section '{cmd}' missing .TP definition for {long}"
                     );
                     if let Some(s) = short {
                         assert!(
-                            section.contains(s),
-                            "man/netledger.1 section '{cmd}' missing {s}"
+                            has_flag_token(&tp_headers_text, s),
+                            "man/netledger.1 section '{cmd}' missing .TP definition for {s}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        !has_flag_token(&tp_headers_text, long),
+                        "man/netledger.1 section '{cmd}' unexpectedly defines disallowed option {long}"
+                    );
+                    if let Some(s) = short {
+                        assert!(
+                            !has_flag_token(&tp_headers_text, s),
+                            "man/netledger.1 section '{cmd}' unexpectedly defines disallowed option {s}"
                         );
                     }
                 }
             }
             assert!(
-                section.contains("-h") && section.contains("--help"),
-                "man/netledger.1 section '{cmd}' missing -h/--help"
+                has_flag_token(&tp_headers_text, "-h")
+                    && has_flag_token(&tp_headers_text, "--help"),
+                "man/netledger.1 section '{cmd}' missing .TP definition for -h/--help"
             );
         }
 
-        fn has_flag_token(text: &str, flag: &str) -> bool {
-            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-                .any(|tok| tok == flag)
+        // 2. Check docs/usage.md covers default config path, subcommands, options, and exit codes.
+        assert!(
+            usage_doc.contains(DEFAULT_CONFIG_PATH),
+            "docs/usage.md missing default config path {DEFAULT_CONFIG_PATH}"
+        );
+        for flag in ["-c", "--config", "-V", "--version", "-h", "--help"] {
+            assert!(
+                has_flag_token(&usage_doc, flag),
+                "docs/usage.md missing global option {flag}"
+            );
+        }
+        for &(cmd, _) in SUBCOMMANDS {
+            let marker = format!("`{cmd}`");
+            assert!(
+                usage_doc.contains(&marker),
+                "docs/usage.md missing subcommand {marker}"
+            );
+        }
+        for &(_, short, long) in ALL_OPTIONS {
+            assert!(
+                has_flag_token(&usage_doc, long),
+                "docs/usage.md missing option {long}"
+            );
+            if let Some(s) = short {
+                assert!(
+                    has_flag_token(&usage_doc, s),
+                    "docs/usage.md missing option {s}"
+                );
+            }
+        }
+        let exit_section_start = usage_doc
+            .find("## 3. 退出码")
+            .expect("docs/usage.md missing exit code section");
+        let exit_section = &usage_doc[exit_section_start..];
+        for code in ["0", "1", "2", "3", "4"] {
+            let marker = format!("退出码 {code}");
+            assert!(
+                exit_section.contains(&marker),
+                "docs/usage.md missing exit code documentation for {code}"
+            );
         }
 
-        fn has_fish_flag(text: &str, flag_kind: &str, name: &str) -> bool {
-            text.lines().any(|line| {
-                let tokens: Vec<&str> = line.split_whitespace().collect();
-                tokens.windows(2).any(|w| w[0] == flag_kind && w[1] == name)
-            })
-        }
-
-        // 2. Check completions/netledger.bash global options and per-subcommand cases.
+        // 3. Check completions/netledger.bash global options and per-subcommand cases.
         for flag in ["-c", "--config", "-V", "--version", "-h", "--help"] {
             assert!(
                 has_flag_token(&bash_text, flag),
@@ -5228,7 +5301,7 @@ mod tests {
             );
         }
 
-        // 3. Check completions/_netledger (zsh) global options and per-subcommand cases.
+        // 4. Check completions/_netledger (zsh) global options and per-subcommand cases.
         for flag in ["-c", "--config", "-V", "--version", "-h", "--help"] {
             assert!(
                 has_flag_token(&zsh_text, flag),
@@ -5277,7 +5350,7 @@ mod tests {
             );
         }
 
-        // 4. Check completions/netledger.fish global options and per-subcommand rules.
+        // 5. Check completions/netledger.fish global options and per-subcommand rules.
         for (short, long) in [("c", "config"), ("V", "version"), ("h", "help")] {
             assert!(
                 has_fish_flag(&fish_text, "-s", short) && has_fish_flag(&fish_text, "-l", long),
