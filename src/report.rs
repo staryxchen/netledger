@@ -13,9 +13,10 @@ pub use aggregate::{
     AlertMode, AlertReport, AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport,
     ByteCount, DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface, HistoryGranularity, HistoryQuery,
     HistoryReport, HistoryRow, HistoryServiceRow, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS,
-    MonthStatus, QuotaLevel, QuotaStatus, REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS,
-    ServiceStatusRow, SignedByteCount, StatusReport, UnattributedStatus, build_alert,
-    build_all_history_with_query, build_all_status, build_history_with_query, build_status,
+    MAX_HISTORY_WEEKS, MAX_HISTORY_YEARS, MonthStatus, QuotaLevel, QuotaStatus,
+    REPORT_SCHEMA_VERSION, ReportError, STALE_THRESHOLD_SECS, ServiceStatusRow, SignedByteCount,
+    StatusReport, UnattributedStatus, build_alert, build_all_history_with_query, build_all_status,
+    build_history_with_query, build_status,
 };
 pub use format::{format_local_minute, format_stale_age};
 
@@ -3649,5 +3650,376 @@ units = ["app.service"]
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builds_weekly_and_yearly_history_with_cross_year_iso_week_services_all_and_json() {
+        let dir = temp_dir("history-weekly-yearly");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        // Dates spanning 2024, 2025, and 2026:
+        // - 2024-06-15 -> year 2024
+        // - 2025-12-28 (Sun) -> ISO week 2025-W52, year 2025
+        // - 2025-12-29 (Mon) -> ISO week 2026-W01, year 2025
+        // - 2025-12-31 (Wed) -> ISO week 2026-W01, year 2025
+        // - 2026-01-02 (Fri, active day in current.json) -> ISO week 2026-W01, year 2026
+        let d_2024 = Date::constant(2024, 6, 15);
+        let d_w52 = Date::constant(2025, 12, 28);
+        let d_w01_a = Date::constant(2025, 12, 29);
+        let d_w01_b = Date::constant(2025, 12, 31);
+        let d_w01_c = Date::constant(2026, 1, 2);
+
+        let mut flushed = BTreeMap::new();
+
+        let mut b_2024 = DayBucket::new(d_2024);
+        b_2024.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 2_000),
+        );
+        b_2024.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(50, 60),
+        );
+        flushed.insert(d_2024, b_2024);
+
+        let mut b_w52 = DayBucket::new(d_w52);
+        b_w52.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(100, 200),
+        );
+        b_w52.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(10, 20),
+        );
+        b_w52.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(40, 50),
+        );
+        flushed.insert(d_w52, b_w52);
+
+        let mut b_w01_a = DayBucket::new(d_w01_a);
+        b_w01_a.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(300, 400),
+        );
+        b_w01_a.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(250, 100),
+        );
+        flushed.insert(d_w01_a, b_w01_a);
+
+        let mut b_w01_b = DayBucket::new(d_w01_b);
+        b_w01_b.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(500, 600),
+        );
+        b_w01_b.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(30, 40),
+        );
+        b_w01_b.add_traffic(
+            &EntityKey::Service("edge-proxy.service".to_string()),
+            TrafficBytes::new(600, 200),
+        );
+        flushed.insert(d_w01_b, b_w01_b);
+
+        let mut active = DayBucket::new(d_w01_c);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(700, 800),
+        );
+        active.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(70, 80),
+        );
+        active.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(800, 100),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-01-02T12:00:00Z".to_string());
+        state.active_day = Some(active);
+        store.commit(&lock, &flushed, &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-01-02T12:00:00Z".parse().unwrap();
+
+        // 1. Weekly (2 weeks): 2025-W52 and cross-year 2026-W01 (Dec 29 + Dec 31 + Jan 2)
+        let weekly = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Weekly,
+            2,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert_eq!(weekly.granularity, HistoryGranularity::Weekly);
+        assert_eq!(weekly.limit, 2);
+        assert_eq!(weekly.window_start.as_deref(), Some("2025-W52"));
+        assert_eq!(weekly.window_end.as_deref(), Some("2026-W01"));
+        assert_eq!(weekly.rows.len(), 2);
+        assert_eq!(weekly.rows[0].period, "2025-W52");
+        assert_eq!(weekly.rows[0].rx_bytes, 100);
+        assert_eq!(weekly.rows[0].tx_bytes, 200);
+        assert_eq!(weekly.rows[1].period, "2026-W01");
+        assert_eq!(weekly.rows[1].rx_bytes, 1_500);
+        assert_eq!(weekly.rows[1].tx_bytes, 1_800);
+        assert_eq!(weekly.rows[1].total_bytes, 3_300);
+        assert_eq!(weekly.total.rx_bytes, 1_600);
+        assert_eq!(weekly.total.tx_bytes, 2_000);
+        assert_eq!(weekly.total.total_bytes, 3_600);
+        let weekly_table = weekly.render_table();
+        assert!(weekly_table.contains("eth0 weekly 2025-W52..2026-W01 (UTC)"));
+        assert!(weekly_table.contains("\nweek "));
+        assert!(weekly_table.contains("2025-W52"));
+        assert!(weekly_table.contains("2026-W01"));
+        assert!(weekly_table.contains("\ntotal "));
+        let weekly_json: serde_json::Value = serde_json::from_str(&weekly.render_json()).unwrap();
+        assert_eq!(weekly_json["schema_version"], 1);
+        assert_eq!(weekly_json["granularity"], "weekly");
+        assert_eq!(weekly_json["window_start"], "2025-W52");
+        assert_eq!(weekly_json["window_end"], "2026-W01");
+        assert_eq!(weekly_json["rows"][1]["period"], "2026-W01");
+        assert_eq!(weekly_json["rows"][1]["total_bytes"], 3_300);
+
+        // 2. Weekly with --by-service (includes negative unattributed rx on 2026-W01: 1500 - 1050 - 600 = -150)
+        let weekly_svc =
+            build_history(&cfg, None, HistoryGranularity::Weekly, 2, now, &store, true).unwrap();
+        assert_eq!(weekly_svc.total.total_bytes, 3_600);
+        let w01_svcs = weekly_svc.rows[1].services.as_ref().unwrap();
+        assert_eq!(w01_svcs[0].unit, "app.service");
+        assert_eq!(w01_svcs[0].rx_bytes, 1_050);
+        assert_eq!(w01_svcs[0].tx_bytes, 200);
+        assert_eq!(w01_svcs[1].unit, "edge-proxy.service");
+        assert_eq!(w01_svcs[1].rx_bytes, 600);
+        assert_eq!(w01_svcs[1].tx_bytes, 200);
+        let w01_unattr = weekly_svc.rows[1].unattributed.unwrap();
+        assert_eq!(w01_unattr.rx_bytes, -150);
+        assert_eq!(w01_unattr.tx_bytes, 1_400);
+        assert_eq!(w01_unattr.total_bytes, 1_250);
+
+        // 3. Yearly across multiple ledger-YYYY.json + active day, plus missing earlier years (5 years -> 2022..2026)
+        let yearly = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Yearly,
+            5,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert_eq!(yearly.granularity, HistoryGranularity::Yearly);
+        assert_eq!(yearly.limit, 5);
+        assert_eq!(yearly.window_start.as_deref(), Some("2022"));
+        assert_eq!(yearly.window_end.as_deref(), Some("2026"));
+        assert_eq!(yearly.rows.len(), 3);
+        assert_eq!(yearly.rows[0].period, "2024");
+        assert_eq!(yearly.rows[0].rx_bytes, 1_000);
+        assert_eq!(yearly.rows[0].tx_bytes, 2_000);
+        assert_eq!(yearly.rows[1].period, "2025");
+        assert_eq!(yearly.rows[1].rx_bytes, 900);
+        assert_eq!(yearly.rows[1].tx_bytes, 1_200);
+        assert_eq!(yearly.rows[2].period, "2026");
+        assert_eq!(yearly.rows[2].rx_bytes, 700);
+        assert_eq!(yearly.rows[2].tx_bytes, 800);
+        assert_eq!(yearly.total.rx_bytes, 2_600);
+        assert_eq!(yearly.total.tx_bytes, 4_000);
+        assert_eq!(yearly.total.total_bytes, 6_600);
+        let yearly_table = yearly.render_table();
+        assert!(yearly_table.contains("eth0 yearly 2022..2026 (UTC)"));
+        assert!(yearly_table.contains("\nyear "));
+        assert!(yearly_table.contains("2024"));
+        assert!(yearly_table.contains("2025"));
+        assert!(yearly_table.contains("2026"));
+        let yearly_json: serde_json::Value = serde_json::from_str(&yearly.render_json()).unwrap();
+        assert_eq!(yearly_json["schema_version"], 1);
+        assert_eq!(yearly_json["granularity"], "yearly");
+        assert_eq!(yearly_json["window_start"], "2022");
+        assert_eq!(yearly_json["window_end"], "2026");
+
+        // 4. Yearly with --by-service (2024 has no services, 2025 and 2026 have services)
+        let yearly_svc =
+            build_history(&cfg, None, HistoryGranularity::Yearly, 3, now, &store, true).unwrap();
+        assert!(yearly_svc.rows[0].services.is_none());
+        assert!(yearly_svc.rows[0].unattributed.is_none());
+        let y2025_svcs = yearly_svc.rows[1].services.as_ref().unwrap();
+        assert_eq!(y2025_svcs[0].unit, "app.service");
+        assert_eq!(y2025_svcs[0].rx_bytes, 290);
+        assert_eq!(y2025_svcs[0].tx_bytes, 150);
+        assert_eq!(y2025_svcs[1].unit, "edge-proxy.service");
+        assert_eq!(y2025_svcs[1].rx_bytes, 600);
+        assert_eq!(y2025_svcs[1].tx_bytes, 200);
+        assert_eq!(yearly_svc.rows[1].unattributed.unwrap().rx_bytes, 10);
+        assert_eq!(yearly_svc.rows[1].unattributed.unwrap().tx_bytes, 850);
+        assert_eq!(yearly_svc.rows[2].unattributed.unwrap().rx_bytes, -100);
+        assert_eq!(yearly_svc.rows[2].unattributed.unwrap().tx_bytes, 700);
+
+        // 5. --all for both weekly and yearly
+        let all_weekly = build_all_history_with_query(
+            &cfg,
+            HistoryQuery {
+                granularity: HistoryGranularity::Weekly,
+                limit: 2,
+                begin: None,
+                end: None,
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(all_weekly.granularity, HistoryGranularity::Weekly);
+        assert_eq!(all_weekly.window_start.as_deref(), Some("2025-W52"));
+        assert_eq!(all_weekly.window_end.as_deref(), Some("2026-W01"));
+        assert_eq!(all_weekly.interfaces.len(), 2);
+        assert_eq!(all_weekly.interfaces[0].interface, "eth0");
+        assert_eq!(all_weekly.interfaces[0].total.total_bytes, 3_600);
+        assert_eq!(all_weekly.interfaces[1].interface, "wg0");
+        assert_eq!(all_weekly.interfaces[1].rows.len(), 2);
+        assert_eq!(all_weekly.interfaces[1].rows[0].period, "2025-W52");
+        assert_eq!(all_weekly.interfaces[1].rows[1].period, "2026-W01");
+        assert_eq!(all_weekly.interfaces[1].rows[1].rx_bytes, 100);
+        assert_eq!(all_weekly.interfaces[1].rows[1].tx_bytes, 120);
+        let all_weekly_json: serde_json::Value =
+            serde_json::from_str(&all_weekly.render_json()).unwrap();
+        assert_eq!(all_weekly_json["granularity"], "weekly");
+        assert!(
+            all_weekly
+                .render_table()
+                .contains("eth0 [primary] weekly 2025-W52..2026-W01 (UTC)")
+        );
+
+        let all_yearly = build_all_history_with_query(
+            &cfg,
+            HistoryQuery {
+                granularity: HistoryGranularity::Yearly,
+                limit: 3,
+                begin: None,
+                end: None,
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(all_yearly.granularity, HistoryGranularity::Yearly);
+        assert_eq!(all_yearly.interfaces[1].rows.len(), 3);
+        assert_eq!(all_yearly.interfaces[1].total.rx_bytes, 160);
+        assert_eq!(all_yearly.interfaces[1].total.tx_bytes, 200);
+        let all_yearly_json: serde_json::Value =
+            serde_json::from_str(&all_yearly.render_json()).unwrap();
+        assert_eq!(all_yearly_json["granularity"], "yearly");
+
+        // 6. Empty window renders "(no data)" without total row
+        let empty_dir = temp_dir("history-weekly-yearly-empty");
+        let empty_cfg = test_config(&empty_dir, "UTC");
+        let empty_store = LedgerStore::new(&empty_dir);
+        let empty_weekly = build_history(
+            &empty_cfg,
+            None,
+            HistoryGranularity::Weekly,
+            4,
+            now,
+            &empty_store,
+            false,
+        )
+        .unwrap();
+        assert!(empty_weekly.rows.is_empty());
+        assert!(empty_weekly.render_table().contains("(no data)"));
+        assert!(!empty_weekly.render_table().contains("\ntotal "));
+        let empty_yearly = build_history(
+            &empty_cfg,
+            None,
+            HistoryGranularity::Yearly,
+            2,
+            now,
+            &empty_store,
+            false,
+        )
+        .unwrap();
+        assert!(empty_yearly.rows.is_empty());
+        assert!(empty_yearly.render_table().contains("(no data)"));
+        assert!(!empty_yearly.render_table().contains("\ntotal "));
+
+        // 7. Bounds validation and rejecting --begin/--end/--top on Weekly/Yearly
+        assert!(
+            build_history(
+                &cfg,
+                None,
+                HistoryGranularity::Weekly,
+                0,
+                now,
+                &store,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            build_history(
+                &cfg,
+                None,
+                HistoryGranularity::Weekly,
+                MAX_HISTORY_WEEKS + 1,
+                now,
+                &store,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            build_history(
+                &cfg,
+                None,
+                HistoryGranularity::Yearly,
+                0,
+                now,
+                &store,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            build_history(
+                &cfg,
+                None,
+                HistoryGranularity::Yearly,
+                MAX_HISTORY_YEARS + 1,
+                now,
+                &store,
+                false,
+            )
+            .is_err()
+        );
+        for granularity in [HistoryGranularity::Weekly, HistoryGranularity::Yearly] {
+            assert!(
+                build_history_with_query(
+                    &cfg,
+                    None,
+                    HistoryQuery {
+                        granularity,
+                        limit: 2,
+                        begin: Some(Date::constant(2025, 12, 1)),
+                        end: None,
+                        top: None,
+                        by_service: false,
+                    },
+                    now,
+                    &store,
+                )
+                .is_err()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&empty_dir);
     }
 }

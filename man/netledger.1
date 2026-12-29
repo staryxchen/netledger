@@ -184,7 +184,7 @@ Print help for
 .B netledger history
 .RI [ OPTIONS ]
 .PP
-Show daily or monthly traffic history from persisted ledger data.
+Show daily, weekly, monthly, or yearly traffic history from persisted ledger data.
 .TP
 .BR \-c ", " \-\-config " " \fIPATH\fR
 Path to configuration file (default:
@@ -210,7 +210,22 @@ Show the last
 .I N
 days (1..=3650, default: 7).
 Cannot be combined with
+.BR \-\-weeks ,
 .BR \-\-months ,
+.BR \-\-years ,
+.BR \-\-begin ,
+.BR \-\-end ,
+or
+.BR \-\-top .
+.TP
+.BI \-\-weeks " N"
+Show the last
+.I N
+ISO 8601 weeks (1..=520).
+Cannot be combined with
+.BR \-\-days ,
+.BR \-\-months ,
+.BR \-\-years ,
 .BR \-\-begin ,
 .BR \-\-end ,
 or
@@ -222,6 +237,21 @@ Show the last
 months or billing cycles (1..=120).
 Cannot be combined with
 .BR \-\-days ,
+.BR \-\-weeks ,
+.BR \-\-years ,
+.BR \-\-begin ,
+.BR \-\-end ,
+or
+.BR \-\-top .
+.TP
+.BI \-\-years " N"
+Show the last
+.I N
+calendar years (1..=10).
+Cannot be combined with
+.BR \-\-days ,
+.BR \-\-weeks ,
+.BR \-\-months ,
 .BR \-\-begin ,
 .BR \-\-end ,
 or
@@ -230,25 +260,31 @@ or
 .BI \-\-begin " YYYY\-MM\-DD"
 Start date for daily history (inclusive).
 Cannot be combined with
-.B \-\-days
+.BR \-\-days ,
+.BR \-\-weeks ,
+.BR \-\-months ,
 or
-.BR \-\-months .
+.BR \-\-years .
 .TP
 .BI \-\-end " YYYY\-MM\-DD"
 End date for daily history (inclusive).
 Cannot be combined with
-.B \-\-days
+.BR \-\-days ,
+.BR \-\-weeks ,
+.BR \-\-months ,
 or
-.BR \-\-months .
+.BR \-\-years .
 .TP
 .BI \-\-top " N"
 Show the top
 .I N
 days by total traffic (1..=3650).
 Cannot be combined with
-.B \-\-days
+.BR \-\-days ,
+.BR \-\-weeks ,
+.BR \-\-months ,
 or
-.BR \-\-months .
+.BR \-\-years .
 .TP
 .B \-\-by\-service
 Show per-service and unattributed breakdown for the primary interface.

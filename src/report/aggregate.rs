@@ -16,7 +16,9 @@ use crate::source::TrafficBytes;
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_HISTORY_DAYS: u32 = 7;
 pub const MAX_HISTORY_DAYS: u32 = 3650;
+pub const MAX_HISTORY_WEEKS: u32 = 520;
 pub const MAX_HISTORY_MONTHS: u32 = 120;
+pub const MAX_HISTORY_YEARS: u32 = 10;
 pub const STALE_THRESHOLD_SECS: u64 = collect::FLUSH_INTERVAL.as_secs() * 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,14 +277,18 @@ pub struct AllStatusReport {
 #[serde(rename_all = "snake_case")]
 pub enum HistoryGranularity {
     Daily,
+    Weekly,
     Monthly,
+    Yearly,
 }
 
 impl fmt::Display for HistoryGranularity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Daily => f.write_str("daily"),
+            Self::Weekly => f.write_str("weekly"),
             Self::Monthly => f.write_str("monthly"),
+            Self::Yearly => f.write_str("yearly"),
         }
     }
 }
@@ -835,6 +841,30 @@ fn load_history_snapshot(
                     has_range_or_top: false,
                 })
             }
+            HistoryGranularity::Weekly => {
+                if query.limit == 0 || query.limit > MAX_HISTORY_WEEKS {
+                    return Err(ReportError::new(format!(
+                        "--weeks must be between 1 and {MAX_HISTORY_WEEKS}"
+                    )));
+                }
+                let monday_offset = i64::from(today.weekday().to_monday_zero_offset());
+                let current_week_monday = today
+                    .checked_sub(monday_offset.days())
+                    .map_err(|err| ReportError::new(format!("invalid week window: {err}")))?;
+                let span = ((i64::from(query.limit) - 1) * 7).days();
+                let start = current_week_monday
+                    .checked_sub(span)
+                    .map_err(|err| ReportError::new(format!("invalid week window: {err}")))?;
+                let snapshot = store.read_range_with_state(start, today)?;
+                let start_iso = start.iso_week_date();
+                let today_iso = today.iso_week_date();
+                Ok(HistoryWindowSnapshot {
+                    window_start: Some(format_iso_week(start_iso.year(), start_iso.week())),
+                    window_end: Some(format_iso_week(today_iso.year(), today_iso.week())),
+                    snapshot,
+                    has_range_or_top: false,
+                })
+            }
             HistoryGranularity::Monthly => {
                 if query.limit == 0 || query.limit > MAX_HISTORY_MONTHS {
                     return Err(ReportError::new(format!(
@@ -859,6 +889,28 @@ fn load_history_snapshot(
                 Ok(HistoryWindowSnapshot {
                     window_start,
                     window_end,
+                    snapshot,
+                    has_range_or_top: false,
+                })
+            }
+            HistoryGranularity::Yearly => {
+                if query.limit == 0 || query.limit > MAX_HISTORY_YEARS {
+                    return Err(ReportError::new(format!(
+                        "--years must be between 1 and {MAX_HISTORY_YEARS}"
+                    )));
+                }
+                let back_years = i16::try_from(query.limit - 1)
+                    .map_err(|_| ReportError::new("invalid year window"))?;
+                let start_year = today
+                    .year()
+                    .checked_sub(back_years)
+                    .ok_or_else(|| ReportError::new("invalid year window"))?;
+                let start = Date::new(start_year, 1, 1)
+                    .map_err(|err| ReportError::new(format!("invalid year window: {err}")))?;
+                let snapshot = store.read_range_with_state(start, today)?;
+                Ok(HistoryWindowSnapshot {
+                    window_start: Some(format!("{start_year:04}")),
+                    window_end: Some(format!("{:04}", today.year())),
                     snapshot,
                     has_range_or_top: false,
                 })
@@ -894,8 +946,14 @@ fn build_history_rows(
             HistoryGranularity::Daily => {
                 collect_daily_rows(days, ifaces, configured, query.by_service)?
             }
+            HistoryGranularity::Weekly => {
+                collect_weekly_rows(days, ifaces, configured, query.by_service)?
+            }
             HistoryGranularity::Monthly => {
                 collect_monthly_rows(days, ifaces, configured, reset_day, query.by_service)?
+            }
+            HistoryGranularity::Yearly => {
+                collect_yearly_rows(days, ifaces, configured, query.by_service)?
             }
         };
         (out, query.limit)
@@ -1056,6 +1114,56 @@ fn collect_daily_rows(
     Ok(out)
 }
 
+fn format_iso_week(year: i16, week: i8) -> String {
+    format!("{year:04}-W{week:02}")
+}
+
+fn collect_weekly_rows(
+    days: &BTreeMap<Date, crate::ledger::DayBucket>,
+    ifaces: &[&str],
+    configured: &[String],
+    by_service: bool,
+) -> Result<Vec<HistoryRow>, ReportError> {
+    let mut by_week: BTreeMap<(i16, i8), TrafficBytes> = BTreeMap::new();
+    let mut by_week_services: BTreeMap<(i16, i8), BTreeMap<String, TrafficBytes>> = BTreeMap::new();
+    for (date, bucket) in days {
+        let iso = date.iso_week_date();
+        let key = (iso.year(), iso.week());
+        for iface in ifaces {
+            if let Some(bytes) = bucket.interfaces.get(*iface) {
+                by_week.entry(key).or_default().add_assign(*bytes);
+            }
+        }
+        if by_service && !bucket.services.is_empty() {
+            add_service_map(by_week_services.entry(key).or_default(), &bucket.services);
+        }
+    }
+    let mut keys: BTreeSet<(i16, i8)> = by_week.keys().copied().collect();
+    if by_service {
+        keys.extend(by_week_services.keys().copied());
+    }
+    keys.into_iter()
+        .map(|key| {
+            let bytes = by_week.get(&key).copied().unwrap_or_default();
+            let services = by_week_services.get(&key);
+            let breakdown = if by_service {
+                history_breakdown(configured, bytes, services.unwrap_or(&BTreeMap::new()))?
+            } else {
+                None
+            };
+            if !by_week.contains_key(&key) && breakdown.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(history_row(
+                format_iso_week(key.0, key.1),
+                bytes,
+                breakdown,
+            )))
+        })
+        .collect::<Result<Vec<_>, ReportError>>()
+        .map(|rows| rows.into_iter().flatten().collect())
+}
+
 fn collect_monthly_rows(
     days: &BTreeMap<Date, crate::ledger::DayBucket>,
     ifaces: &[&str],
@@ -1094,6 +1202,47 @@ fn collect_monthly_rows(
                 return Ok(None);
             }
             Ok(Some(history_row(period.label(reset_day), bytes, breakdown)))
+        })
+        .collect::<Result<Vec<_>, ReportError>>()
+        .map(|rows| rows.into_iter().flatten().collect())
+}
+
+fn collect_yearly_rows(
+    days: &BTreeMap<Date, crate::ledger::DayBucket>,
+    ifaces: &[&str],
+    configured: &[String],
+    by_service: bool,
+) -> Result<Vec<HistoryRow>, ReportError> {
+    let mut by_year: BTreeMap<i16, TrafficBytes> = BTreeMap::new();
+    let mut by_year_services: BTreeMap<i16, BTreeMap<String, TrafficBytes>> = BTreeMap::new();
+    for (date, bucket) in days {
+        let key = date.year();
+        for iface in ifaces {
+            if let Some(bytes) = bucket.interfaces.get(*iface) {
+                by_year.entry(key).or_default().add_assign(*bytes);
+            }
+        }
+        if by_service && !bucket.services.is_empty() {
+            add_service_map(by_year_services.entry(key).or_default(), &bucket.services);
+        }
+    }
+    let mut keys: BTreeSet<i16> = by_year.keys().copied().collect();
+    if by_service {
+        keys.extend(by_year_services.keys().copied());
+    }
+    keys.into_iter()
+        .map(|year| {
+            let bytes = by_year.get(&year).copied().unwrap_or_default();
+            let services = by_year_services.get(&year);
+            let breakdown = if by_service {
+                history_breakdown(configured, bytes, services.unwrap_or(&BTreeMap::new()))?
+            } else {
+                None
+            };
+            if !by_year.contains_key(&year) && breakdown.is_none() {
+                return Ok(None);
+            }
+            Ok(Some(history_row(format!("{year:04}"), bytes, breakdown)))
         })
         .collect::<Result<Vec<_>, ReportError>>()
         .map(|rows| rows.into_iter().flatten().collect())
