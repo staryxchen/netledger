@@ -46,7 +46,7 @@ primary = true
 
 ### 2.0 `init`
 
-探测当前主机的默认路由网卡与 IANA 时区，并生成校验通过的 `config.toml`（默认将 `services.enabled = false` 保持注释状态）。
+探测当前主机的默认路由网卡与 IANA 时区，并生成校验通过的 `config.toml`（默认将 `services.enabled = false` 以及与 `deploy/config.toml.example` 一致的 `[billing]` 模板保持注释状态）。
 
 ```sh
 netledger init
@@ -54,7 +54,9 @@ netledger init --write
 netledger init --write -c /etc/netledger/config.toml -i ens3 --timezone Asia/Shanghai --data-dir /var/lib/netledger
 ```
 
-不传 `--write` 时只向 stdout 打印生成的 TOML，不修改任何文件或目录。传入 `--write` 时会按需创建缺失的父目录，并以 `0644` 权限原子写入目标路径；若目标文件已存在且未传 `--force`，则以退出码 1 拒绝覆盖。未传 `--write` 时传入 `--force` 会以退出码 2 报错。
+不传 `--write` 时为预览模式，`stdout` 只输出纯 TOML（便于直接重定向），不修改任何文件或目录。传入 `--write` 时会按需创建缺失的父目录，并以 `0644` 权限原子写入目标路径；若目标文件已存在且未传 `--force`，则以退出码 1 拒绝覆盖；未传 `--write` 时传入 `--force` 会以退出码 2 报错。`--write` 写盘成功后，会在 `stdout` 输出写入摘要，同时检测 `data_dir` 状态并打印 `next:` 后续步骤（例如按需创建目录以及执行 `netledger check-config`，非默认配置路径时带 `-c <PATH>`）。
+
+若出现三类非阻塞预检情况——显式指定的 `-i` 网卡未出现在 `/sys/class/net` 中、`--data-dir` 为相对路径，或宿主机时区探测失败而回退为 `UTC`——无论预览模式还是 `--write` 模式，告警都会输出到 `stderr` 且退出码保持为 0，从而保证预览模式的 `stdout` 始终为纯 TOML。
 
 主网卡按以下顺序只读探测：`/proc/net/route` 中 metric 最小的活跃 IPv4 默认路由、`/proc/net/ipv6_route` 中的 IPv6 默认路由，以及 `/sys/class/net` 下第一个带 `device` 符号链接的非回环网卡（排除 `lo` 和 `sit0`）。均未找到时以退出码 1 提示使用 `-i <NAME>` 指定。时区依次从 `/etc/localtime` 符号链接目标和 `/etc/timezone` 探测，均不可用时回退为 `UTC`。
 
@@ -67,7 +69,7 @@ netledger check-config
 netledger -c /path/to/config.toml check-config --json
 ```
 
-配置解析失败、时区不合法或 unit 名不合法时，退出码是 1。`/proc/net/dev` 读不到也是 1。`data_dir` 已经存在，但不是目录、不能写，或者是悬空符号链接，同样是 1。
+配置解析失败、时区不合法或 unit 名不合法时，退出码是 1。`/proc/net/dev` 读不到也是 1。`data_dir` 已经存在，但不是目录、不能写，或者是悬空符号链接，同样是 1。配置文件缺失时退出码仍为 1（不会降级为警告），但会在文本输出与 `--json` 输出的 `notes` 字段中附带 `netledger init --write`（非默认路径时带 `-c <PATH>`）初始化提示；其他读取配置的子命令在配置文件缺失报错时也会附带同一提示。
 
 摘要部分会同时展示 `data_dir`、`timezone`、`interfaces` 和 `services`（开关状态与已配置 unit 列表）；配置了非默认 `[billing]` 时也会展示 `billing` 摘要。`--json` 输出中的 `summary.services` 包含 `enabled` 和 `units` 字段，非默认账单配置时附带 `summary.billing`，`schema_version` 保持为 1。
 
