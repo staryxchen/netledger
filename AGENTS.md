@@ -8,7 +8,7 @@
 
 ## 仓库里有什么
 
-`src/` 放 Rust 源码和离线单元测试。`tests/` 放计数逻辑的确定性不变量测试。`netledger-bpf-abi/` 是工作区成员，放用户态和 eBPF 程序共用的边界常量。`netledger-ebpf/` 不在工作区成员里，放用 `aya-ebpf` 编译、只放行的服务计数程序。`deploy/` 放 systemd 单元和示例配置。`scripts/` 放构建、发布、钩子安装和离线检查。`.githooks/` 放受版本控制的 Git 钩子。`docs/` 放架构决策，以及使用、部署文档。`.github/` 放 PR 模板和 GitHub Actions 流水线。
+`src/` 放 Rust 源码和离线单元测试。`tests/` 放计数逻辑的确定性不变量测试。`netledger-bpf-abi/` 是工作区成员，放用户态和 eBPF 程序共用的边界常量。`netledger-ebpf/` 不在工作区成员里，放用 `aya-ebpf` 编译、只放行的服务计数程序。`deploy/` 放 systemd 单元和示例配置。`man/` 放静态手册页 `netledger.1`。`completions/` 放 Bash、Zsh、Fish 静态补全脚本。`scripts/` 放构建、发布、钩子安装和离线检查。`.githooks/` 放受版本控制的 Git 钩子。`docs/` 放架构决策，以及使用、部署文档。`.github/` 放 PR 模板和 GitHub Actions 流水线。
 
 ## 不能破坏的约束
 
@@ -45,3 +45,5 @@ AI 助手可以在 commit message 末尾加 `Co-authored-by`。
 `README.md`、`AGENTS.md` 和 `docs/` 用简洁的中文。commit message、PR 标题、PR 正文和 GitHub Issue 用简洁的英文。提到这个工具时写 `netledger`。`README.md` 和本文件第一次介绍时，可以写「轻量网络流量统计工具」。提到磁盘上的数据时，写「统计数据」或「数据文件」。需要点名文件时写 `current.json` 或 `ledger-YYYY.json`。不要把 ledger 直译成中文名词。不要改代码标识符、文件名和 CLI 参数。
 
 如果改动涉及安全边界、资源策略、数据文件格式或核心取舍，必须在同一个 PR 里更新 [docs/design.md](docs/design.md)。那份文件只记录选定的方案、放弃的方案、安全与数据边界、接受的代价和重估条件。实现步骤、字段清单、运行过程，以及 [docs/usage.md](docs/usage.md) 里已有的命令、参数和退出码，不要写进 ADR。
+
+如果改动涉及 CLI 子命令、参数、退出码或默认路径，必须在同一个 PR 里同步更新 `man/netledger.1`、`completions/` 和 [docs/usage.md](docs/usage.md)。

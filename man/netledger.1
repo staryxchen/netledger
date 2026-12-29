@@ -1,0 +1,528 @@
+.TH NETLEDGER 1 "2026-12-28" "netledger" "User Commands"
+.SH NAME
+netledger \- lightweight Linux network traffic ledger
+.SH SYNOPSIS
+.B netledger
+.RI [ OPTIONS ]
+.I COMMAND
+.RI [ COMMAND_OPTIONS ]
+.SH DESCRIPTION
+.B netledger
+is a lightweight network traffic ledger for Linux hosts.
+It records daily and monthly RX/TX traffic for configured network interfaces
+using kernel counters and, when enabled, attributes primary-interface traffic
+to systemd services via cgroup v2 eBPF accounting.
+.PP
+Human-readable byte counts use IEC binary units
+.RB ( B ,
+.BR KiB ,
+.BR MiB ,
+.BR GiB ,
+.BR TiB ).
+Query commands
+.RB ( status ,
+.BR history ,
+.BR alert )
+read persisted ledger files only and do not require elevated privileges or
+open listening sockets.
+.SH GLOBAL OPTIONS
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to configuration file.
+Defaults to
+.IR /etc/netledger/config.toml .
+.TP
+.BR \-V ", " \-\-version
+Print version, commit, and build timestamp information and exit.
+Cannot be combined with subcommands or other options.
+.TP
+.BR \-h ", " \-\-help
+Print global or command-specific help and exit.
+.SH COMMANDS
+.SS init
+.B netledger init
+.RI [ OPTIONS ]
+.PP
+Detect the host default-route network interface and IANA timezone and generate
+a validated
+.I config.toml
+file.
+Without
+.BR \-\-write ,
+the generated TOML is printed to standard output without modifying disk state.
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Target configuration file path (default:
+.IR /etc/netledger/config.toml ).
+.TP
+.BR \-i ", " \-\-interface " " \fINAME\fR
+Override the detected primary network interface.
+.TP
+.B \-\-write
+Atomically write the generated configuration to the target path (mode 0644),
+creating missing parent directories as needed.
+.TP
+.B \-\-force
+Overwrite an existing configuration file.
+Requires
+.BR \-\-write .
+.TP
+.BI \-\-timezone " IANA"
+Override the detected IANA timezone (for example,
+.B UTC
+or
+.BR Asia/Shanghai ).
+.TP
+.BI \-\-data\-dir " PATH"
+Override the
+.B general.data_dir
+path (default:
+.IR /var/lib/netledger ).
+.TP
+.BR \-h ", " \-\-help
+Print help for
+.BR init .
+.SS sample
+.B netledger sample
+.RI [ OPTIONS ]
+.PP
+Collect a single interface counter snapshot from
+.I /proc/net/dev
+and persist it atomically.
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to configuration file (default:
+.IR /etc/netledger/config.toml ).
+.TP
+.B \-\-quiet
+Suppress normal output.
+.TP
+.BR \-h ", " \-\-help
+Print help for
+.BR sample .
+.SS collect
+.B netledger collect
+.RI [ OPTIONS ]
+.PP
+Run the resident sampler daemon until
+.B SIGTERM
+or
+.BR SIGINT .
+Writes an initial baseline on startup, persists counters every 60 seconds,
+reloads eligible configuration fields on
+.BR SIGHUP ,
+and flushes pending deltas before exiting on
+.B SIGTERM
+or
+.BR SIGINT .
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to configuration file (default:
+.IR /etc/netledger/config.toml ).
+.TP
+.B \-\-quiet
+Suppress normal output.
+.TP
+.BR \-h ", " \-\-help
+Print help for
+.BR collect .
+.SS status
+.B netledger status
+.RI [ OPTIONS ]
+.PP
+Show today and current-month (or billing-cycle) traffic summary from persisted
+ledger data.
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to configuration file (default:
+.IR /etc/netledger/config.toml ).
+.TP
+.BR \-i ", " \-\-interface " " \fINAME\fR
+Target a configured interface, or merge multiple configured interfaces using
+.B +
+(for example,
+.BR eth0+wg0 ).
+Cannot be combined with
+.BR \-\-all .
+.TP
+.B \-\-all
+Show all configured interfaces in configuration order.
+Cannot be combined with
+.BR \-i / \-\-interface
+or
+.BR \-\-check\-quota .
+.TP
+.B \-\-compact
+Render a single-line summary suitable for scripts.
+Cannot be combined with
+.BR \-\-json .
+.TP
+.B \-\-json
+Emit structured JSON output.
+Cannot be combined with
+.BR \-\-compact .
+.TP
+.B \-\-check\-quota
+Exit with a quota status code
+.RB ( 0
+ok,
+.B 3
+warning,
+.B 4
+exceeded).
+Requires
+.B [billing] monthly_quota_gib
+to be configured.
+Cannot be combined with
+.BR \-\-all .
+.TP
+.BR \-h ", " \-\-help
+Print help for
+.BR status .
+.SS history
+.B netledger history
+.RI [ OPTIONS ]
+.PP
+Show daily or monthly traffic history from persisted ledger data.
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to configuration file (default:
+.IR /etc/netledger/config.toml ).
+.TP
+.BR \-i ", " \-\-interface " " \fINAME\fR
+Target a configured interface, or merge multiple configured interfaces using
+.B +
+(for example,
+.BR eth0+wg0 ).
+Cannot be combined with
+.BR \-\-all .
+.TP
+.B \-\-all
+Show all configured interfaces.
+Cannot be combined with
+.BR \-i / \-\-interface
+or
+.BR \-\-by\-service .
+.TP
+.BI \-\-days " N"
+Show the last
+.I N
+days (1..=3650, default: 7).
+Cannot be combined with
+.BR \-\-months ,
+.BR \-\-begin ,
+.BR \-\-end ,
+or
+.BR \-\-top .
+.TP
+.BI \-\-months " N"
+Show the last
+.I N
+months or billing cycles (1..=120).
+Cannot be combined with
+.BR \-\-days ,
+.BR \-\-begin ,
+.BR \-\-end ,
+or
+.BR \-\-top .
+.TP
+.BI \-\-begin " YYYY\-MM\-DD"
+Start date for daily history (inclusive).
+Cannot be combined with
+.B \-\-days
+or
+.BR \-\-months .
+.TP
+.BI \-\-end " YYYY\-MM\-DD"
+End date for daily history (inclusive).
+Cannot be combined with
+.B \-\-days
+or
+.BR \-\-months .
+.TP
+.BI \-\-top " N"
+Show the top
+.I N
+days by total traffic (1..=3650).
+Cannot be combined with
+.B \-\-days
+or
+.BR \-\-months .
+.TP
+.B \-\-by\-service
+Show per-service and unattributed breakdown for the primary interface.
+Requires
+.B [services] enabled = true
+and cannot be combined with
+.B \-\-all
+or non-primary interfaces.
+.TP
+.B \-\-json
+Emit structured JSON output.
+.TP
+.BR \-h ", " \-\-help
+Print help for
+.BR history .
+.SS alert
+.B netledger alert
+.RI [ OPTIONS ]
+.PP
+Evaluate current billing period usage against the configured
+.B [billing]
+quota and warning threshold.
+Requires
+.B monthly_quota_gib
+to be configured.
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to configuration file (default:
+.IR /etc/netledger/config.toml ).
+.TP
+.BR \-i ", " \-\-interface " " \fINAME\fR
+Target a configured interface, or merge multiple configured interfaces using
+.BR + .
+.TP
+.B \-\-estimate
+Evaluate projected end-of-period traffic instead of actual usage.
+.TP
+.B \-\-fail\-on\-unhealthy
+Exit with code
+.B 1
+when quota status is ok and the interface is missing, has no samples, or
+persisted data is stale.
+Quota warning
+.RB ( 3 )
+and exceeded
+.RB ( 4 )
+exit codes still take precedence.
+.TP
+.B \-\-quiet
+Suppress normal output and communicate status via exit code only.
+Cannot be combined with
+.BR \-\-json .
+.TP
+.B \-\-json
+Emit structured JSON output.
+Cannot be combined with
+.BR \-\-quiet .
+.TP
+.BR \-h ", " \-\-help
+Print help for
+.BR alert .
+.SS live
+.B netledger live
+.RI [ OPTIONS ]
+.PP
+Stream live interface throughput rates directly from
+.I /proc/net/dev
+without acquiring locks or writing ledger files.
+On an interactive TTY, text output refreshes a single line in place; when
+piped or with
+.BR \-\-stream ,
+each sample is printed as a timestamped line.
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to configuration file (default:
+.IR /etc/netledger/config.toml ;
+optional when
+.B \-i
+is specified).
+.TP
+.BR \-i ", " \-\-interface " " \fINAME\fR
+Target interface or
+.B iface1+iface2
+merge.
+Works without
+.IR config.toml .
+.TP
+.BI \-\-interval " SECS"
+Polling interval in seconds (1..=60, default: 1).
+.TP
+.BI \-\-duration " SECS"
+Stop live monitoring after
+.I SECS
+seconds (1..=86400) and print a session summary.
+.TP
+.B \-\-stream
+Emit timestamped line-by-line text instead of TTY in-place refresh.
+Cannot be combined with
+.BR \-\-json .
+.TP
+.B \-\-json
+Emit newline-delimited JSON (NDJSON) output.
+Cannot be combined with
+.BR \-\-stream .
+.TP
+.BR \-h ", " \-\-help
+Print help for
+.BR live .
+.SS check\-config
+.B netledger check\-config
+.RI [ OPTIONS ]
+.PP
+Validate the configuration file, data directory writability, and runtime
+environment (including read-only cgroup v2 and eBPF checks when service
+accounting is enabled).
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to configuration file (default:
+.IR /etc/netledger/config.toml ).
+.TP
+.B \-\-json
+Emit structured JSON output.
+.TP
+.BR \-h ", " \-\-help
+Print help for
+.BR check\-config .
+.SS version
+.B netledger version
+.PP
+Print version, commit, and build timestamp information.
+.TP
+.BR \-h ", " \-\-help
+Print help for
+.BR version .
+.SS help
+.B netledger help
+.RI [ COMMAND ]
+.PP
+Print global help or detailed usage for a specific
+.IR COMMAND .
+.TP
+.BR \-h ", " \-\-help
+Print help for
+.BR help .
+.SH FILES
+.TP
+.I /etc/netledger/config.toml
+Default configuration file path.
+.TP
+.I /var/lib/netledger/current.json
+Current sampling cursors, daily/monthly totals, and anomaly records.
+.TP
+.I /var/lib/netledger/ledger\-YYYY.json
+Per-year archived daily ledger records.
+.TP
+.I /var/lib/netledger/collect\-health.json
+Resident collector eBPF health state
+.RB ( off ,
+.BR ok ,
+or
+.BR degraded ).
+.TP
+.I /var/lib/netledger/netledger.lock
+Advisory
+.BR flock (2)
+lock file used by writers
+.RB ( sample
+and
+.BR collect ).
+.SH EXIT STATUS
+.TP
+.B 0
+Command succeeded.
+For
+.B alert
+and
+.BR "status \-\-check\-quota" ,
+usage is below the configured warning threshold.
+For
+.BR check\-config ,
+non-fatal warnings still exit with
+.BR 0 .
+.TP
+.B 1
+Runtime, configuration, I/O, permission, or data integrity error.
+Also returned when
+.B alert
+or
+.B "status \-\-check\-quota"
+is run without
+.B [billing] monthly_quota_gib
+configured, when
+.B \-\-by\-service
+is used while service accounting is disabled or on a non-primary interface,
+or when
+.B "alert \-\-fail\-on\-unhealthy"
+detects a missing interface, no samples, or stale data while quota status is ok.
+.TP
+.B 2
+Invalid command-line arguments, unknown options, or incompatible option
+combinations.
+.TP
+.B 3
+In
+.B alert
+or
+.BR "status \-\-check\-quota" ,
+usage has reached or exceeded the configured warning threshold
+.RB ( warn_percent )
+but is still below
+.BR monthly_quota_gib .
+.TP
+.B 4
+In
+.B alert
+or
+.BR "status \-\-check\-quota" ,
+usage has reached or exceeded
+.BR monthly_quota_gib .
+.SH EXAMPLES
+Generate and write the default configuration file:
+.PP
+.RS 4
+.nf
+netledger init \-\-write
+.fi
+.RE
+.PP
+Validate configuration and runtime environment as the
+.B netledger
+user:
+.PP
+.RS 4
+.nf
+su \-s /bin/sh netledger \-c 'netledger check\-config'
+.fi
+.RE
+.PP
+Show today and current-month traffic summary:
+.PP
+.RS 4
+.nf
+netledger status
+netledger status \-\-all \-\-compact
+netledger status \-i eth0+wg0 \-\-json
+.fi
+.RE
+.PP
+Inspect daily and monthly history:
+.PP
+.RS 4
+.nf
+netledger history \-\-days 30
+netledger history \-\-months 6 \-\-by\-service
+netledger history \-\-begin 2026\-01\-01 \-\-end 2026\-01\-31 \-\-top 5
+.fi
+.RE
+.PP
+Evaluate billing quota in a cron job or monitoring script:
+.PP
+.RS 4
+.nf
+netledger alert \-\-quiet \-\-fail\-on\-unhealthy
+netledger status \-\-check\-quota \-\-compact
+.fi
+.RE
+.PP
+Monitor live throughput for 10 seconds without requiring a config file:
+.PP
+.RS 4
+.nf
+netledger live \-i eth0 \-\-interval 2 \-\-duration 10
+.fi
+.RE
+.SH SEE ALSO
+.BR systemctl (1),
+.BR systemd.service (5),
+.BR flock (2)

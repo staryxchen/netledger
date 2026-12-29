@@ -98,7 +98,7 @@ dump_streams() {
 }
 
 check_bash_syntax() {
-  local script found=0 self_seen=0 tests_seen=0 hook_seen=0
+  local script found=0 self_seen=0 tests_seen=0 hook_seen=0 completion_seen=0
   local nullglob_was=0
   local -a scripts=()
   if shopt -q nullglob; then
@@ -110,6 +110,9 @@ check_bash_syntax() {
   if [[ -f "$repo_root/.githooks/pre-commit" ]]; then
     scripts+=("$repo_root/.githooks/pre-commit")
   fi
+  if [[ -f "$repo_root/completions/netledger.bash" ]]; then
+    scripts+=("$repo_root/completions/netledger.bash")
+  fi
   for script in "${scripts[@]}"; do
     bash -n "$script"
     found=1
@@ -118,6 +121,9 @@ check_bash_syntax() {
     fi
     if [[ "$script" == "$repo_root/.githooks/pre-commit" ]]; then
       hook_seen=1
+    fi
+    if [[ "$script" == "$repo_root/completions/netledger.bash" ]]; then
+      completion_seen=1
     fi
     case "$script" in
       "$repo_root"/scripts/tests/*.sh) tests_seen=1 ;;
@@ -137,6 +143,9 @@ check_bash_syntax() {
   fi
   if ((hook_seen == 0)); then
     die "bash -n did not include .githooks/pre-commit"
+  fi
+  if ((completion_seen == 0)); then
+    die "bash -n did not include completions/netledger.bash"
   fi
 }
 
@@ -349,9 +358,45 @@ check_service_unit() {
   fi
 }
 
+check_man_page() {
+  local man_page="$repo_root/man/netledger.1"
+  if [[ ! -s "$man_page" ]]; then
+    die "missing or empty man/netledger.1"
+  fi
+  if command -v mandoc >/dev/null 2>&1; then
+    : >"$stdout_file"
+    : >"$stderr_file"
+    if ! mandoc -Tlint -Wwarning "$man_page" >"$stdout_file" 2>"$stderr_file"; then
+      echo "error: mandoc lint failed for man/netledger.1" >&2
+      dump_streams
+      exit 1
+    fi
+    return 0
+  fi
+  if command -v man >/dev/null 2>&1; then
+    : >"$stdout_file"
+    : >"$stderr_file"
+    if ! LC_ALL=C MANROFFSEQ='' MANWIDTH=80 MANPAGER=cat man --warnings -l "$man_page" >/dev/null 2>"$stderr_file"; then
+      echo "error: man --warnings failed for man/netledger.1" >&2
+      cat "$stderr_file" >&2
+      exit 1
+    fi
+    if [[ -s "$stderr_file" ]]; then
+      echo "error: man --warnings emitted warnings for man/netledger.1" >&2
+      cat "$stderr_file" >&2
+      exit 1
+    fi
+    return 0
+  fi
+  if [[ "${NETLEDGER_REQUIRE_LINTERS:-0}" == "1" ]]; then
+    die "neither mandoc nor man is installed (required by NETLEDGER_REQUIRE_LINTERS=1)"
+  fi
+}
+
 check_bash_syntax
 check_shellcheck
 check_actionlint
+check_man_page
 
 check_workspace_version
 run_script_tests

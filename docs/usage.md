@@ -257,6 +257,23 @@ netledger alert -i wg0
 
 未配置 `[billing] monthly_quota_gib` 时，`alert` 以退出码 `1` 报错退出。
 
+### 2.8 `version` 与 `help`
+
+查看版本信息和命令行帮助。
+
+```sh
+netledger version
+netledger -V
+netledger --version
+netledger help
+netledger help status
+netledger -h
+netledger --help
+```
+
+- `version`（全局选项 `-V` / `--version`）：输出版本号、commit 与构建时间并退出；`-V`/`--version` 不能与子命令或其他选项混用。
+- `help [COMMAND]`（选项 `-h` / `--help`）：输出全局帮助或指定子命令的详细用法并退出。
+
 ## 3. 退出码
 
 退出码 0 表示成功，或在 `alert` / `status --check-quota` 中表示流量低于预警阈值。`check-config` 只有警告时也是 0。网卡还没出现在 `/sys/class/net`、相对路径 `data_dir`、`data_dir` 尚不存在但最近的已存在上级目录可写、`services.units` 为空，以及 unit 暂未出现在 `/sys/fs/cgroup` 中，都属于这种情况。
