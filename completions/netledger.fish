@@ -9,7 +9,7 @@ function __netledger_interfaces
   end
 end
 
-set -l __netledger_commands init sample collect status history alert live check-config version help
+set -l __netledger_commands init sample collect status history alert live metrics check-config version help
 
 complete -c netledger -f
 
@@ -26,6 +26,7 @@ complete -c netledger -n "not __fish_seen_subcommand_from $__netledger_commands"
 complete -c netledger -n "not __fish_seen_subcommand_from $__netledger_commands" -a history -d 'Show daily or monthly traffic history'
 complete -c netledger -n "not __fish_seen_subcommand_from $__netledger_commands" -a alert -d 'Evaluate current billing period usage against configured quota'
 complete -c netledger -n "not __fish_seen_subcommand_from $__netledger_commands" -a live -d 'Stream live interface throughput rates'
+complete -c netledger -n "not __fish_seen_subcommand_from $__netledger_commands" -a metrics -d 'Export read-only Prometheus 0.0.4 text metrics'
 complete -c netledger -n "not __fish_seen_subcommand_from $__netledger_commands" -a check-config -d 'Validate config file and runtime environment'
 complete -c netledger -n "not __fish_seen_subcommand_from $__netledger_commands" -a version -d 'Print version information'
 complete -c netledger -n "not __fish_seen_subcommand_from $__netledger_commands" -a help -d 'Print global or command-specific help'
@@ -88,6 +89,12 @@ complete -c netledger -n '__fish_seen_subcommand_from live' -l duration -x -d 'S
 complete -c netledger -n '__fish_seen_subcommand_from live' -l stream -d 'Emit timestamped line-by-line text'
 complete -c netledger -n '__fish_seen_subcommand_from live' -l json -d 'Emit newline-delimited JSON output'
 complete -c netledger -n '__fish_seen_subcommand_from live' -s h -l help -d 'Print help message'
+
+# metrics
+complete -c netledger -n '__fish_seen_subcommand_from metrics' -s c -l config -r -F -d 'Path to config file'
+complete -c netledger -n '__fish_seen_subcommand_from metrics' -s i -l interface -x -a '(__netledger_interfaces)' -d 'Export only a configured interface'
+complete -c netledger -n '__fish_seen_subcommand_from metrics' -l output -r -F -d 'Atomically write Prometheus text to file'
+complete -c netledger -n '__fish_seen_subcommand_from metrics' -s h -l help -d 'Print help message'
 
 # check-config
 complete -c netledger -n '__fish_seen_subcommand_from check-config' -s c -l config -r -F -d 'Path to config file'

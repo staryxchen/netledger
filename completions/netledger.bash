@@ -14,7 +14,7 @@ _netledger_interfaces() {
 
 _netledger() {
   local cur prev cmd i word opt val
-  local commands="init sample collect status history alert live check-config version help"
+  local commands="init sample collect status history alert live metrics check-config version help"
   local global_opts="-c --config -V --version -h --help"
 
   COMPREPLY=()
@@ -29,7 +29,7 @@ _netledger() {
   while ((i < COMP_CWORD)); do
     word="${COMP_WORDS[i]}"
     case "$word" in
-      -c|--config|-i|--interface|--timezone|--data-dir|--days|--months|--begin|--end|--top|--interval|--duration)
+      -c|--config|-i|--interface|--timezone|--data-dir|--days|--months|--begin|--end|--top|--interval|--duration|--output)
         ((i += 2))
         continue
         ;;
@@ -49,7 +49,7 @@ _netledger() {
     opt="${cur%%=*}"
     val="${cur#*=}"
     case "$opt" in
-      --config)
+      --config|--output)
         mapfile -t COMPREPLY < <(compgen -f -- "$val")
         COMPREPLY=("${COMPREPLY[@]/#/${opt}=}")
         return 0
@@ -72,7 +72,7 @@ _netledger() {
 
   # Handle space-separated option values
   case "$prev" in
-    -c|--config)
+    -c|--config|--output)
       mapfile -t COMPREPLY < <(compgen -f -- "$cur")
       return 0
       ;;
@@ -119,6 +119,9 @@ _netledger() {
       ;;
     live)
       mapfile -t COMPREPLY < <(compgen -W "-c --config -i --interface --interval --duration --stream --json -h --help" -- "$cur")
+      ;;
+    metrics)
+      mapfile -t COMPREPLY < <(compgen -W "-c --config -i --interface --output -h --help" -- "$cur")
       ;;
     check-config)
       mapfile -t COMPREPLY < <(compgen -W "-c --config --json -h --help" -- "$cur")

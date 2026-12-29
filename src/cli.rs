@@ -9,7 +9,7 @@ use crate::clock::{Clock, LinuxClock};
 use crate::collect;
 use crate::config::{Config, ConfigError, DEFAULT_CONFIG_PATH};
 use crate::init::{InitOptions, missing_config_hint, run_init};
-use crate::ledger::LedgerStore;
+use crate::ledger::{LedgerStore, atomic_write_bytes};
 use crate::live::{
     DEFAULT_LIVE_INTERVAL_SECS, LinuxLiveSleeper, LiveOptions, LiveSleeper, MAX_LIVE_DURATION_SECS,
     MAX_LIVE_INTERVAL_SECS, parse_live_interfaces, run_live,
@@ -179,6 +179,11 @@ pub enum Command {
         stream: bool,
         json: bool,
     },
+    Metrics {
+        config_path: PathBuf,
+        interface: Option<String>,
+        output: Option<PathBuf>,
+    },
 }
 
 pub fn version_line() -> String {
@@ -199,6 +204,7 @@ pub fn usage_text() -> &'static str {
      \x20   history         Show daily or monthly traffic history\n\
      \x20   alert           Evaluate current billing period usage against configured quota\n\
      \x20   live            Stream live interface throughput rates\n\
+     \x20   metrics         Export read-only Prometheus 0.0.4 text metrics\n\
      \x20   check-config    Validate config file and runtime environment\n\
      \x20   version         Print version information\n\
      \x20   help [COMMAND]  Print global or command-specific help\n\
@@ -317,6 +323,18 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              On an interactive TTY, text output refreshes a single line in place; when piped or with --stream,\n\
              each sample and status line is prefixed with a local timestamp.\n",
         ),
+        "metrics" => Some(
+            "netledger metrics - export read-only Prometheus 0.0.4 text metrics\n\
+             \n\
+             USAGE:\n\
+             \x20   netledger metrics [OPTIONS]\n\
+             \n\
+             OPTIONS:\n\
+             \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
+             \x20   -i, --interface <NAME>   Export only a configured interface (supports iface1+iface2 merge)\n\
+             \x20   --output <PATH>          Atomically write Prometheus text to file instead of stdout\n\
+             \x20   -h, --help               Print this help message\n",
+        ),
         "check-config" => Some(
             "netledger check-config - validate config file and runtime environment\n\
              \n\
@@ -372,6 +390,7 @@ const OPT_CHECK_QUOTA: u32 = 1 << 18;
 const OPT_ESTIMATE: u32 = 1 << 19;
 const OPT_STREAM: u32 = 1 << 20;
 const OPT_FAIL_ON_UNHEALTHY: u32 = 1 << 21;
+const OPT_OUTPUT: u32 = 1 << 22;
 
 const ALLOWED_NONE: u32 = 0;
 const ALLOWED_INIT: u32 =
@@ -394,6 +413,7 @@ const ALLOWED_HISTORY: u32 = OPT_CONFIG
     | OPT_JSON;
 const ALLOWED_LIVE: u32 =
     OPT_CONFIG | OPT_INTERFACE | OPT_INTERVAL | OPT_DURATION | OPT_STREAM | OPT_JSON;
+const ALLOWED_METRICS: u32 = OPT_CONFIG | OPT_INTERFACE | OPT_OUTPUT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParseError {
@@ -432,6 +452,7 @@ where
 
     let mut config_path: Option<PathBuf> = None;
     let mut interface: Option<String> = None;
+    let mut output: Option<PathBuf> = None;
     let mut timezone: Option<String> = None;
     let mut data_dir: Option<String> = None;
     let mut subcommand: Option<String> = None;
@@ -510,6 +531,12 @@ where
                     .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
                 interface = Some(val.to_string());
                 seen_opts.push((OPT_INTERFACE, flag));
+            }
+            ("--output", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                output = Some(PathBuf::from(val));
+                seen_opts.push((OPT_OUTPUT, flag));
             }
             ("--timezone", inline) => {
                 let val = take_opt_value(&items, &mut i, flag, inline)
@@ -856,6 +883,14 @@ where
                 duration_secs: duration,
                 stream,
                 json,
+            }
+        }
+        Some("metrics") => {
+            check_allowed_opts(&seen_opts, ALLOWED_METRICS, "metrics")?;
+            Command::Metrics {
+                config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
+                interface,
+                output,
             }
         }
         Some(other) => return Err(parse_err(format!("unknown command '{other}'"), None)),
@@ -1547,6 +1582,53 @@ where
                     1
                 }
             }
+        }
+        Command::Metrics {
+            config_path,
+            interface,
+            output,
+        } => {
+            let cfg = match Config::load(&config_path) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    write_config_error(&mut err, &e);
+                    return 1;
+                }
+            };
+            let snap = match runtime.clock().now() {
+                Ok(snap) => snap,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            };
+            let store = LedgerStore::new(&cfg.general.data_dir);
+            let rendered = match interface.as_deref() {
+                Some(iface) => build_status(&cfg, Some(iface), snap.wall_time, &store)
+                    .map(|report| report.render_prometheus(&cfg)),
+                None => build_all_status(&cfg, snap.wall_time, &store)
+                    .map(|report| report.render_prometheus(&cfg)),
+            };
+            let payload = match rendered {
+                Ok(text) => text,
+                Err(e) => {
+                    let _ = writeln!(err, "error: {e}");
+                    return 1;
+                }
+            };
+            if let Some(target) = output {
+                if let Err(e) = atomic_write_bytes(&target, payload.as_bytes(), None) {
+                    let _ = writeln!(
+                        err,
+                        "error: failed to write metrics to '{}': {e}",
+                        target.display()
+                    );
+                    return 1;
+                }
+            } else {
+                let _ = out.write_all(payload.as_bytes());
+            }
+            0
         }
     }
 }
@@ -5043,6 +5125,7 @@ mod tests {
             (OPT_ESTIMATE, None, "--estimate"),
             (OPT_STREAM, None, "--stream"),
             (OPT_FAIL_ON_UNHEALTHY, None, "--fail-on-unhealthy"),
+            (OPT_OUTPUT, None, "--output"),
         ];
 
         const SUBCOMMANDS: &[(&str, u32)] = &[
@@ -5053,6 +5136,7 @@ mod tests {
             ("history", ALLOWED_HISTORY),
             ("alert", ALLOWED_ALERT),
             ("live", ALLOWED_LIVE),
+            ("metrics", ALLOWED_METRICS),
             ("check-config", ALLOWED_CHECK_CONFIG),
             ("version", ALLOWED_NONE),
             ("help", ALLOWED_NONE),
@@ -5402,5 +5486,199 @@ mod tests {
                 "completions/netledger.fish '{cmd}' missing -s h / -l help"
             );
         }
+    }
+
+    #[test]
+    fn parses_metrics_command_and_rejects_invalid_options() {
+        assert_eq!(
+            parse_args(["metrics"]).unwrap(),
+            Command::Metrics {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                output: None,
+            }
+        );
+        assert_eq!(
+            parse_args([
+                "metrics",
+                "-c",
+                "/tmp/cfg.toml",
+                "-i",
+                "eth0",
+                "--output=/tmp/netledger.prom",
+            ])
+            .unwrap(),
+            Command::Metrics {
+                config_path: PathBuf::from("/tmp/cfg.toml"),
+                interface: Some("eth0".to_string()),
+                output: Some(PathBuf::from("/tmp/netledger.prom")),
+            }
+        );
+        assert_eq!(
+            parse_args(["help", "metrics"]).unwrap(),
+            Command::Help(Some("metrics".to_string()))
+        );
+        assert!(parse_args(["metrics", "--json"]).is_err());
+        assert!(parse_args(["metrics", "--all"]).is_err());
+        assert!(parse_args(["metrics", "--output"]).is_err());
+        assert!(parse_args(["metrics", "--output="]).is_err());
+        assert!(parse_args(["status", "--output", "/tmp/a.prom"]).is_err());
+    }
+
+    #[test]
+    fn metrics_command_exports_stdout_filters_interface_and_writes_atomically() {
+        let dir = temp_dir("cli-metrics");
+        let data_dir = dir.join("data");
+        let cfg_path = dir.join("config.toml");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(
+            &cfg_path,
+            format!(
+                r#"
+[general]
+data_dir = "{}"
+timezone = "UTC"
+
+[[interfaces]]
+name = "eth0"
+primary = true
+
+[[interfaces]]
+name = "wg0"
+primary = false
+
+[billing]
+monthly_quota_gib = 100
+warn_percent = 80
+"#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let store = LedgerStore::new(&data_dir);
+        let lock = store.lock_exclusive().unwrap();
+        let mut day = crate::ledger::DayBucket::new(Date::constant(2026, 12, 4));
+        day.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            crate::source::TrafficBytes::new(1_024, 2_048),
+        );
+        day.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            crate::source::TrafficBytes::new(512, 256),
+        );
+        let mut state = crate::ledger::CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(day);
+        store
+            .commit(&lock, &std::collections::BTreeMap::new(), &state)
+            .unwrap();
+        drop(lock);
+
+        let rt = MockRuntime::new("2026-12-04T12:00:30Z", 100, Vec::new());
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+
+        // 1. Default stdout exports all configured interfaces.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(["metrics", "-c", &cfg_str], &rt, &mut out, &mut err);
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(stderr.is_empty());
+        assert!(stdout.contains("# HELP netledger_interface_today_rx_bytes"));
+        assert!(stdout.contains("netledger_interface_today_rx_bytes{interface=\"eth0\"} 1024\n"));
+        assert!(stdout.contains("netledger_interface_today_rx_bytes{interface=\"wg0\"} 512\n"));
+        assert!(stdout.contains("netledger_quota_limit_bytes{interface=\"eth0\"} "));
+
+        // 2. -i filters to a single configured interface.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["metrics", "-c", &cfg_str, "-i", "wg0"],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        let stdout = String::from_utf8(out).unwrap();
+        let stderr = String::from_utf8(err).unwrap();
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(stdout.contains("netledger_interface_today_rx_bytes{interface=\"wg0\"} 512\n"));
+        assert!(!stdout.contains("interface=\"eth0\""));
+
+        // 3. Unconfigured interface fails with exit code 1 and lists configured interfaces.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["metrics", "-c", &cfg_str, "-i", "eth9"],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        let stderr = String::from_utf8(err).unwrap();
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(stderr.contains("eth9"), "{stderr}");
+        assert!(stderr.contains("eth0, wg0"), "{stderr}");
+
+        // 4. --output writes atomically to file and leaves stdout empty and no temp files behind.
+        let prom_dir = dir.join("textfile");
+        fs::create_dir_all(&prom_dir).unwrap();
+        let prom_path = prom_dir.join("netledger.prom");
+        let prom_str = prom_path.to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["metrics", "-c", &cfg_str, "--output", &prom_str],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty());
+        let written = fs::read_to_string(&prom_path).unwrap();
+        assert!(
+            written.contains("netledger_interface_today_total_bytes{interface=\"eth0\"} 3072\n")
+        );
+        assert!(written.contains("netledger_interface_today_total_bytes{interface=\"wg0\"} 768\n"));
+        let entries: Vec<String> = fs::read_dir(&prom_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["netledger.prom".to_string()]);
+
+        // 5. --output to missing parent directory fails with exit code 1 and clear error.
+        let missing_parent = dir.join("no-such-dir").join("netledger.prom");
+        let missing_str = missing_parent.to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["metrics", "-c", &cfg_str, "--output", &missing_str],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        let stderr = String::from_utf8(err).unwrap();
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(stderr.contains("failed to write metrics"), "{stderr}");
+
+        // 6. --output pointing to an existing directory fails with exit code 1.
+        let dir_str = prom_dir.to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["metrics", "-c", &cfg_str, "--output", &dir_str],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        let stderr = String::from_utf8(err).unwrap();
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(stderr.contains("failed to write metrics"), "{stderr}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

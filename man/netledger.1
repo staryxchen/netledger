@@ -22,7 +22,8 @@ Human-readable byte counts use IEC binary units
 Query commands
 .RB ( status ,
 .BR history ,
-.BR alert )
+.BR alert ,
+.BR metrics )
 read persisted ledger files only and do not require elevated privileges or
 open listening sockets.
 .SH GLOBAL OPTIONS
@@ -356,6 +357,42 @@ Cannot be combined with
 .BR \-h ", " \-\-help
 Print help for
 .BR live .
+.SS metrics
+.B netledger metrics
+.RI [ OPTIONS ]
+.PP
+Export persisted ledger statistics in Prometheus 0.0.4 text exposition format
+without acquiring locks or opening listening sockets.
+Samples omit timestamps for compatibility with the Prometheus
+.B node_exporter
+textfile collector.
+.TP
+.BR \-c ", " \-\-config " " \fIPATH\fR
+Path to configuration file (default:
+.IR /etc/netledger/config.toml ).
+.TP
+.BR \-i ", " \-\-interface " " \fINAME\fR
+Export only a configured interface, or merge multiple configured interfaces
+using
+.B +
+(for example,
+.BR eth0+wg0 ).
+When omitted, all configured interfaces are exported.
+.TP
+.BI \-\-output " PATH"
+Atomically write the rendered Prometheus metrics to
+.I PATH
+(temporary file,
+.BR fsync (2),
+atomic
+.BR rename (2),
+and parent directory
+.BR fsync (2))
+instead of standard output.
+.TP
+.BR \-h ", " \-\-help
+Print help for
+.BR metrics .
 .SS check\-config
 .B netledger check\-config
 .RI [ OPTIONS ]
@@ -520,6 +557,15 @@ Monitor live throughput for 10 seconds without requiring a config file:
 .RS 4
 .nf
 netledger live \-i eth0 \-\-interval 2 \-\-duration 10
+.fi
+.RE
+.PP
+Export Prometheus metrics to stdout or atomically to a node_exporter textfile:
+.PP
+.RS 4
+.nf
+netledger metrics
+netledger metrics \-\-output /var/lib/node_exporter/textfile_collector/netledger.prom
 .fi
 .RE
 .SH SEE ALSO
