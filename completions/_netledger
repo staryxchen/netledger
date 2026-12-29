@@ -1,0 +1,128 @@
+#compdef netledger
+
+_netledger_interfaces() {
+  local -a ifaces
+  if [[ -d /sys/class/net && -r /sys/class/net ]]; then
+    ifaces=(/sys/class/net/*(N:t))
+  fi
+  (( ${#ifaces[@]} > 0 )) && _describe -t interfaces 'network interface' ifaces
+}
+
+_netledger() {
+  local -a commands
+  commands=(
+    'init:Detect host interface and timezone and generate config.toml'
+    'sample:Collect one counter snapshot and persist atomically'
+    'collect:Run the resident sampler until SIGTERM'
+    'status:Show today and current-month traffic summary'
+    'history:Show daily or monthly traffic history'
+    'alert:Evaluate current billing period usage against configured quota'
+    'live:Stream live interface throughput rates'
+    'check-config:Validate config file and runtime environment'
+    'version:Print version information'
+    'help:Print global or command-specific help'
+  )
+
+  local curcontext="$curcontext" state line
+  typeset -A opt_args
+
+  _arguments -C \
+    '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+    '(-V --version)'{-V,--version}'[Print version information]' \
+    '(-h --help)'{-h,--help}'[Print help message]' \
+    '1:command:->command' \
+    '*::args:->args'
+
+  case "$state" in
+    command)
+      _describe -t commands 'netledger command' commands
+      ;;
+    args)
+      case "$line[1]" in
+        init)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+            '(-i --interface)'{-i,--interface}'[Override detected network interface]:interface:_netledger_interfaces' \
+            '--write[Write generated config to target path]' \
+            '--force[Overwrite existing config file (requires --write)]' \
+            '--timezone[Override detected IANA timezone]:IANA timezone:' \
+            '--data-dir[Override data_dir path]:directory:_files -/' \
+            '(-h --help)'{-h,--help}'[Print help message]'
+          ;;
+        sample)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+            '--quiet[Suppress normal output]' \
+            '(-h --help)'{-h,--help}'[Print help message]'
+          ;;
+        collect)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+            '--quiet[Suppress normal output]' \
+            '(-h --help)'{-h,--help}'[Print help message]'
+          ;;
+        status)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+            '(-i --interface)'{-i,--interface}'[Target configured interface]:interface:_netledger_interfaces' \
+            '--all[Show all configured interfaces]' \
+            '--compact[Single-line summary output]' \
+            '--json[Emit JSON output]' \
+            '--check-quota[Exit with quota status code (0/3/4)]' \
+            '(-h --help)'{-h,--help}'[Print help message]'
+          ;;
+        alert)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+            '(-i --interface)'{-i,--interface}'[Target configured interface]:interface:_netledger_interfaces' \
+            '--estimate[Evaluate projected end-of-period traffic]' \
+            '--fail-on-unhealthy[Exit with code 1 when quota is ok and unhealthy]' \
+            '--quiet[Suppress normal output]' \
+            '--json[Emit JSON output]' \
+            '(-h --help)'{-h,--help}'[Print help message]'
+          ;;
+        history)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+            '(-i --interface)'{-i,--interface}'[Target configured interface]:interface:_netledger_interfaces' \
+            '--all[Show all configured interfaces]' \
+            '--days[Show last N days (1..=3650)]:days:' \
+            '--months[Show last N months (1..=120)]:months:' \
+            '--begin[Start date for history (YYYY-MM-DD)]:date:' \
+            '--end[End date for history (YYYY-MM-DD)]:date:' \
+            '--top[Show top N days by total traffic (1..=3650)]:count:' \
+            '--by-service[Show services and unattributed]' \
+            '--json[Emit JSON output]' \
+            '(-h --help)'{-h,--help}'[Print help message]'
+          ;;
+        live)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+            '(-i --interface)'{-i,--interface}'[Target interface or iface1+iface2 merge]:interface:_netledger_interfaces' \
+            '--interval[Polling interval in seconds (1..=60)]:seconds:' \
+            '--duration[Stop live monitoring after N seconds (1..=86400)]:seconds:' \
+            '--stream[Emit timestamped line-by-line text]' \
+            '--json[Emit newline-delimited JSON output]' \
+            '(-h --help)'{-h,--help}'[Print help message]'
+          ;;
+        check-config)
+          _arguments \
+            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+            '--json[Emit JSON output]' \
+            '(-h --help)'{-h,--help}'[Print help message]'
+          ;;
+        version)
+          _arguments \
+            '(-h --help)'{-h,--help}'[Print help message]'
+          ;;
+        help)
+          _arguments \
+            '(-h --help)'{-h,--help}'[Print help message]' \
+            '1:command:_describe -t commands "netledger command" commands'
+          ;;
+      esac
+      ;;
+  esac
+}
+
+_netledger "$@"

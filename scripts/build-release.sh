@@ -64,6 +64,37 @@ stage_file() {
   pending_tmp=""
 }
 
+package_man_completions() {
+  local dest="$1"
+  local rel
+  local -a entries=(
+    "completions/_netledger"
+    "completions/netledger.bash"
+    "completions/netledger.fish"
+    "man/netledger.1"
+  )
+  for rel in "${entries[@]}"; do
+    if [[ ! -f "${repo_root}/${rel}" ]]; then
+      echo "error: missing release asset source '${rel}'" >&2
+      exit 1
+    fi
+  done
+  if tar --version 2>/dev/null | grep -qi 'gnu tar'; then
+    LC_ALL=C tar \
+      --sort=name \
+      --mtime=@0 \
+      --owner=0 \
+      --group=0 \
+      --numeric-owner \
+      --mode=0644 \
+      -C "$repo_root" \
+      -cf - "${entries[@]}" | gzip -n > "$dest"
+  else
+    LC_ALL=C tar -C "$repo_root" -cf - "${entries[@]}" | gzip -n > "$dest"
+  fi
+  chmod 0644 "$dest"
+}
+
 install_bpf_linker() {
   local dest_dir="$repo_root/target/toolchains/bpf-linker-$BPF_LINKER_VERSION"
   local bin="$dest_dir/bpf-linker"
@@ -372,6 +403,10 @@ main() {
     built_names+=("$bin_name")
   done
 
+  man_archive_name="netledger-man-completions.tar.gz"
+  package_man_completions "${stage_dir}/${man_archive_name}"
+  built_names+=("$man_archive_name")
+
   mapfile -t sorted_names < <(printf '%s\n' "${built_names[@]}" | LC_ALL=C sort)
 
   (
@@ -424,7 +459,11 @@ main() {
   out_dir_abs="$(cd "$out_dir_target" && pwd -P)"
 
   for name in "${sorted_names[@]}"; do
-    stage_file 0755 "${stage_dir}/${name}" "${out_dir_abs}/${name}"
+    case "$name" in
+      *.tar.gz) file_mode=0644 ;;
+      *) file_mode=0755 ;;
+    esac
+    stage_file "$file_mode" "${stage_dir}/${name}" "${out_dir_abs}/${name}"
   done
   stage_file 0644 "${stage_dir}/SHA256SUMS" "${out_dir_abs}/SHA256SUMS"
 

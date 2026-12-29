@@ -5017,4 +5017,277 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn man_page_and_completions_match_cli_spec() {
+        const ALL_OPTIONS: &[(u32, Option<&str>, &str)] = &[
+            (OPT_CONFIG, Some("-c"), "--config"),
+            (OPT_INTERFACE, Some("-i"), "--interface"),
+            (OPT_TIMEZONE, None, "--timezone"),
+            (OPT_DATA_DIR, None, "--data-dir"),
+            (OPT_WRITE, None, "--write"),
+            (OPT_FORCE, None, "--force"),
+            (OPT_DAYS, None, "--days"),
+            (OPT_MONTHS, None, "--months"),
+            (OPT_ALL, None, "--all"),
+            (OPT_BEGIN, None, "--begin"),
+            (OPT_END, None, "--end"),
+            (OPT_TOP, None, "--top"),
+            (OPT_INTERVAL, None, "--interval"),
+            (OPT_DURATION, None, "--duration"),
+            (OPT_COMPACT, None, "--compact"),
+            (OPT_BY_SERVICE, None, "--by-service"),
+            (OPT_QUIET, None, "--quiet"),
+            (OPT_JSON, None, "--json"),
+            (OPT_CHECK_QUOTA, None, "--check-quota"),
+            (OPT_ESTIMATE, None, "--estimate"),
+            (OPT_STREAM, None, "--stream"),
+            (OPT_FAIL_ON_UNHEALTHY, None, "--fail-on-unhealthy"),
+        ];
+
+        const SUBCOMMANDS: &[(&str, u32)] = &[
+            ("init", ALLOWED_INIT),
+            ("sample", ALLOWED_SAMPLE_OR_COLLECT),
+            ("collect", ALLOWED_SAMPLE_OR_COLLECT),
+            ("status", ALLOWED_STATUS),
+            ("history", ALLOWED_HISTORY),
+            ("alert", ALLOWED_ALERT),
+            ("live", ALLOWED_LIVE),
+            ("check-config", ALLOWED_CHECK_CONFIG),
+            ("version", ALLOWED_NONE),
+            ("help", ALLOWED_NONE),
+        ];
+
+        // Verify ALL_OPTIONS covers every bit used across ALLOWED_* masks.
+        let all_opt_bits = ALL_OPTIONS.iter().fold(0u32, |acc, &(bit, _, _)| acc | bit);
+        let all_allowed_bits = SUBCOMMANDS.iter().fold(0u32, |acc, &(_, mask)| acc | mask);
+        assert_eq!(
+            all_allowed_bits & !all_opt_bits,
+            0,
+            "ALLOWED_* contains option bit(s) missing from ALL_OPTIONS"
+        );
+
+        // Verify SUBCOMMANDS matches every command listed in usage_text().
+        let usage = usage_text();
+        let mut usage_cmds = Vec::new();
+        let mut in_commands = false;
+        for line in usage.lines() {
+            if line == "COMMANDS:" {
+                in_commands = true;
+                continue;
+            }
+            if in_commands {
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some(cmd) = line.split_whitespace().next() {
+                    usage_cmds.push(cmd);
+                }
+            }
+        }
+        let spec_cmds: Vec<&str> = SUBCOMMANDS.iter().map(|&(cmd, _)| cmd).collect();
+        assert_eq!(usage_cmds, spec_cmds, "SUBCOMMANDS drift from usage_text()");
+
+        // Verify each subcommand's usage text documents its allowed options.
+        for &(cmd, mask) in SUBCOMMANDS {
+            let sub_usage = subcommand_usage_text(cmd)
+                .unwrap_or_else(|| panic!("missing subcommand_usage_text for {cmd}"));
+            for &(bit, short, long) in ALL_OPTIONS {
+                if mask & bit != 0 {
+                    assert!(
+                        sub_usage.contains(long),
+                        "subcommand_usage_text({cmd}) missing {long}"
+                    );
+                    if let Some(s) = short {
+                        assert!(
+                            sub_usage.contains(s),
+                            "subcommand_usage_text({cmd}) missing {s}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let man_raw =
+            fs::read_to_string(root.join("man/netledger.1")).expect("man/netledger.1 must exist");
+        let man_text = man_raw.replace("\\-", "-");
+        let bash_text = fs::read_to_string(root.join("completions/netledger.bash"))
+            .expect("completions/netledger.bash must exist");
+        let zsh_text = fs::read_to_string(root.join("completions/_netledger"))
+            .expect("completions/_netledger must exist");
+        let fish_text = fs::read_to_string(root.join("completions/netledger.fish"))
+            .expect("completions/netledger.fish must exist");
+
+        // 1. Check man/netledger.1 global details, exit codes, subcommands, and options.
+        assert!(
+            man_text.contains(DEFAULT_CONFIG_PATH),
+            "man/netledger.1 missing default config path {DEFAULT_CONFIG_PATH}"
+        );
+        for flag in ["-c", "--config", "-V", "--version", "-h", "--help"] {
+            assert!(man_text.contains(flag), "man/netledger.1 missing {flag}");
+        }
+        for code in ["0", "1", "2", "3", "4"] {
+            let marker = format!(".B {code}\n");
+            assert!(
+                man_text.contains(&marker),
+                "man/netledger.1 missing EXIT STATUS entry for {code}"
+            );
+        }
+
+        for &(cmd, mask) in SUBCOMMANDS {
+            let section_header = format!(".SS {cmd}\n");
+            let section_start = man_text
+                .find(&section_header)
+                .unwrap_or_else(|| panic!("man/netledger.1 missing .SS {cmd}"));
+            let rest = &man_text[section_start + section_header.len()..];
+            let section_end = rest
+                .find("\n.SS ")
+                .or_else(|| rest.find("\n.SH "))
+                .unwrap_or(rest.len());
+            let section = &rest[..section_end];
+
+            for &(bit, short, long) in ALL_OPTIONS {
+                if mask & bit != 0 {
+                    assert!(
+                        section.contains(long),
+                        "man/netledger.1 section '{cmd}' missing {long}"
+                    );
+                    if let Some(s) = short {
+                        assert!(
+                            section.contains(s),
+                            "man/netledger.1 section '{cmd}' missing {s}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                section.contains("-h") && section.contains("--help"),
+                "man/netledger.1 section '{cmd}' missing -h/--help"
+            );
+        }
+
+        // 2. Check completions/netledger.bash global options and per-subcommand cases.
+        for flag in ["-c", "--config", "-V", "--version", "-h", "--help"] {
+            assert!(
+                bash_text.contains(flag),
+                "completions/netledger.bash missing global option {flag}"
+            );
+        }
+        for &(cmd, mask) in SUBCOMMANDS {
+            let case_header = format!("    {cmd})\n");
+            let start = bash_text
+                .find(&case_header)
+                .unwrap_or_else(|| panic!("completions/netledger.bash missing case for '{cmd}'"));
+            let rest = &bash_text[start + case_header.len()..];
+            let end = rest
+                .find("      ;;")
+                .unwrap_or_else(|| panic!("completions/netledger.bash missing ';;' for '{cmd}'"));
+            let block = &rest[..end];
+
+            for &(bit, short, long) in ALL_OPTIONS {
+                if mask & bit != 0 {
+                    assert!(
+                        block.contains(long),
+                        "completions/netledger.bash '{cmd}' missing {long}"
+                    );
+                    if let Some(s) = short {
+                        assert!(
+                            block.contains(s),
+                            "completions/netledger.bash '{cmd}' missing {s}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                block.contains("-h") && block.contains("--help"),
+                "completions/netledger.bash '{cmd}' missing -h/--help"
+            );
+        }
+
+        // 3. Check completions/_netledger (zsh) global options and per-subcommand cases.
+        for flag in ["-c", "--config", "-V", "--version", "-h", "--help"] {
+            assert!(
+                zsh_text.contains(flag),
+                "completions/_netledger missing global option {flag}"
+            );
+        }
+        for &(cmd, mask) in SUBCOMMANDS {
+            let case_header = format!("        {cmd})\n");
+            let start = zsh_text
+                .find(&case_header)
+                .unwrap_or_else(|| panic!("completions/_netledger missing case for '{cmd}'"));
+            let rest = &zsh_text[start + case_header.len()..];
+            let end = rest
+                .find("          ;;")
+                .unwrap_or_else(|| panic!("completions/_netledger missing ';;' for '{cmd}'"));
+            let block = &rest[..end];
+
+            for &(bit, short, long) in ALL_OPTIONS {
+                if mask & bit != 0 {
+                    assert!(
+                        block.contains(long),
+                        "completions/_netledger '{cmd}' missing {long}"
+                    );
+                    if let Some(s) = short {
+                        assert!(
+                            block.contains(s),
+                            "completions/_netledger '{cmd}' missing {s}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                block.contains("-h") && block.contains("--help"),
+                "completions/_netledger '{cmd}' missing -h/--help"
+            );
+        }
+
+        // 4. Check completions/netledger.fish global options and per-subcommand rules.
+        for (short, long) in [
+            ("-s c", "-l config"),
+            ("-s V", "-l version"),
+            ("-s h", "-l help"),
+        ] {
+            assert!(
+                fish_text.contains(short) && fish_text.contains(long),
+                "completions/netledger.fish missing global option {short}/{long}"
+            );
+        }
+        for &(cmd, mask) in SUBCOMMANDS {
+            let marker = format!("__fish_seen_subcommand_from {cmd}'");
+            let lines: Vec<&str> = fish_text
+                .lines()
+                .filter(|line| line.contains(&marker))
+                .collect();
+            assert!(
+                !lines.is_empty(),
+                "completions/netledger.fish missing completions for '{cmd}'"
+            );
+            let joined = lines.join("\n");
+
+            for &(bit, short, long) in ALL_OPTIONS {
+                if mask & bit != 0 {
+                    let long_name = long.trim_start_matches("--");
+                    let fish_long = format!("-l {long_name}");
+                    assert!(
+                        joined.contains(&fish_long),
+                        "completions/netledger.fish '{cmd}' missing {fish_long}"
+                    );
+                    if let Some(s) = short {
+                        let short_name = s.trim_start_matches('-');
+                        let fish_short = format!("-s {short_name}");
+                        assert!(
+                            joined.contains(&fish_short),
+                            "completions/netledger.fish '{cmd}' missing {fish_short}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                joined.contains("-s h") && joined.contains("-l help"),
+                "completions/netledger.fish '{cmd}' missing -s h / -l help"
+            );
+        }
+    }
 }

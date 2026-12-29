@@ -337,8 +337,12 @@ EOF
     chmod 0755 "${fakebin}/cargo" "${fakebin}/readelf"
 
     local fake_repo="${parent}/repo"
-    mkdir -p "${fake_repo}/scripts"
+    mkdir -p "${fake_repo}/scripts" "${fake_repo}/man" "${fake_repo}/completions"
     cp "$prod" "${fake_repo}/scripts/build-release.sh"
+    cp "${repo_root}/man/netledger.1" "${fake_repo}/man/netledger.1"
+    cp "${repo_root}/completions/netledger.bash" "${fake_repo}/completions/netledger.bash"
+    cp "${repo_root}/completions/_netledger" "${fake_repo}/completions/_netledger"
+    cp "${repo_root}/completions/netledger.fish" "${fake_repo}/completions/netledger.fish"
     chmod 0755 "${fake_repo}/scripts/build-release.sh"
 
     PATH="${fakebin}:${PATH}" \
@@ -351,8 +355,13 @@ EOF
       echo "error: self-test --target linux/amd64 built unexpected binaries" >&2
       exit 1
     fi
-    if [[ "$(awk '{print $2}' "${out_amd64}/SHA256SUMS")" != "netledger-linux-amd64" ]]; then
-      echo "error: self-test --target linux/amd64 SHA256SUMS had unexpected entries" >&2
+    if [[ ! -f "${out_amd64}/netledger-man-completions.tar.gz" || -x "${out_amd64}/netledger-man-completions.tar.gz" ]]; then
+      echo "error: self-test --target linux/amd64 archive missing or executable" >&2
+      exit 1
+    fi
+    host_smoke="$(awk '{print $2}' "${out_amd64}/SHA256SUMS" | tr '\n' ' ')"
+    if [[ "$host_smoke" != "netledger-linux-amd64 netledger-man-completions.tar.gz " ]]; then
+      echo "error: self-test --target linux/amd64 SHA256SUMS had unexpected entries: '${host_smoke}'" >&2
       cat "${out_amd64}/SHA256SUMS" >&2
       exit 1
     fi
@@ -367,8 +376,13 @@ EOF
       echo "error: self-test --target=linux/arm64 built unexpected binaries" >&2
       exit 1
     fi
-    if [[ "$(awk '{print $2}' "${out_arm64}/SHA256SUMS")" != "netledger-linux-arm64" ]]; then
-      echo "error: self-test --target=linux/arm64 SHA256SUMS had unexpected entries" >&2
+    if [[ ! -f "${out_arm64}/netledger-man-completions.tar.gz" || -x "${out_arm64}/netledger-man-completions.tar.gz" ]]; then
+      echo "error: self-test --target=linux/arm64 archive missing or executable" >&2
+      exit 1
+    fi
+    host_smoke="$(awk '{print $2}' "${out_arm64}/SHA256SUMS" | tr '\n' ' ')"
+    if [[ "$host_smoke" != "netledger-linux-arm64 netledger-man-completions.tar.gz " ]]; then
+      echo "error: self-test --target=linux/arm64 SHA256SUMS had unexpected entries: '${host_smoke}'" >&2
       cat "${out_arm64}/SHA256SUMS" >&2
       exit 1
     fi
@@ -383,9 +397,27 @@ EOF
       echo "error: self-test default build did not produce both binaries" >&2
       exit 1
     fi
+    if [[ ! -f "${out_all}/netledger-man-completions.tar.gz" || -x "${out_all}/netledger-man-completions.tar.gz" ]]; then
+      echo "error: self-test default build archive missing or executable" >&2
+      exit 1
+    fi
     host_smoke="$(awk '{print $2}' "${out_all}/SHA256SUMS" | tr '\n' ' ')"
-    if [[ "$host_smoke" != "netledger-linux-amd64 netledger-linux-arm64 " ]]; then
+    if [[ "$host_smoke" != "netledger-linux-amd64 netledger-linux-arm64 netledger-man-completions.tar.gz " ]]; then
       echo "error: self-test default SHA256SUMS had unexpected entries: '${host_smoke}'" >&2
+      exit 1
+    fi
+
+    local archive_entries expected_entries
+    archive_entries="$(tar -tzf "${out_all}/netledger-man-completions.tar.gz" | LC_ALL=C sort)"
+    expected_entries=$'completions/_netledger\ncompletions/netledger.bash\ncompletions/netledger.fish\nman/netledger.1'
+    if [[ "$archive_entries" != "$expected_entries" ]]; then
+      echo "error: self-test netledger-man-completions.tar.gz had unexpected entries:" >&2
+      printf '%s\n' "$archive_entries" >&2
+      exit 1
+    fi
+
+    if ! cmp -s "${out_amd64}/netledger-man-completions.tar.gz" "${out_all}/netledger-man-completions.tar.gz"; then
+      echo "error: self-test netledger-man-completions.tar.gz is not reproducible across builds" >&2
       exit 1
     fi
   )

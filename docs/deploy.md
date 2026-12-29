@@ -64,6 +64,37 @@ install -m 0755 dist/netledger-linux-amd64 /usr/local/bin/netledger
 
 直接运行 `./scripts/build-release.sh` 时，二进制里没有 eBPF。GitHub Release 和 nightly 发布的 `linux/amd64`、`linux/arm64` 是用 `--ebpf` 把 ELF 嵌进去的。本地要打出同样的二进制，执行 `./scripts/build-release.sh --ebpf dist-ebpf`，再安装 `dist-ebpf/netledger-linux-amd64` 或对应的 `arm64` 文件。
 
+### 可选：安装手册页与 Shell 补全脚本
+
+仓库根目录的 `man/` 和 `completions/`，以及 GitHub Release 附带的 `netledger-man-completions.tar.gz`（已包含在 `SHA256SUMS` 与构建来源证明中），均提供标准手册页与 bash/zsh/fish 补全脚本。
+
+如果从 Release 下载独立压缩包，可先校验再解压到临时目录：
+
+```sh
+curl -fsSL -o "${TMP_DIR}/netledger-man-completions.tar.gz" "${BASE_URL}/netledger-man-completions.tar.gz"
+(
+  cd "${TMP_DIR}"
+  awk '$2 == "netledger-man-completions.tar.gz" || $2 == "*netledger-man-completions.tar.gz" { line = $0; n++ } END { if (n == 1) print line; else exit 1 }' SHA256SUMS | sha256sum -c -
+)
+tar -xzf "${TMP_DIR}/netledger-man-completions.tar.gz" -C "${TMP_DIR}"
+```
+
+在包含 `man/` 和 `completions/` 的目录中，按需安装到系统标准路径：
+
+```sh
+# 手册页（安装后可执行 man netledger）
+install -D -m 0644 man/netledger.1 /usr/local/share/man/man1/netledger.1
+
+# Bash 补全
+install -D -m 0644 completions/netledger.bash /usr/share/bash-completion/completions/netledger
+
+# Zsh 补全
+install -D -m 0644 completions/_netledger /usr/local/share/zsh/site-functions/_netledger
+
+# Fish 补全
+install -D -m 0644 completions/netledger.fish /usr/share/fish/vendor_completions.d/netledger.fish
+```
+
 下面第 2 节和第 3 节都要在带有 `deploy/` 的目录里执行。
 
 ## 2. 创建系统用户和配置
@@ -163,6 +194,12 @@ rm -f /etc/systemd/system/netledger.service \
       /etc/systemd/system/netledger-shutdown.service
 systemctl daemon-reload
 rm -f /usr/local/bin/netledger
+
+# 可选：如已安装手册页与 Shell 补全脚本，一并移除
+rm -f /usr/local/share/man/man1/netledger.1 \
+      /usr/share/bash-completion/completions/netledger \
+      /usr/local/share/zsh/site-functions/_netledger \
+      /usr/share/fish/vendor_completions.d/netledger.fish
 
 # 可选：如需彻底删除配置、统计数据与系统用户
 rm -rf /etc/netledger /var/lib/netledger
