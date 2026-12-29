@@ -257,7 +257,35 @@ netledger alert -i wg0
 
 未配置 `[billing] monthly_quota_gib` 时，`alert` 以退出码 `1` 报错退出。
 
-### 2.8 `version` 与 `help`
+### 2.8 `metrics`
+
+以只读、无锁方式读取统计数据，并输出 Prometheus 0.0.4 文本格式指标，供标准输出管道或 `node_exporter` textfile collector 使用。`metrics` 无需提权，不监听任何端口，不调用 `bpf(2)`，也不获取 `netledger.lock`。
+
+```sh
+netledger metrics
+netledger metrics -i eth0
+netledger metrics -i eth0+wg0
+netledger metrics --output /var/lib/node_exporter/textfile_collector/netledger.prom
+```
+
+- `-c, --config <PATH>` 指定配置文件路径（默认 `/etc/netledger/config.toml`）。
+- `-i, --interface <NAME>` 仅导出指定已配置网卡（支持 `iface1+iface2` 合并）；未指定时导出配置中的全部网卡。传入未配置网卡时以退出码 `1` 报错并列出已配置网卡。
+- `--output <PATH>` 通过同目录临时文件、`fsync`、原子 `rename` 和目录 `fsync` 写入目标 `.prom` 文件，避免 `node_exporter` 读到半写内容；写盘成功时标准输出为空，父目录不存在或目标不可写时以退出码 `1` 报错。
+
+所有指标族均带 `# HELP` 与 `# TYPE` 声明，样本行不附带时间戳以兼容 `node_exporter` textfile collector，且仅使用低基数标签（已配置网卡名、已配置 `services.units` 与固定枚举状态）：
+
+- 账本新鲜度：`netledger_ledger_updated_timestamp_seconds`、`netledger_ledger_stale`、`netledger_ledger_stale_age_seconds`。
+- 网卡状态与流量（原始字节）：`netledger_interface_missing`、`netledger_interface_today_{rx,tx,total}_bytes`、`netledger_interface_cycle_{rx,tx,total}_bytes`。
+- 可选配额（配置 `[billing] monthly_quota_gib` 时输出）：`netledger_quota_limit_bytes`、`netledger_quota_used_bytes`、`netledger_quota_used_ratio`、`netledger_quota_status{interface="...",status="ok|warning|exceeded"}`。
+- 可选服务归属（启用 `[services] enabled = true` 且包含主网卡时输出）：`netledger_collect_bpf_status{status="ok|degraded|off|unreadable|unknown"}`，仅针对已配置 `services.units` 的 `netledger_service_{today,cycle}_{rx,tx}_bytes`，以及按方向保留负值的 `netledger_service_unattributed_{today,cycle}_{rx,tx}_bytes`。
+
+配合 `node_exporter` textfile collector（`--collector.textfile.directory=/var/lib/node_exporter/textfile_collector`）使用时，可通过非特权 cron 或独立 systemd timer 每分钟原子刷新：
+
+```cron
+* * * * * netledger /usr/local/bin/netledger metrics --output /var/lib/node_exporter/textfile_collector/netledger.prom
+```
+
+### 2.9 `version` 与 `help`
 
 查看版本信息和命令行帮助。
 
@@ -278,7 +306,7 @@ netledger --help
 
 退出码 0 表示成功，或在 `alert` / `status --check-quota` 中表示流量低于预警阈值。`check-config` 只有警告时也是 0。网卡还没出现在 `/sys/class/net`、相对路径 `data_dir`、`data_dir` 尚不存在但最近的已存在上级目录可写、`services.units` 为空，以及 unit 暂未出现在 `/sys/fs/cgroup` 中，都属于这种情况。
 
-退出码 1 表示失败。常见原因是配置错误、读写或权限失败、`/proc/net/dev` 不可读、`data_dir` 已存在但不能写、指定了未配置的网卡、未配置 `monthly_quota_gib` 时调用 `alert` 或 `status --check-quota`、`alert --fail-on-unhealthy` 在配额为 `ok` 时检测到网卡缺失/无样本/数据过期，或者在服务统计关闭、非主网卡上使用 `--by-service`。数据文件损坏、无法解析，或者 `schema_version` 不受支持时，`status`、`history`、`alert`、`sample` 和 `collect` 也会以 1 退出。程序不会跳过这个文件，也不会自动重建。
+退出码 1 表示失败。常见原因是配置错误、读写或权限失败、`/proc/net/dev` 不可读、`data_dir` 已存在但不能写、指定了未配置的网卡、未配置 `monthly_quota_gib` 时调用 `alert` 或 `status --check-quota`、`alert --fail-on-unhealthy` 在配额为 `ok` 时检测到网卡缺失/无样本/数据过期，或者在服务统计关闭、非主网卡上使用 `--by-service`。数据文件损坏、无法解析，或者 `schema_version` 不受支持时，`status`、`history`、`alert`、`metrics`、`sample` 和 `collect` 也会以 1 退出。程序不会跳过这个文件，也不会自动重建。
 
 退出码 2 表示命令行参数或选项组合不合法。
 

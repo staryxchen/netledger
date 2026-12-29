@@ -1,0 +1,856 @@
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::Path;
+
+use jiff::Timestamp;
+
+use super::aggregate::{
+    AllStatusReport, DayStatus, HealthSurface, MonthStatus, QuotaLevel, QuotaStatus,
+    ServiceStatusRow, StatusReport, UnattributedStatus,
+};
+use crate::collect;
+use crate::config::Config;
+
+const QUOTA_STATES: [(QuotaLevel, &str); 3] = [
+    (QuotaLevel::Ok, "ok"),
+    (QuotaLevel::Warning, "warning"),
+    (QuotaLevel::Exceeded, "exceeded"),
+];
+
+const BPF_STATES: [&str; 5] = ["ok", "degraded", "off", "unreadable", "unknown"];
+
+struct InterfaceMetrics<'a> {
+    interface: &'a str,
+    primary: bool,
+    missing: bool,
+    today: &'a DayStatus,
+    month: &'a MonthStatus,
+    quota: Option<&'a QuotaStatus>,
+    services: Option<&'a [ServiceStatusRow]>,
+    unattributed: Option<UnattributedStatus>,
+    collect_health: Option<&'a HealthSurface>,
+}
+
+struct MetricsView<'a> {
+    updated_at: Option<&'a str>,
+    stale: bool,
+    stale_age_seconds: Option<u64>,
+    interfaces: Vec<InterfaceMetrics<'a>>,
+}
+
+impl StatusReport {
+    pub fn render_prometheus(&self, config: &Config) -> String {
+        let primary = self.interface == config.primary_interface().name;
+        let view = MetricsView {
+            updated_at: self.updated_at.as_deref(),
+            stale: self.stale,
+            stale_age_seconds: self.stale_age_seconds,
+            interfaces: vec![InterfaceMetrics {
+                interface: &self.interface,
+                primary,
+                missing: self.missing,
+                today: &self.today,
+                month: &self.month,
+                quota: self.quota.as_ref(),
+                services: self.services.as_deref(),
+                unattributed: self.unattributed,
+                collect_health: self.collect_health.as_ref(),
+            }],
+        };
+        render_metrics_view(&view, config)
+    }
+}
+
+impl AllStatusReport {
+    pub fn render_prometheus(&self, config: &Config) -> String {
+        let interfaces = self
+            .interfaces
+            .iter()
+            .map(|entry| InterfaceMetrics {
+                interface: &entry.interface,
+                primary: entry.primary,
+                missing: entry.missing,
+                today: &entry.today,
+                month: &entry.month,
+                quota: entry.quota.as_ref(),
+                services: entry.services.as_deref(),
+                unattributed: entry.unattributed,
+                collect_health: entry.collect_health.as_ref(),
+            })
+            .collect();
+        let view = MetricsView {
+            updated_at: self.updated_at.as_deref(),
+            stale: self.stale,
+            stale_age_seconds: self.stale_age_seconds,
+            interfaces,
+        };
+        render_metrics_view(&view, config)
+    }
+}
+
+fn escape_label_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn write_gauge_header(out: &mut String, name: &str, help: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} gauge");
+}
+
+fn bool_metric(flag: bool) -> u8 {
+    if flag { 1 } else { 0 }
+}
+
+fn parse_updated_timestamp_secs(updated_at: Option<&str>) -> i64 {
+    match updated_at {
+        Some(raw) => raw
+            .parse::<Timestamp>()
+            .map(|ts| ts.as_second())
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+fn resolve_bpf_status(data_dir: &Path, collect_health: Option<&HealthSurface>) -> &'static str {
+    if let Some(health) = collect_health {
+        match health.bpf.as_str() {
+            "ok" => "ok",
+            "degraded" => "degraded",
+            "off" => "off",
+            "unreadable" => "unreadable",
+            _ => "unknown",
+        }
+    } else if collect::health_path(data_dir).exists() {
+        "ok"
+    } else {
+        "unknown"
+    }
+}
+
+fn quota_used_ratio(quota: &QuotaStatus) -> f64 {
+    if quota.limit_bytes == 0 {
+        return 0.0;
+    }
+    let ratio = (quota.used_bytes as f64) / (quota.limit_bytes as f64);
+    if ratio.is_finite() { ratio } else { 0.0 }
+}
+
+fn render_metrics_view(view: &MetricsView<'_>, config: &Config) -> String {
+    let mut out = String::new();
+
+    // 1. Ledger freshness and staleness metrics.
+    write_gauge_header(
+        &mut out,
+        "netledger_ledger_updated_timestamp_seconds",
+        "Unix timestamp in seconds when persisted statistics were last updated (0 if no samples yet).",
+    );
+    let _ = writeln!(
+        out,
+        "netledger_ledger_updated_timestamp_seconds {}",
+        parse_updated_timestamp_secs(view.updated_at)
+    );
+
+    write_gauge_header(
+        &mut out,
+        "netledger_ledger_stale",
+        "Whether persisted statistics are stale (1 if stale, 0 otherwise).",
+    );
+    let _ = writeln!(out, "netledger_ledger_stale {}", bool_metric(view.stale));
+
+    write_gauge_header(
+        &mut out,
+        "netledger_ledger_stale_age_seconds",
+        "Age in seconds since the last update when stale (0 when not stale).",
+    );
+    let _ = writeln!(
+        out,
+        "netledger_ledger_stale_age_seconds {}",
+        view.stale_age_seconds.unwrap_or(0)
+    );
+
+    // Pre-escape interface labels once.
+    let escaped_ifaces: Vec<String> = view
+        .interfaces
+        .iter()
+        .map(|entry| escape_label_value(entry.interface))
+        .collect();
+
+    // 2. Interface missing & traffic metrics.
+    if !view.interfaces.is_empty() {
+        write_gauge_header(
+            &mut out,
+            "netledger_interface_missing",
+            "Whether the configured network interface is currently missing (1 if missing, 0 otherwise).",
+        );
+        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
+            let _ = writeln!(
+                out,
+                "netledger_interface_missing{{interface=\"{iface}\"}} {}",
+                bool_metric(entry.missing)
+            );
+        }
+
+        write_gauge_header(
+            &mut out,
+            "netledger_interface_today_rx_bytes",
+            "Received bytes on the interface for the current day.",
+        );
+        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
+            let _ = writeln!(
+                out,
+                "netledger_interface_today_rx_bytes{{interface=\"{iface}\"}} {}",
+                entry.today.rx_bytes
+            );
+        }
+
+        write_gauge_header(
+            &mut out,
+            "netledger_interface_today_tx_bytes",
+            "Transmitted bytes on the interface for the current day.",
+        );
+        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
+            let _ = writeln!(
+                out,
+                "netledger_interface_today_tx_bytes{{interface=\"{iface}\"}} {}",
+                entry.today.tx_bytes
+            );
+        }
+
+        write_gauge_header(
+            &mut out,
+            "netledger_interface_today_total_bytes",
+            "Total received and transmitted bytes on the interface for the current day.",
+        );
+        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
+            let _ = writeln!(
+                out,
+                "netledger_interface_today_total_bytes{{interface=\"{iface}\"}} {}",
+                entry.today.total_bytes
+            );
+        }
+
+        write_gauge_header(
+            &mut out,
+            "netledger_interface_cycle_rx_bytes",
+            "Received bytes on the interface for the current cycle or calendar month.",
+        );
+        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
+            let _ = writeln!(
+                out,
+                "netledger_interface_cycle_rx_bytes{{interface=\"{iface}\"}} {}",
+                entry.month.rx_bytes
+            );
+        }
+
+        write_gauge_header(
+            &mut out,
+            "netledger_interface_cycle_tx_bytes",
+            "Transmitted bytes on the interface for the current cycle or calendar month.",
+        );
+        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
+            let _ = writeln!(
+                out,
+                "netledger_interface_cycle_tx_bytes{{interface=\"{iface}\"}} {}",
+                entry.month.tx_bytes
+            );
+        }
+
+        write_gauge_header(
+            &mut out,
+            "netledger_interface_cycle_total_bytes",
+            "Total received and transmitted bytes on the interface for the current cycle or calendar month.",
+        );
+        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
+            let _ = writeln!(
+                out,
+                "netledger_interface_cycle_total_bytes{{interface=\"{iface}\"}} {}",
+                entry.month.total_bytes
+            );
+        }
+    }
+
+    // 3. Optional quota metrics.
+    let quota_entries: Vec<(&str, &QuotaStatus)> = view
+        .interfaces
+        .iter()
+        .zip(&escaped_ifaces)
+        .filter_map(|(entry, iface)| entry.quota.map(|q| (iface.as_str(), q)))
+        .collect();
+    if !quota_entries.is_empty() {
+        write_gauge_header(
+            &mut out,
+            "netledger_quota_limit_bytes",
+            "Configured monthly quota limit in bytes.",
+        );
+        for &(iface, quota) in &quota_entries {
+            let _ = writeln!(
+                out,
+                "netledger_quota_limit_bytes{{interface=\"{iface}\"}} {}",
+                quota.limit_bytes
+            );
+        }
+
+        write_gauge_header(
+            &mut out,
+            "netledger_quota_used_bytes",
+            "Current cycle traffic used against the configured monthly quota in bytes.",
+        );
+        for &(iface, quota) in &quota_entries {
+            let _ = writeln!(
+                out,
+                "netledger_quota_used_bytes{{interface=\"{iface}\"}} {}",
+                quota.used_bytes
+            );
+        }
+
+        write_gauge_header(
+            &mut out,
+            "netledger_quota_used_ratio",
+            "Ratio of current cycle traffic used to the configured monthly quota.",
+        );
+        for &(iface, quota) in &quota_entries {
+            let _ = writeln!(
+                out,
+                "netledger_quota_used_ratio{{interface=\"{iface}\"}} {}",
+                quota_used_ratio(quota)
+            );
+        }
+
+        write_gauge_header(
+            &mut out,
+            "netledger_quota_status",
+            "Current monthly quota status (1 for active state, 0 otherwise).",
+        );
+        for &(iface, quota) in &quota_entries {
+            for &(level, state_label) in &QUOTA_STATES {
+                let _ = writeln!(
+                    out,
+                    "netledger_quota_status{{interface=\"{iface}\",status=\"{state_label}\"}} {}",
+                    bool_metric(quota.state == level)
+                );
+            }
+        }
+    }
+
+    // 4. Optional service attribution and collector eBPF health metrics (primary interface only).
+    if config.services.enabled {
+        let primary_entry = view
+            .interfaces
+            .iter()
+            .zip(&escaped_ifaces)
+            .find(|(entry, _)| entry.primary);
+
+        if let Some((entry, iface)) = primary_entry {
+            let bpf_status = resolve_bpf_status(&config.general.data_dir, entry.collect_health);
+            write_gauge_header(
+                &mut out,
+                "netledger_collect_bpf_status",
+                "Resident collector eBPF service accounting health status (1 for active state, 0 otherwise).",
+            );
+            for state_label in BPF_STATES {
+                let _ = writeln!(
+                    out,
+                    "netledger_collect_bpf_status{{status=\"{state_label}\"}} {}",
+                    bool_metric(bpf_status == state_label)
+                );
+            }
+
+            let configured_units: BTreeSet<&str> =
+                config.services.units.iter().map(String::as_str).collect();
+            if let Some(rows) = entry.services {
+                let configured_rows: Vec<(String, &ServiceStatusRow)> = rows
+                    .iter()
+                    .filter(|row| configured_units.contains(row.unit.as_str()))
+                    .map(|row| (escape_label_value(&row.unit), row))
+                    .collect();
+
+                if configured_rows.iter().any(|(_, row)| row.today.is_some()) {
+                    write_gauge_header(
+                        &mut out,
+                        "netledger_service_today_rx_bytes",
+                        "Received bytes attributed to a configured systemd unit on the primary interface for the current day.",
+                    );
+                    for (unit, row) in &configured_rows {
+                        if let Some(today) = &row.today {
+                            let _ = writeln!(
+                                out,
+                                "netledger_service_today_rx_bytes{{interface=\"{iface}\",unit=\"{unit}\"}} {}",
+                                today.rx_bytes
+                            );
+                        }
+                    }
+
+                    write_gauge_header(
+                        &mut out,
+                        "netledger_service_today_tx_bytes",
+                        "Transmitted bytes attributed to a configured systemd unit on the primary interface for the current day.",
+                    );
+                    for (unit, row) in &configured_rows {
+                        if let Some(today) = &row.today {
+                            let _ = writeln!(
+                                out,
+                                "netledger_service_today_tx_bytes{{interface=\"{iface}\",unit=\"{unit}\"}} {}",
+                                today.tx_bytes
+                            );
+                        }
+                    }
+                }
+
+                if configured_rows.iter().any(|(_, row)| row.month.is_some()) {
+                    write_gauge_header(
+                        &mut out,
+                        "netledger_service_cycle_rx_bytes",
+                        "Received bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.",
+                    );
+                    for (unit, row) in &configured_rows {
+                        if let Some(month) = &row.month {
+                            let _ = writeln!(
+                                out,
+                                "netledger_service_cycle_rx_bytes{{interface=\"{iface}\",unit=\"{unit}\"}} {}",
+                                month.rx_bytes
+                            );
+                        }
+                    }
+
+                    write_gauge_header(
+                        &mut out,
+                        "netledger_service_cycle_tx_bytes",
+                        "Transmitted bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.",
+                    );
+                    for (unit, row) in &configured_rows {
+                        if let Some(month) = &row.month {
+                            let _ = writeln!(
+                                out,
+                                "netledger_service_cycle_tx_bytes{{interface=\"{iface}\",unit=\"{unit}\"}} {}",
+                                month.tx_bytes
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Some(unattributed) = entry.unattributed {
+                if let Some(today) = unattributed.today {
+                    write_gauge_header(
+                        &mut out,
+                        "netledger_service_unattributed_today_rx_bytes",
+                        "Signed unattributed received bytes on the primary interface for the current day.",
+                    );
+                    let _ = writeln!(
+                        out,
+                        "netledger_service_unattributed_today_rx_bytes{{interface=\"{iface}\"}} {}",
+                        today.rx_bytes
+                    );
+
+                    write_gauge_header(
+                        &mut out,
+                        "netledger_service_unattributed_today_tx_bytes",
+                        "Signed unattributed transmitted bytes on the primary interface for the current day.",
+                    );
+                    let _ = writeln!(
+                        out,
+                        "netledger_service_unattributed_today_tx_bytes{{interface=\"{iface}\"}} {}",
+                        today.tx_bytes
+                    );
+                }
+
+                if let Some(month) = unattributed.month {
+                    write_gauge_header(
+                        &mut out,
+                        "netledger_service_unattributed_cycle_rx_bytes",
+                        "Signed unattributed received bytes on the primary interface for the current cycle or calendar month.",
+                    );
+                    let _ = writeln!(
+                        out,
+                        "netledger_service_unattributed_cycle_rx_bytes{{interface=\"{iface}\"}} {}",
+                        month.rx_bytes
+                    );
+
+                    write_gauge_header(
+                        &mut out,
+                        "netledger_service_unattributed_cycle_tx_bytes",
+                        "Signed unattributed transmitted bytes on the primary interface for the current cycle or calendar month.",
+                    );
+                    let _ = writeln!(
+                        out,
+                        "netledger_service_unattributed_cycle_tx_bytes{{interface=\"{iface}\"}} {}",
+                        month.tx_bytes
+                    );
+                }
+            }
+        }
+    }
+
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collect::{BpfHealth, CollectHealth, write_health};
+    use crate::ledger::{CurrentState, DayBucket, EntityCursor, LedgerStore};
+    use crate::report::{build_all_status, build_status, test_config};
+    use crate::source::{EntityKey, TrafficBytes};
+    use crate::test_support::temp_dir;
+    use jiff::civil::Date;
+    use std::collections::{BTreeMap, HashSet};
+    use std::fs;
+
+    /// Validates Prometheus 0.0.4 text exposition invariants:
+    /// - Every metric family has `# HELP` and `# TYPE` declared once (no duplicates).
+    /// - No sample line includes a trailing timestamp (required by node_exporter textfile collector).
+    /// - Every sample value parses as a finite float.
+    fn assert_valid_prometheus_text(text: &str) {
+        assert!(text.ends_with('\n'), "output must end with newline");
+        let mut seen_help = HashSet::new();
+        let mut seen_type = HashSet::new();
+        let mut current_family: Option<&str> = None;
+
+        for (idx, line) in text.lines().enumerate() {
+            let line_no = idx + 1;
+            assert!(!line.is_empty(), "unexpected empty line at {line_no}");
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                let (name, help) = rest
+                    .split_once(' ')
+                    .unwrap_or_else(|| panic!("invalid HELP line {line_no}: {line}"));
+                assert!(!help.trim().is_empty(), "empty HELP at {line_no}");
+                assert!(
+                    seen_help.insert(name),
+                    "duplicate HELP for metric '{name}' at line {line_no}"
+                );
+                current_family = Some(name);
+            } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let (name, kind) = rest
+                    .split_once(' ')
+                    .unwrap_or_else(|| panic!("invalid TYPE line {line_no}: {line}"));
+                assert_eq!(kind, "gauge", "unexpected TYPE '{kind}' at line {line_no}");
+                assert!(
+                    seen_type.insert(name),
+                    "duplicate TYPE for metric '{name}' at line {line_no}"
+                );
+                assert_eq!(
+                    current_family,
+                    Some(name),
+                    "TYPE '{name}' does not match preceding HELP at line {line_no}"
+                );
+            } else {
+                assert!(
+                    !line.starts_with('#'),
+                    "unexpected comment line {line_no}: {line}"
+                );
+                // Split sample into metric[labels] and value (no timestamp allowed).
+                let (head, tail) = if let Some(brace_end) = line.find('}') {
+                    let after = &line[brace_end + 1..];
+                    assert!(
+                        after.starts_with(' '),
+                        "missing space after labels at line {line_no}: {line}"
+                    );
+                    (&line[..=brace_end], &after[1..])
+                } else {
+                    line.split_once(' ')
+                        .unwrap_or_else(|| panic!("invalid sample at line {line_no}: {line}"))
+                };
+                assert!(
+                    !tail.contains(' '),
+                    "sample must not contain timestamp or extra tokens at line {line_no}: {line}"
+                );
+                let parsed: f64 = tail
+                    .parse()
+                    .unwrap_or_else(|_| panic!("invalid numeric value '{tail}' at line {line_no}"));
+                assert!(
+                    parsed.is_finite(),
+                    "non-finite value '{tail}' at line {line_no}"
+                );
+                let metric_name = head.split('{').next().unwrap();
+                assert_eq!(
+                    current_family,
+                    Some(metric_name),
+                    "sample '{metric_name}' not grouped under active family at line {line_no}"
+                );
+                assert!(
+                    seen_help.contains(metric_name) && seen_type.contains(metric_name),
+                    "sample '{metric_name}' missing HELP/TYPE at line {line_no}"
+                );
+            }
+        }
+        assert_eq!(seen_help, seen_type, "HELP and TYPE family sets must match");
+    }
+
+    #[test]
+    fn escapes_prometheus_label_values() {
+        assert_eq!(escape_label_value("eth0"), "eth0");
+        assert_eq!(escape_label_value("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
+    }
+
+    #[test]
+    fn renders_empty_ledger_and_missing_and_stale_states() {
+        let dir = temp_dir("prom-empty-stale");
+        let cfg = test_config(&dir, "UTC");
+        let store = LedgerStore::new(&dir);
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+
+        // Empty ledger: all interfaces exported, updated_timestamp == 0, stale == 0.
+        let empty = build_all_status(&cfg, now, &store).unwrap();
+        let text = empty.render_prometheus(&cfg);
+        assert_valid_prometheus_text(&text);
+        assert!(text.contains("netledger_ledger_updated_timestamp_seconds 0\n"));
+        assert!(text.contains("netledger_ledger_stale 0\n"));
+        assert!(text.contains("netledger_ledger_stale_age_seconds 0\n"));
+        assert!(text.contains("netledger_interface_missing{interface=\"eth0\"} 0\n"));
+        assert!(text.contains("netledger_interface_missing{interface=\"wg0\"} 0\n"));
+        assert!(text.contains("netledger_interface_today_total_bytes{interface=\"eth0\"} 0\n"));
+        assert!(!text.contains("netledger_quota_"));
+        assert!(!text.contains("netledger_service_"));
+        assert!(!text.contains("netledger_collect_bpf_status"));
+
+        // Stale ledger with missing secondary interface wg0.
+        let lock = store.lock_exclusive().unwrap();
+        let mut bucket = DayBucket::new(Date::constant(2026, 12, 4));
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 2_000),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T11:50:00Z".to_string());
+        state.active_day = Some(bucket);
+        state.missing_interfaces.insert("wg0".to_string());
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 2,
+                boot_time_ns: 100,
+                wall_time: "2026-12-04T11:50:00Z".to_string(),
+                rx_bytes: 1_000,
+                tx_bytes: 2_000,
+                missing: false,
+            },
+        );
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let stale_report = build_all_status(&cfg, now, &store).unwrap();
+        let stale_text = stale_report.render_prometheus(&cfg);
+        assert_valid_prometheus_text(&stale_text);
+        let expected_ts: Timestamp = "2026-12-04T11:50:00Z".parse().unwrap();
+        assert!(stale_text.contains(&format!(
+            "netledger_ledger_updated_timestamp_seconds {}\n",
+            expected_ts.as_second()
+        )));
+        assert!(stale_text.contains("netledger_ledger_stale 1\n"));
+        assert!(stale_text.contains("netledger_ledger_stale_age_seconds 600\n"));
+        assert!(stale_text.contains("netledger_interface_missing{interface=\"eth0\"} 0\n"));
+        assert!(stale_text.contains("netledger_interface_missing{interface=\"wg0\"} 1\n"));
+        assert!(
+            stale_text.contains("netledger_interface_today_rx_bytes{interface=\"eth0\"} 1000\n")
+        );
+        assert!(
+            stale_text.contains("netledger_interface_today_tx_bytes{interface=\"eth0\"} 2000\n")
+        );
+        assert!(
+            stale_text.contains("netledger_interface_today_total_bytes{interface=\"eth0\"} 3000\n")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_quota_metrics_across_ok_warning_and_exceeded_states() {
+        let dir = temp_dir("prom-quota");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [billing]
+            monthly_quota_gib = 10
+            warn_percent = 80
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let store = LedgerStore::new(&dir);
+        let gib = 1024_u64.pow(3);
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+
+        for (used_gib, expected_state, expected_ratio) in [
+            (5, "ok", "0.5"),
+            (8, "warning", "0.8"),
+            (12, "exceeded", "1.2"),
+        ] {
+            let lock = store.lock_exclusive().unwrap();
+            let mut bucket = DayBucket::new(Date::constant(2026, 12, 4));
+            bucket.add_traffic(
+                &EntityKey::Interface("eth0".to_string()),
+                TrafficBytes::new(used_gib * gib, 0),
+            );
+            let mut state = CurrentState::empty();
+            state.seq = 1;
+            state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+            state.active_day = Some(bucket);
+            store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+            drop(lock);
+
+            let report = build_status(&cfg, Some("eth0"), now, &store).unwrap();
+            let text = report.render_prometheus(&cfg);
+            assert_valid_prometheus_text(&text);
+            assert!(text.contains(&format!(
+                "netledger_quota_limit_bytes{{interface=\"eth0\"}} {}\n",
+                10 * gib
+            )));
+            assert!(text.contains(&format!(
+                "netledger_quota_used_bytes{{interface=\"eth0\"}} {}\n",
+                used_gib * gib
+            )));
+            assert!(text.contains(&format!(
+                "netledger_quota_used_ratio{{interface=\"eth0\"}} {expected_ratio}\n"
+            )));
+            for &(_, state_label) in &QUOTA_STATES {
+                let val = if state_label == expected_state { 1 } else { 0 };
+                assert!(
+                    text.contains(&format!(
+                        "netledger_quota_status{{interface=\"eth0\",status=\"{state_label}\"}} {val}\n"
+                    )),
+                    "missing state {state_label}={val} in:\n{text}"
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_configured_services_negative_unattributed_and_bpf_health() {
+        let dir = temp_dir("prom-services");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [services]
+            enabled = true
+            units = ["app.service"]
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let mut bucket = DayBucket::new(Date::constant(2026, 12, 4));
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 500),
+        );
+        bucket.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(1_200, 300),
+        );
+        // Historical unconfigured unit: must NOT be exported as a Prometheus label.
+        bucket.add_traffic(
+            &EntityKey::Service("legacy.service".to_string()),
+            TrafficBytes::new(50, 10),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(bucket);
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+
+        // Without collect-health.json -> bpf status is "unknown".
+        let unknown_report = build_all_status(&cfg, now, &store).unwrap();
+        let unknown_text = unknown_report.render_prometheus(&cfg);
+        assert_valid_prometheus_text(&unknown_text);
+        assert!(unknown_text.contains("netledger_collect_bpf_status{status=\"unknown\"} 1\n"));
+        assert!(unknown_text.contains("netledger_collect_bpf_status{status=\"ok\"} 0\n"));
+        assert!(unknown_text.contains(
+            "netledger_service_today_rx_bytes{interface=\"eth0\",unit=\"app.service\"} 1200\n"
+        ));
+        assert!(unknown_text.contains(
+            "netledger_service_today_tx_bytes{interface=\"eth0\",unit=\"app.service\"} 300\n"
+        ));
+        assert!(!unknown_text.contains("legacy.service"));
+        // Unattributed: rx = 1000 - (1200 + 50) = -250; tx = 500 - (300 + 10) = 190.
+        assert!(
+            unknown_text.contains(
+                "netledger_service_unattributed_today_rx_bytes{interface=\"eth0\"} -250\n"
+            )
+        );
+        assert!(
+            unknown_text.contains(
+                "netledger_service_unattributed_today_tx_bytes{interface=\"eth0\"} 190\n"
+            )
+        );
+        assert!(
+            unknown_text.contains(
+                "netledger_service_unattributed_cycle_rx_bytes{interface=\"eth0\"} -250\n"
+            )
+        );
+        assert!(
+            unknown_text.contains(
+                "netledger_service_unattributed_cycle_tx_bytes{interface=\"eth0\"} 190\n"
+            )
+        );
+
+        // Healthy collect-health.json -> bpf status is "ok".
+        write_health(
+            &dir,
+            &CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T12:00:00Z"),
+        )
+        .unwrap();
+        let ok_text = build_status(&cfg, Some("eth0"), now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&ok_text);
+        assert!(ok_text.contains("netledger_collect_bpf_status{status=\"ok\"} 1\n"));
+        assert!(ok_text.contains("netledger_collect_bpf_status{status=\"unknown\"} 0\n"));
+
+        // Degraded collect-health.json -> bpf status is "degraded".
+        write_health(
+            &dir,
+            &CollectHealth::new(BpfHealth::Degraded, "attach failed", "2026-12-04T12:00:00Z"),
+        )
+        .unwrap();
+        let degraded_text = build_status(&cfg, Some("eth0"), now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&degraded_text);
+        assert!(degraded_text.contains("netledger_collect_bpf_status{status=\"degraded\"} 1\n"));
+
+        // Secondary interface filter omits service and bpf metrics.
+        let secondary_text = build_status(&cfg, Some("wg0"), now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&secondary_text);
+        assert!(!secondary_text.contains("netledger_service_"));
+        assert!(!secondary_text.contains("netledger_collect_bpf_status"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

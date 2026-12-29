@@ -5,6 +5,7 @@
 
 mod aggregate;
 mod format;
+mod prometheus;
 
 #[cfg(test)]
 pub use aggregate::build_history;
