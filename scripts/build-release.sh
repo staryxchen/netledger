@@ -79,7 +79,9 @@ package_man_completions() {
       exit 1
     fi
   done
-  if tar --version 2>/dev/null | grep -qi 'gnu tar'; then
+  local tar_version
+  tar_version="$(tar --version 2>/dev/null || true)"
+  if grep -qi 'gnu tar' <<<"$tar_version"; then
     LC_ALL=C tar \
       --sort=name \
       --mtime=@0 \

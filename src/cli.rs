@@ -5167,10 +5167,22 @@ mod tests {
             );
         }
 
+        fn has_flag_token(text: &str, flag: &str) -> bool {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .any(|tok| tok == flag)
+        }
+
+        fn has_fish_flag(text: &str, flag_kind: &str, name: &str) -> bool {
+            text.lines().any(|line| {
+                let tokens: Vec<&str> = line.split_whitespace().collect();
+                tokens.windows(2).any(|w| w[0] == flag_kind && w[1] == name)
+            })
+        }
+
         // 2. Check completions/netledger.bash global options and per-subcommand cases.
         for flag in ["-c", "--config", "-V", "--version", "-h", "--help"] {
             assert!(
-                bash_text.contains(flag),
+                has_flag_token(&bash_text, flag),
                 "completions/netledger.bash missing global option {flag}"
             );
         }
@@ -5188,19 +5200,30 @@ mod tests {
             for &(bit, short, long) in ALL_OPTIONS {
                 if mask & bit != 0 {
                     assert!(
-                        block.contains(long),
+                        has_flag_token(block, long),
                         "completions/netledger.bash '{cmd}' missing {long}"
                     );
                     if let Some(s) = short {
                         assert!(
-                            block.contains(s),
+                            has_flag_token(block, s),
                             "completions/netledger.bash '{cmd}' missing {s}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        !has_flag_token(block, long),
+                        "completions/netledger.bash '{cmd}' unexpectedly contains {long}"
+                    );
+                    if let Some(s) = short {
+                        assert!(
+                            !has_flag_token(block, s),
+                            "completions/netledger.bash '{cmd}' unexpectedly contains {s}"
                         );
                     }
                 }
             }
             assert!(
-                block.contains("-h") && block.contains("--help"),
+                has_flag_token(block, "-h") && has_flag_token(block, "--help"),
                 "completions/netledger.bash '{cmd}' missing -h/--help"
             );
         }
@@ -5208,7 +5231,7 @@ mod tests {
         // 3. Check completions/_netledger (zsh) global options and per-subcommand cases.
         for flag in ["-c", "--config", "-V", "--version", "-h", "--help"] {
             assert!(
-                zsh_text.contains(flag),
+                has_flag_token(&zsh_text, flag),
                 "completions/_netledger missing global option {flag}"
             );
         }
@@ -5226,32 +5249,39 @@ mod tests {
             for &(bit, short, long) in ALL_OPTIONS {
                 if mask & bit != 0 {
                     assert!(
-                        block.contains(long),
+                        has_flag_token(block, long),
                         "completions/_netledger '{cmd}' missing {long}"
                     );
                     if let Some(s) = short {
                         assert!(
-                            block.contains(s),
+                            has_flag_token(block, s),
                             "completions/_netledger '{cmd}' missing {s}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        !has_flag_token(block, long),
+                        "completions/_netledger '{cmd}' unexpectedly contains {long}"
+                    );
+                    if let Some(s) = short {
+                        assert!(
+                            !has_flag_token(block, s),
+                            "completions/_netledger '{cmd}' unexpectedly contains {s}"
                         );
                     }
                 }
             }
             assert!(
-                block.contains("-h") && block.contains("--help"),
+                has_flag_token(block, "-h") && has_flag_token(block, "--help"),
                 "completions/_netledger '{cmd}' missing -h/--help"
             );
         }
 
         // 4. Check completions/netledger.fish global options and per-subcommand rules.
-        for (short, long) in [
-            ("-s c", "-l config"),
-            ("-s V", "-l version"),
-            ("-s h", "-l help"),
-        ] {
+        for (short, long) in [("c", "config"), ("V", "version"), ("h", "help")] {
             assert!(
-                fish_text.contains(short) && fish_text.contains(long),
-                "completions/netledger.fish missing global option {short}/{long}"
+                has_fish_flag(&fish_text, "-s", short) && has_fish_flag(&fish_text, "-l", long),
+                "completions/netledger.fish missing global option -s {short}/-l {long}"
             );
         }
         for &(cmd, mask) in SUBCOMMANDS {
@@ -5267,25 +5297,35 @@ mod tests {
             let joined = lines.join("\n");
 
             for &(bit, short, long) in ALL_OPTIONS {
+                let long_name = long.trim_start_matches("--");
                 if mask & bit != 0 {
-                    let long_name = long.trim_start_matches("--");
-                    let fish_long = format!("-l {long_name}");
                     assert!(
-                        joined.contains(&fish_long),
-                        "completions/netledger.fish '{cmd}' missing {fish_long}"
+                        has_fish_flag(&joined, "-l", long_name),
+                        "completions/netledger.fish '{cmd}' missing -l {long_name}"
                     );
                     if let Some(s) = short {
                         let short_name = s.trim_start_matches('-');
-                        let fish_short = format!("-s {short_name}");
                         assert!(
-                            joined.contains(&fish_short),
-                            "completions/netledger.fish '{cmd}' missing {fish_short}"
+                            has_fish_flag(&joined, "-s", short_name),
+                            "completions/netledger.fish '{cmd}' missing -s {short_name}"
+                        );
+                    }
+                } else {
+                    assert!(
+                        !has_fish_flag(&joined, "-l", long_name),
+                        "completions/netledger.fish '{cmd}' unexpectedly contains -l {long_name}"
+                    );
+                    if let Some(s) = short {
+                        let short_name = s.trim_start_matches('-');
+                        assert!(
+                            !has_fish_flag(&joined, "-s", short_name),
+                            "completions/netledger.fish '{cmd}' unexpectedly contains -s {short_name}"
                         );
                     }
                 }
             }
             assert!(
-                joined.contains("-s h") && joined.contains("-l help"),
+                has_fish_flag(&joined, "-s", "h") && has_fish_flag(&joined, "-l", "help"),
                 "completions/netledger.fish '{cmd}' missing -s h / -l help"
             );
         }
