@@ -46,10 +46,14 @@ function __netledger_has_opt
     set -l matched ""
     switch $tok
       case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --output
-        set matched $tok
+        # Ignore a trailing value-taking option whose argument is currently being completed
+        # so its own -x/-a rule stays active for space-separated value completion.
+        if test $i -lt $count
+          set matched $tok
+        end
         set i (math $i + 2)
       case '--'
-        set i (math $i + 1)
+        break
       case '--*=*'
         set matched (string replace -r '=.*$' '' -- $tok)
         set i (math $i + 1)

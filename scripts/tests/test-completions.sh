@@ -413,4 +413,23 @@ assert_reply_contains "status --compact (in-progress)" "--compact"
 run_complete 2 netledger history "--weeks"
 assert_reply_contains "history --weeks (in-progress)" "--weeks"
 
+# 6h. Edge case: --*=* argument to a preceding value-taking option completes that option's value (e.g. filenames)
+: >"${tmp}/--interface=eth0"
+(
+  cd "$tmp"
+  run_complete 3 netledger status --config "--interface=et"
+  assert_reply_contains "status --config --interface=et (filename)" "--interface=eth0"
+  assert_reply_not_contains "status --config --interface=et (filename)" "eth0"
+  assert_compopt_filenames "status --config --interface=et (filename)" 1
+
+  run_complete 3 netledger status --config "--interface=wg"
+  assert_reply_empty "status --config --interface=wg (no matching file)"
+  assert_compopt_filenames "status --config --interface=wg (no matching file)" 1
+)
+
+# 6i. Edge case: -- ends option scanning so subsequent tokens do not trigger exclusions
+run_complete 4 netledger status -- --compact "--"
+assert_reply_contains "status -- --compact --" "--compact"
+assert_reply_contains "status -- --compact --" "--json"
+
 echo "completions: self-test OK"
