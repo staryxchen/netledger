@@ -5548,6 +5548,7 @@ mod tests {
             "function __netledger_subcommand",
             "function __netledger_using_command",
             "function __netledger_needs_command",
+            "function __netledger_has_opt",
             "function __netledger_help_needs_topic",
         ] {
             assert!(
@@ -5568,10 +5569,11 @@ mod tests {
             );
         }
         for &(cmd, mask) in SUBCOMMANDS {
-            let marker = format!("__netledger_using_command {cmd}'");
+            let exact_marker = format!("-n '__netledger_using_command {cmd}'");
+            let compound_marker = format!("-n '__netledger_using_command {cmd};");
             let lines: Vec<&str> = fish_text
                 .lines()
-                .filter(|line| line.contains(&marker))
+                .filter(|line| line.contains(&exact_marker) || line.contains(&compound_marker))
                 .collect();
             assert!(
                 !lines.is_empty(),
@@ -5619,6 +5621,160 @@ mod tests {
             }),
             "completions/netledger.fish help topic completion must be guarded by __netledger_help_needs_topic"
         );
+
+        // 6. Verify semantic mutual-exclusion guards stay synchronized in Zsh and Fish completions.
+        for (cmd, opt_needle, excluded) in [
+            ("status", "{-i,--interface=}", &["--all"][..]),
+            ("status", "--all[", &["-i", "--interface", "--check-quota"]),
+            ("status", "--compact[", &["--json"]),
+            ("status", "--json[", &["--compact"]),
+            ("status", "--check-quota[", &["--all"]),
+            ("alert", "--quiet[", &["--json"]),
+            ("alert", "--json[", &["--quiet"]),
+            ("history", "{-i,--interface=}", &["--all"]),
+            ("history", "--all[", &["-i", "--interface", "--by-service"]),
+            ("history", "--by-service[", &["--all"]),
+            (
+                "history",
+                "--days=[",
+                &[
+                    "--weeks", "--months", "--years", "--begin", "--end", "--top",
+                ],
+            ),
+            (
+                "history",
+                "--weeks=[",
+                &["--days", "--months", "--years", "--begin", "--end", "--top"],
+            ),
+            (
+                "history",
+                "--months=[",
+                &["--days", "--weeks", "--years", "--begin", "--end", "--top"],
+            ),
+            (
+                "history",
+                "--years=[",
+                &["--days", "--weeks", "--months", "--begin", "--end", "--top"],
+            ),
+            (
+                "history",
+                "--begin=[",
+                &["--days", "--weeks", "--months", "--years"],
+            ),
+            (
+                "history",
+                "--end=[",
+                &["--days", "--weeks", "--months", "--years"],
+            ),
+            (
+                "history",
+                "--top=[",
+                &["--days", "--weeks", "--months", "--years"],
+            ),
+            ("live", "--stream[", &["--json"]),
+            ("live", "--json[", &["--stream"]),
+        ] {
+            let case_header = format!("        {cmd})\n");
+            let start = zsh_text.find(&case_header).unwrap();
+            let rest = &zsh_text[start + case_header.len()..];
+            let end = rest.find("          ;;").unwrap();
+            let block = &rest[..end];
+            let opt_line = block
+                .lines()
+                .find(|line| line.contains(opt_needle))
+                .unwrap_or_else(|| {
+                    panic!("completions/_netledger '{cmd}' missing spec '{opt_needle}'")
+                });
+            let excl_start = opt_line.find('(').unwrap_or_else(|| {
+                panic!("completions/_netledger '{cmd}' '{opt_needle}' missing exclusion list")
+            });
+            let excl_end = opt_line[excl_start..].find(')').unwrap() + excl_start;
+            let excl_list = &opt_line[excl_start..=excl_end];
+            for flag in excluded {
+                assert!(
+                    has_flag_token(excl_list, flag),
+                    "completions/_netledger '{cmd}' '{opt_needle}' missing exclusion for {flag}"
+                );
+            }
+        }
+
+        for (cmd, long_name, excluded) in [
+            ("status", "interface", &["--all"][..]),
+            ("status", "all", &["-i", "--interface", "--check-quota"]),
+            ("status", "compact", &["--json"]),
+            ("status", "json", &["--compact"]),
+            ("status", "check-quota", &["--all"]),
+            ("alert", "quiet", &["--json"]),
+            ("alert", "json", &["--quiet"]),
+            ("history", "interface", &["--all"]),
+            ("history", "all", &["-i", "--interface", "--by-service"]),
+            ("history", "by-service", &["--all"]),
+            (
+                "history",
+                "days",
+                &[
+                    "--weeks", "--months", "--years", "--begin", "--end", "--top",
+                ],
+            ),
+            (
+                "history",
+                "weeks",
+                &["--days", "--months", "--years", "--begin", "--end", "--top"],
+            ),
+            (
+                "history",
+                "months",
+                &["--days", "--weeks", "--years", "--begin", "--end", "--top"],
+            ),
+            (
+                "history",
+                "years",
+                &["--days", "--weeks", "--months", "--begin", "--end", "--top"],
+            ),
+            (
+                "history",
+                "begin",
+                &["--days", "--weeks", "--months", "--years"],
+            ),
+            (
+                "history",
+                "end",
+                &["--days", "--weeks", "--months", "--years"],
+            ),
+            (
+                "history",
+                "top",
+                &["--days", "--weeks", "--months", "--years"],
+            ),
+            ("live", "stream", &["--json"]),
+            ("live", "json", &["--stream"]),
+        ] {
+            let compound_marker = format!("-n '__netledger_using_command {cmd};");
+            let flag_marker = format!("-l {long_name} ");
+            let line = fish_text
+                .lines()
+                .find(|l| l.contains(&compound_marker) && l.contains(&flag_marker))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "completions/netledger.fish '{cmd}' missing mutual-exclusion guard for -l {long_name}"
+                    )
+                });
+            let guard_start = line
+                .find("not __netledger_has_opt ")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "completions/netledger.fish '{cmd}' -l {long_name} missing __netledger_has_opt guard"
+                    )
+                });
+            let guard_end = line[guard_start..].find('\'').unwrap() + guard_start;
+            let guard = &line[guard_start..guard_end];
+            for flag in excluded {
+                assert!(
+                    has_flag_token(guard, flag),
+                    "completions/netledger.fish '{cmd}' -l {long_name} guard missing {flag}"
+                );
+            }
+        }
     }
 
     #[test]

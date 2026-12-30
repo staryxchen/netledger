@@ -221,4 +221,215 @@ run_complete 2 netledger help "-"
 assert_reply_contains "help -<TAB>" "-h"
 assert_reply_contains "help -<TAB>" "--help"
 
+# 6. Mutual exclusion filtering across status, alert, history, and live
+# 6a. status: -i/--interface <-> --all, --all <-> --check-quota, --compact <-> --json
+run_complete 4 netledger status -i eth0 "-"
+assert_reply_not_contains "status -i eth0 -" "-i"
+assert_reply_not_contains "status -i eth0 -" "--interface"
+assert_reply_not_contains "status -i eth0 -" "--all"
+assert_reply_contains "status -i eth0 -" "--check-quota"
+assert_reply_contains "status -i eth0 -" "--compact"
+assert_reply_contains "status -i eth0 -" "--json"
+
+run_complete 5 netledger status --interface "=" eth0 "--"
+assert_reply_not_contains "status --interface=eth0 (split) --" "--interface"
+assert_reply_not_contains "status --interface=eth0 (split) --" "--all"
+assert_reply_contains "status --interface=eth0 (split) --" "--check-quota"
+
+run_complete 3 netledger status "--interface=eth0" "--"
+assert_reply_not_contains "status --interface=eth0 (single) --" "--interface"
+assert_reply_not_contains "status --interface=eth0 (single) --" "--all"
+assert_reply_contains "status --interface=eth0 (single) --" "--check-quota"
+
+run_complete 3 netledger status --all "-"
+assert_reply_not_contains "status --all -" "--all"
+assert_reply_not_contains "status --all -" "-i"
+assert_reply_not_contains "status --all -" "--interface"
+assert_reply_not_contains "status --all -" "--check-quota"
+assert_reply_contains "status --all -" "--compact"
+assert_reply_contains "status --all -" "--json"
+
+run_complete 3 netledger status --check-quota "--"
+assert_reply_not_contains "status --check-quota --" "--check-quota"
+assert_reply_not_contains "status --check-quota --" "--all"
+assert_reply_contains "status --check-quota --" "--interface"
+assert_reply_contains "status --check-quota --" "--compact"
+assert_reply_contains "status --check-quota --" "--json"
+
+run_complete 3 netledger status --compact "--"
+assert_reply_not_contains "status --compact --" "--compact"
+assert_reply_not_contains "status --compact --" "--json"
+assert_reply_contains "status --compact --" "--all"
+assert_reply_contains "status --compact --" "--check-quota"
+
+run_complete 3 netledger status --json "--"
+assert_reply_not_contains "status --json --" "--json"
+assert_reply_not_contains "status --json --" "--compact"
+assert_reply_contains "status --json --" "--all"
+
+# 6b. alert: --quiet <-> --json
+run_complete 3 netledger alert --quiet "--"
+assert_reply_not_contains "alert --quiet --" "--quiet"
+assert_reply_not_contains "alert --quiet --" "--json"
+assert_reply_contains "alert --quiet --" "--estimate"
+assert_reply_contains "alert --quiet --" "--fail-on-unhealthy"
+
+run_complete 3 netledger alert --json "--"
+assert_reply_not_contains "alert --json --" "--json"
+assert_reply_not_contains "alert --json --" "--quiet"
+assert_reply_contains "alert --json --" "--estimate"
+
+# 6c. history: -i/--interface <-> --all, --all <-> --by-service
+run_complete 4 netledger history -i eth0 "-"
+assert_reply_not_contains "history -i eth0 -" "-i"
+assert_reply_not_contains "history -i eth0 -" "--interface"
+assert_reply_not_contains "history -i eth0 -" "--all"
+assert_reply_contains "history -i eth0 -" "--by-service"
+assert_reply_contains "history -i eth0 -" "--days"
+assert_reply_contains "history -i eth0 -" "--begin"
+
+run_complete 3 netledger history --all "-"
+assert_reply_not_contains "history --all -" "--all"
+assert_reply_not_contains "history --all -" "-i"
+assert_reply_not_contains "history --all -" "--interface"
+assert_reply_not_contains "history --all -" "--by-service"
+assert_reply_contains "history --all -" "--days"
+assert_reply_contains "history --all -" "--json"
+
+run_complete 3 netledger history --by-service "--"
+assert_reply_not_contains "history --by-service --" "--by-service"
+assert_reply_not_contains "history --by-service --" "--all"
+assert_reply_contains "history --by-service --" "--interface"
+assert_reply_contains "history --by-service --" "--days"
+
+# 6d. history: --days/--weeks/--months/--years mutually exclusive with each other and with --begin/--end/--top
+run_complete 4 netledger history --weeks 4 "--"
+for excluded in --days --weeks --months --years --begin --end --top; do
+  assert_reply_not_contains "history --weeks 4 --" "$excluded"
+done
+assert_reply_contains "history --weeks 4 --" "--json"
+assert_reply_contains "history --weeks 4 --" "--by-service"
+assert_reply_contains "history --weeks 4 --" "--all"
+assert_reply_contains "history --weeks 4 --" "--interface"
+
+run_complete 5 netledger history --weeks "=" 4 "--"
+for excluded in --days --weeks --months --years --begin --end --top; do
+  assert_reply_not_contains "history --weeks=4 (split) --" "$excluded"
+done
+assert_reply_contains "history --weeks=4 (split) --" "--json"
+
+run_complete 3 netledger history "--weeks=4" "--"
+for excluded in --days --weeks --months --years --begin --end --top; do
+  assert_reply_not_contains "history --weeks=4 (single) --" "$excluded"
+done
+assert_reply_contains "history --weeks=4 (single) --" "--json"
+
+run_complete 4 netledger history --days 7 "--"
+for excluded in --days --weeks --months --years --begin --end --top; do
+  assert_reply_not_contains "history --days 7 --" "$excluded"
+done
+
+run_complete 4 netledger history --months 3 "--"
+for excluded in --days --weeks --months --years --begin --end --top; do
+  assert_reply_not_contains "history --months 3 --" "$excluded"
+done
+
+run_complete 4 netledger history --years 1 "--"
+for excluded in --days --weeks --months --years --begin --end --top; do
+  assert_reply_not_contains "history --years 1 --" "$excluded"
+done
+
+# Valid combinations: --begin, --end, --top remain combinable with each other
+run_complete 4 netledger history --begin 2026-01-01 "--"
+for excluded in --begin --days --weeks --months --years; do
+  assert_reply_not_contains "history --begin --" "$excluded"
+done
+assert_reply_contains "history --begin --" "--end"
+assert_reply_contains "history --begin --" "--top"
+assert_reply_contains "history --begin --" "--json"
+assert_reply_contains "history --begin --" "--by-service"
+
+run_complete 5 netledger history --begin "=" 2026-01-01 "--"
+for excluded in --begin --days --weeks --months --years; do
+  assert_reply_not_contains "history --begin=date (split) --" "$excluded"
+done
+assert_reply_contains "history --begin=date (split) --" "--end"
+assert_reply_contains "history --begin=date (split) --" "--top"
+
+run_complete 3 netledger history "--begin=2026-01-01" "--"
+for excluded in --begin --days --weeks --months --years; do
+  assert_reply_not_contains "history --begin=date (single) --" "$excluded"
+done
+assert_reply_contains "history --begin=date (single) --" "--end"
+assert_reply_contains "history --begin=date (single) --" "--top"
+
+run_complete 4 netledger history --end 2026-01-31 "--"
+for excluded in --end --days --weeks --months --years; do
+  assert_reply_not_contains "history --end --" "$excluded"
+done
+assert_reply_contains "history --end --" "--begin"
+assert_reply_contains "history --end --" "--top"
+
+run_complete 4 netledger history --top 10 "--"
+for excluded in --top --days --weeks --months --years; do
+  assert_reply_not_contains "history --top --" "$excluded"
+done
+assert_reply_contains "history --top --" "--begin"
+assert_reply_contains "history --top --" "--end"
+
+# 6e. live: --stream <-> --json
+run_complete 3 netledger live --stream "--"
+assert_reply_not_contains "live --stream --" "--stream"
+assert_reply_not_contains "live --stream --" "--json"
+assert_reply_contains "live --stream --" "--interval"
+assert_reply_contains "live --stream --" "--duration"
+
+run_complete 3 netledger live --json "--"
+assert_reply_not_contains "live --json --" "--json"
+assert_reply_not_contains "live --json --" "--stream"
+assert_reply_contains "live --json --" "--interval"
+
+# 6f. Edge cases: option-like values after value-taking options must not trigger exclusions
+run_complete 4 netledger status --config --compact "--"
+assert_reply_contains "status --config --compact --" "--compact"
+assert_reply_contains "status --config --compact --" "--json"
+assert_reply_not_contains "status --config --compact --" "--config"
+
+run_complete 5 netledger status --config "=" --compact "--"
+assert_reply_contains "status --config=--compact (split) --" "--compact"
+assert_reply_contains "status --config=--compact (split) --" "--json"
+
+run_complete 4 netledger history -c --weeks "--"
+assert_reply_contains "history -c --weeks --" "--weeks"
+assert_reply_contains "history -c --weeks --" "--days"
+assert_reply_contains "history -c --weeks --" "--begin"
+assert_reply_contains "history -c --weeks --" "--end"
+assert_reply_contains "history -c --weeks --" "--top"
+
+# 6g. Edge case: current word being completed must not exclude itself
+run_complete 2 netledger status "--compact"
+assert_reply_contains "status --compact (in-progress)" "--compact"
+
+run_complete 2 netledger history "--weeks"
+assert_reply_contains "history --weeks (in-progress)" "--weeks"
+
+# 6h. Edge case: --*=* argument to a preceding value-taking option completes that option's value (e.g. filenames)
+: >"${tmp}/--interface=eth0"
+(
+  cd "$tmp"
+  run_complete 3 netledger status --config "--interface=et"
+  assert_reply_contains "status --config --interface=et (filename)" "--interface=eth0"
+  assert_reply_not_contains "status --config --interface=et (filename)" "eth0"
+  assert_compopt_filenames "status --config --interface=et (filename)" 1
+
+  run_complete 3 netledger status --config "--interface=wg"
+  assert_reply_empty "status --config --interface=wg (no matching file)"
+  assert_compopt_filenames "status --config --interface=wg (no matching file)" 1
+)
+
+# 6i. Edge case: -- ends option scanning so subsequent tokens do not trigger exclusions
+run_complete 4 netledger status -- --compact "--"
+assert_reply_contains "status -- --compact --" "--compact"
+assert_reply_contains "status -- --compact --" "--json"
+
 echo "completions: self-test OK"
