@@ -308,7 +308,7 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   -h, --help               Print this help message\n\
              \n\
              --days, --weeks, --months, and --years are mutually exclusive.\n\
-             --begin, --end, and --top apply to daily history only and cannot be combined with them.\n",
+             --begin, --end, and --top apply to daily history only (combinable with each other, not with --days/--weeks/--months/--years).\n",
         ),
         "live" => Some(
             "netledger live - stream live interface throughput rates\n\
@@ -1978,13 +1978,13 @@ mod tests {
         assert!(!status_help.contains("--by-service"));
 
         for args in [
-            vec!["history", "--help"],
-            vec!["history", "-h"],
-            vec!["help", "history"],
+            ["history", "--help"],
+            ["history", "-h"],
+            ["help", "history"],
         ] {
             let mut out = Vec::new();
             let mut err = Vec::new();
-            let code = run(args.clone(), &rt, &mut out, &mut err);
+            let code = run(args, &rt, &mut out, &mut err);
             assert_eq!(code, 0, "failed for {args:?}");
             assert!(err.is_empty(), "unexpected stderr for {args:?}");
             let history_help = String::from_utf8(out).unwrap();
@@ -2003,7 +2003,7 @@ mod tests {
             );
             assert!(
                 history_help.contains(
-                    "--begin, --end, and --top apply to daily history only and cannot be combined with them."
+                    "--begin, --end, and --top apply to daily history only (combinable with each other, not with --days/--weeks/--months/--years)."
                 ),
                 "{history_help}"
             );
