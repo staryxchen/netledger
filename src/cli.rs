@@ -300,12 +300,15 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   --weeks <N>              Show last N ISO weeks (1..=520)\n\
              \x20   --months <N>             Show last N months (1..=120)\n\
              \x20   --years <N>              Show last N years (1..=10)\n\
-             \x20   --begin <YYYY-MM-DD>     Start date for history (inclusive)\n\
-             \x20   --end <YYYY-MM-DD>       End date for history (inclusive)\n\
+             \x20   --begin <YYYY-MM-DD>     Start date for daily history (inclusive)\n\
+             \x20   --end <YYYY-MM-DD>       End date for daily history (inclusive)\n\
              \x20   --top <N>                Show top N days by total traffic (1..=3650)\n\
              \x20   --by-service             Show services and unattributed (requires [services] enabled = true)\n\
              \x20   --json                   Emit JSON output\n\
-             \x20   -h, --help               Print this help message\n",
+             \x20   -h, --help               Print this help message\n\
+             \n\
+             --days, --weeks, --months, and --years are mutually exclusive.\n\
+             --begin, --end, and --top apply to daily history only and cannot be combined with them.\n",
         ),
         "live" => Some(
             "netledger live - stream live interface throughput rates\n\
@@ -1973,6 +1976,38 @@ mod tests {
         let status_help = String::from_utf8(out).unwrap();
         assert!(status_help.contains("--compact"));
         assert!(!status_help.contains("--by-service"));
+
+        for args in [
+            vec!["history", "--help"],
+            vec!["history", "-h"],
+            vec!["help", "history"],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(args.clone(), &rt, &mut out, &mut err);
+            assert_eq!(code, 0, "failed for {args:?}");
+            assert!(err.is_empty(), "unexpected stderr for {args:?}");
+            let history_help = String::from_utf8(out).unwrap();
+            assert!(
+                history_help.contains("Start date for daily history (inclusive)"),
+                "{history_help}"
+            );
+            assert!(
+                history_help.contains("End date for daily history (inclusive)"),
+                "{history_help}"
+            );
+            assert!(
+                history_help
+                    .contains("--days, --weeks, --months, and --years are mutually exclusive."),
+                "{history_help}"
+            );
+            assert!(
+                history_help.contains(
+                    "--begin, --end, and --top apply to daily history only and cannot be combined with them."
+                ),
+                "{history_help}"
+            );
+        }
 
         for bad in [
             vec!["help", "unknown"],
