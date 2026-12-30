@@ -5102,30 +5102,30 @@ mod tests {
 
     #[test]
     fn man_page_and_completions_match_cli_spec() {
-        const ALL_OPTIONS: &[(u32, Option<&str>, &str)] = &[
-            (OPT_CONFIG, Some("-c"), "--config"),
-            (OPT_INTERFACE, Some("-i"), "--interface"),
-            (OPT_TIMEZONE, None, "--timezone"),
-            (OPT_DATA_DIR, None, "--data-dir"),
-            (OPT_WRITE, None, "--write"),
-            (OPT_FORCE, None, "--force"),
-            (OPT_DAYS, None, "--days"),
-            (OPT_MONTHS, None, "--months"),
-            (OPT_ALL, None, "--all"),
-            (OPT_BEGIN, None, "--begin"),
-            (OPT_END, None, "--end"),
-            (OPT_TOP, None, "--top"),
-            (OPT_INTERVAL, None, "--interval"),
-            (OPT_DURATION, None, "--duration"),
-            (OPT_COMPACT, None, "--compact"),
-            (OPT_BY_SERVICE, None, "--by-service"),
-            (OPT_QUIET, None, "--quiet"),
-            (OPT_JSON, None, "--json"),
-            (OPT_CHECK_QUOTA, None, "--check-quota"),
-            (OPT_ESTIMATE, None, "--estimate"),
-            (OPT_STREAM, None, "--stream"),
-            (OPT_FAIL_ON_UNHEALTHY, None, "--fail-on-unhealthy"),
-            (OPT_OUTPUT, None, "--output"),
+        const ALL_OPTIONS: &[(u32, Option<&str>, &str, bool)] = &[
+            (OPT_CONFIG, Some("-c"), "--config", true),
+            (OPT_INTERFACE, Some("-i"), "--interface", true),
+            (OPT_TIMEZONE, None, "--timezone", true),
+            (OPT_DATA_DIR, None, "--data-dir", true),
+            (OPT_WRITE, None, "--write", false),
+            (OPT_FORCE, None, "--force", false),
+            (OPT_DAYS, None, "--days", true),
+            (OPT_MONTHS, None, "--months", true),
+            (OPT_ALL, None, "--all", false),
+            (OPT_BEGIN, None, "--begin", true),
+            (OPT_END, None, "--end", true),
+            (OPT_TOP, None, "--top", true),
+            (OPT_INTERVAL, None, "--interval", true),
+            (OPT_DURATION, None, "--duration", true),
+            (OPT_COMPACT, None, "--compact", false),
+            (OPT_BY_SERVICE, None, "--by-service", false),
+            (OPT_QUIET, None, "--quiet", false),
+            (OPT_JSON, None, "--json", false),
+            (OPT_CHECK_QUOTA, None, "--check-quota", false),
+            (OPT_ESTIMATE, None, "--estimate", false),
+            (OPT_STREAM, None, "--stream", false),
+            (OPT_FAIL_ON_UNHEALTHY, None, "--fail-on-unhealthy", false),
+            (OPT_OUTPUT, None, "--output", true),
         ];
 
         const SUBCOMMANDS: &[(&str, u32)] = &[
@@ -5143,7 +5143,9 @@ mod tests {
         ];
 
         // Verify ALL_OPTIONS covers every bit used across ALLOWED_* masks.
-        let all_opt_bits = ALL_OPTIONS.iter().fold(0u32, |acc, &(bit, _, _)| acc | bit);
+        let all_opt_bits = ALL_OPTIONS
+            .iter()
+            .fold(0u32, |acc, &(bit, _, _, _)| acc | bit);
         let all_allowed_bits = SUBCOMMANDS.iter().fold(0u32, |acc, &(_, mask)| acc | mask);
         assert_eq!(
             all_allowed_bits & !all_opt_bits,
@@ -5176,7 +5178,7 @@ mod tests {
         for &(cmd, mask) in SUBCOMMANDS {
             let sub_usage = subcommand_usage_text(cmd)
                 .unwrap_or_else(|| panic!("missing subcommand_usage_text for {cmd}"));
-            for &(bit, short, long) in ALL_OPTIONS {
+            for &(bit, short, long, _) in ALL_OPTIONS {
                 if mask & bit != 0 {
                     assert!(
                         sub_usage.contains(long),
@@ -5262,7 +5264,7 @@ mod tests {
             }
             let tp_headers_text = tp_headers.join("\n");
 
-            for &(bit, short, long) in ALL_OPTIONS {
+            for &(bit, short, long, _) in ALL_OPTIONS {
                 if mask & bit != 0 {
                     assert!(
                         has_flag_token(&tp_headers_text, long),
@@ -5312,7 +5314,7 @@ mod tests {
                 "docs/usage.md missing subcommand {marker}"
             );
         }
-        for &(_, short, long) in ALL_OPTIONS {
+        for &(_, short, long, _) in ALL_OPTIONS {
             assert!(
                 has_flag_token(&usage_doc, long),
                 "docs/usage.md missing option {long}"
@@ -5354,7 +5356,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("completions/netledger.bash missing ';;' for '{cmd}'"));
             let block = &rest[..end];
 
-            for &(bit, short, long) in ALL_OPTIONS {
+            for &(bit, short, long, _) in ALL_OPTIONS {
                 if mask & bit != 0 {
                     assert!(
                         has_flag_token(block, long),
@@ -5385,13 +5387,25 @@ mod tests {
             );
         }
 
-        // 4. Check completions/_netledger (zsh) global options and per-subcommand cases.
+        // 4. Check completions/_netledger (zsh) global options, '=' suffixes, and per-subcommand cases.
         for flag in ["-c", "--config", "-V", "--version", "-h", "--help"] {
             assert!(
                 has_flag_token(&zsh_text, flag),
                 "completions/_netledger missing global option {flag}"
             );
         }
+        let zsh_args_start = zsh_text
+            .find("  case \"$state\" in")
+            .expect("completions/_netledger missing state dispatch");
+        let zsh_global_block = &zsh_text[..zsh_args_start];
+        assert!(
+            zsh_global_block.contains("--config="),
+            "completions/_netledger global --config missing '=' suffix"
+        );
+        assert!(
+            !zsh_text.contains(":_describe "),
+            "completions/_netledger must not use unspaced :_describe action in _arguments"
+        );
         for &(cmd, mask) in SUBCOMMANDS {
             let case_header = format!("        {cmd})\n");
             let start = zsh_text
@@ -5403,12 +5417,24 @@ mod tests {
                 .unwrap_or_else(|| panic!("completions/_netledger missing ';;' for '{cmd}'"));
             let block = &rest[..end];
 
-            for &(bit, short, long) in ALL_OPTIONS {
+            for &(bit, short, long, takes_value) in ALL_OPTIONS {
                 if mask & bit != 0 {
                     assert!(
                         has_flag_token(block, long),
                         "completions/_netledger '{cmd}' missing {long}"
                     );
+                    let long_eq = format!("{long}=");
+                    if takes_value {
+                        assert!(
+                            block.contains(&long_eq),
+                            "completions/_netledger '{cmd}' value-taking option missing '=' suffix: {long_eq}"
+                        );
+                    } else {
+                        assert!(
+                            !block.contains(&long_eq),
+                            "completions/_netledger '{cmd}' boolean flag must not have '=' suffix: {long_eq}"
+                        );
+                    }
                     if let Some(s) = short {
                         assert!(
                             has_flag_token(block, s),
@@ -5432,17 +5458,48 @@ mod tests {
                 has_flag_token(block, "-h") && has_flag_token(block, "--help"),
                 "completions/_netledger '{cmd}' missing -h/--help"
             );
+            if cmd == "help" {
+                assert!(
+                    block.contains("'1:command:->help_topic'"),
+                    "completions/_netledger 'help' must use '1:command:->help_topic' state"
+                );
+                assert!(
+                    block.contains("_describe -t commands 'netledger command' commands"),
+                    "completions/_netledger 'help' missing _describe call for help_topic state"
+                );
+            }
         }
 
-        // 5. Check completions/netledger.fish global options and per-subcommand rules.
+        // 5. Check completions/netledger.fish global options, strict subcommand helpers, and per-subcommand rules.
+        assert!(
+            !fish_text.contains("__fish_seen_subcommand_from"),
+            "completions/netledger.fish must not use broad __fish_seen_subcommand_from"
+        );
+        for helper in [
+            "function __netledger_subcommand",
+            "function __netledger_using_command",
+            "function __netledger_needs_command",
+            "function __netledger_help_needs_topic",
+        ] {
+            assert!(
+                fish_text.contains(helper),
+                "completions/netledger.fish missing helper '{helper}'"
+            );
+        }
+        let fish_global_lines: Vec<&str> = fish_text
+            .lines()
+            .filter(|line| line.contains("'__netledger_needs_command'"))
+            .collect();
+        let fish_global_joined = fish_global_lines.join("\n");
         for (short, long) in [("c", "config"), ("V", "version"), ("h", "help")] {
             assert!(
-                has_fish_flag(&fish_text, "-s", short) && has_fish_flag(&fish_text, "-l", long),
+                has_fish_flag(&fish_global_joined, "-s", short)
+                    && has_fish_flag(&fish_global_joined, "-l", long),
                 "completions/netledger.fish missing global option -s {short}/-l {long}"
             );
         }
         for &(cmd, mask) in SUBCOMMANDS {
-            let marker = format!("__fish_seen_subcommand_from {cmd}'");
+            let marker = format!("__netledger_using_command {cmd}'");
             let lines: Vec<&str> = fish_text
                 .lines()
                 .filter(|line| line.contains(&marker))
@@ -5453,7 +5510,7 @@ mod tests {
             );
             let joined = lines.join("\n");
 
-            for &(bit, short, long) in ALL_OPTIONS {
+            for &(bit, short, long, _) in ALL_OPTIONS {
                 let long_name = long.trim_start_matches("--");
                 if mask & bit != 0 {
                     assert!(
@@ -5486,6 +5543,13 @@ mod tests {
                 "completions/netledger.fish '{cmd}' missing -s h / -l help"
             );
         }
+        assert!(
+            fish_text.lines().any(|line| {
+                line.contains("-n '__netledger_help_needs_topic'")
+                    && line.contains("-a \"$__netledger_commands\"")
+            }),
+            "completions/netledger.fish help topic completion must be guarded by __netledger_help_needs_topic"
+        );
     }
 
     #[test]

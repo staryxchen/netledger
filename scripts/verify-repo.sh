@@ -393,7 +393,17 @@ check_man_page() {
   fi
 }
 
+check_optional_shell_completions() {
+  if [[ -f "$repo_root/completions/_netledger" ]] && command -v zsh >/dev/null 2>&1; then
+    zsh -n "$repo_root/completions/_netledger"
+  fi
+  if [[ -f "$repo_root/completions/netledger.fish" ]] && command -v fish >/dev/null 2>&1; then
+    fish -n "$repo_root/completions/netledger.fish"
+  fi
+}
+
 check_bash_syntax
+check_optional_shell_completions
 check_shellcheck
 check_actionlint
 check_man_page
