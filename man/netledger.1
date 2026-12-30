@@ -353,10 +353,19 @@ Print help for
 Stream live interface throughput rates directly from
 .I /proc/net/dev
 without acquiring locks or writing ledger files.
-On an interactive TTY, text output refreshes a single line in place; when
-piped or with
+On an interactive TTY with a non-empty
+.B TERM
+other than
+.BR dumb ,
+text output refreshes a single line in place and adapts line truncation to
+the latest terminal width on each sample.
+When piped, with
 .BR \-\-stream ,
-each sample is printed as a timestamped line.
+or when
+.B TERM
+is unset, empty, or
+.BR dumb ,
+each sample is printed as a timestamped line without ANSI escape sequences.
 .TP
 .BR \-c ", " \-\-config " " \fIPATH\fR
 Path to configuration file (default:
