@@ -28,7 +28,7 @@ _netledger() {
   typeset -A opt_args
 
   _arguments -C \
-    '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+    '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
     '(-V --version)'{-V,--version}'[Print version information]' \
     '(-h --help)'{-h,--help}'[Print help message]' \
     '1:command:->command' \
@@ -42,30 +42,30 @@ _netledger() {
       case "$line[1]" in
         init)
           _arguments \
-            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
-            '(-i --interface)'{-i,--interface}'[Override detected network interface]:interface:_netledger_interfaces' \
+            '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
+            '(-i --interface)'{-i,--interface=}'[Override detected network interface]:interface:_netledger_interfaces' \
             '--write[Write generated config to target path]' \
             '--force[Overwrite existing config file (requires --write)]' \
-            '--timezone[Override detected IANA timezone]:IANA timezone:' \
-            '--data-dir[Override data_dir path]:directory:_files -/' \
+            '--timezone=[Override detected IANA timezone]:IANA timezone:' \
+            '--data-dir=[Override data_dir path]:directory:_files -/' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
         sample)
           _arguments \
-            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+            '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
             '--quiet[Suppress normal output]' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
         collect)
           _arguments \
-            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+            '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
             '--quiet[Suppress normal output]' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
         status)
           _arguments \
-            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
-            '(-i --interface)'{-i,--interface}'[Target configured interface]:interface:_netledger_interfaces' \
+            '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
+            '(-i --interface)'{-i,--interface=}'[Target configured interface]:interface:_netledger_interfaces' \
             '--all[Show all configured interfaces]' \
             '--compact[Single-line summary output]' \
             '--json[Emit JSON output]' \
@@ -74,8 +74,8 @@ _netledger() {
           ;;
         alert)
           _arguments \
-            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
-            '(-i --interface)'{-i,--interface}'[Target configured interface]:interface:_netledger_interfaces' \
+            '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
+            '(-i --interface)'{-i,--interface=}'[Target configured interface]:interface:_netledger_interfaces' \
             '--estimate[Evaluate projected end-of-period traffic]' \
             '--fail-on-unhealthy[Exit with code 1 when quota is ok and unhealthy]' \
             '--quiet[Suppress normal output]' \
@@ -84,38 +84,38 @@ _netledger() {
           ;;
         history)
           _arguments \
-            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
-            '(-i --interface)'{-i,--interface}'[Target configured interface]:interface:_netledger_interfaces' \
+            '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
+            '(-i --interface)'{-i,--interface=}'[Target configured interface]:interface:_netledger_interfaces' \
             '--all[Show all configured interfaces]' \
-            '--days[Show last N days (1..=3650)]:days:' \
-            '--months[Show last N months (1..=120)]:months:' \
-            '--begin[Start date for history (YYYY-MM-DD)]:date:' \
-            '--end[End date for history (YYYY-MM-DD)]:date:' \
-            '--top[Show top N days by total traffic (1..=3650)]:count:' \
+            '--days=[Show last N days (1..=3650)]:days:' \
+            '--months=[Show last N months (1..=120)]:months:' \
+            '--begin=[Start date for history (YYYY-MM-DD)]:date:' \
+            '--end=[End date for history (YYYY-MM-DD)]:date:' \
+            '--top=[Show top N days by total traffic (1..=3650)]:count:' \
             '--by-service[Show services and unattributed]' \
             '--json[Emit JSON output]' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
         live)
           _arguments \
-            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
-            '(-i --interface)'{-i,--interface}'[Target interface or iface1+iface2 merge]:interface:_netledger_interfaces' \
-            '--interval[Polling interval in seconds (1..=60)]:seconds:' \
-            '--duration[Stop live monitoring after N seconds (1..=86400)]:seconds:' \
+            '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
+            '(-i --interface)'{-i,--interface=}'[Target interface or iface1+iface2 merge]:interface:_netledger_interfaces' \
+            '--interval=[Polling interval in seconds (1..=60)]:seconds:' \
+            '--duration=[Stop live monitoring after N seconds (1..=86400)]:seconds:' \
             '--stream[Emit timestamped line-by-line text]' \
             '--json[Emit newline-delimited JSON output]' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
         metrics)
           _arguments \
-            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
-            '(-i --interface)'{-i,--interface}'[Export only a configured interface]:interface:_netledger_interfaces' \
-            '--output[Atomically write Prometheus text to file]:output file:_files' \
+            '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
+            '(-i --interface)'{-i,--interface=}'[Export only a configured interface]:interface:_netledger_interfaces' \
+            '--output=[Atomically write Prometheus text to file]:output file:_files' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
         check-config)
           _arguments \
-            '(-c --config)'{-c,--config}'[Path to config file]:config file:_files' \
+            '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
             '--json[Emit JSON output]' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
@@ -124,9 +124,13 @@ _netledger() {
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
         help)
-          _arguments \
+          state=""
+          _arguments -C \
             '(-h --help)'{-h,--help}'[Print help message]' \
-            '1:command:_describe -t commands "netledger command" commands'
+            '1:command:->help_topic'
+          if [[ "$state" == help_topic ]]; then
+            _describe -t commands 'netledger command' commands
+          fi
           ;;
       esac
       ;;
