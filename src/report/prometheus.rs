@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -364,128 +364,187 @@ fn render_metrics_view(view: &MetricsView<'_>, config: &Config) -> String {
                 );
             }
 
-            let configured_units: BTreeSet<&str> =
-                config.services.units.iter().map(String::as_str).collect();
-            if let Some(rows) = entry.services {
-                let configured_rows: Vec<(String, &ServiceStatusRow)> = rows
-                    .iter()
-                    .filter(|row| configured_units.contains(row.unit.as_str()))
-                    .map(|row| (escape_label_value(&row.unit), row))
-                    .collect();
+            let can_backfill_zero = view.updated_at.is_some()
+                && bpf_status == "ok"
+                && !config.services.units.is_empty();
 
-                if configured_rows.iter().any(|(_, row)| row.today.is_some()) {
-                    write_gauge_header(
-                        &mut out,
-                        "netledger_service_today_rx_bytes",
-                        "Received bytes attributed to a configured systemd unit on the primary interface for the current day.",
-                    );
-                    for (unit, row) in &configured_rows {
-                        if let Some(today) = &row.today {
-                            let _ = writeln!(
-                                out,
-                                "netledger_service_today_rx_bytes{{interface=\"{iface}\",unit=\"{unit}\"}} {}",
-                                today.rx_bytes
-                            );
-                        }
+            let existing_rows: BTreeMap<&str, &ServiceStatusRow> = entry
+                .services
+                .unwrap_or(&[])
+                .iter()
+                .map(|row| (row.unit.as_str(), row))
+                .collect();
+
+            struct ConfiguredServiceMetrics {
+                unit: String,
+                today: Option<(u64, u64)>,
+                month: Option<(u64, u64)>,
+            }
+
+            let configured_rows: Vec<ConfiguredServiceMetrics> = config
+                .services
+                .units
+                .iter()
+                .map(|unit| {
+                    let row = existing_rows.get(unit.as_str()).copied();
+                    let today = row
+                        .and_then(|r| r.today.as_ref())
+                        .map(|c| (c.rx_bytes, c.tx_bytes))
+                        .or(if can_backfill_zero {
+                            Some((0, 0))
+                        } else {
+                            None
+                        });
+                    let month = row
+                        .and_then(|r| r.month.as_ref())
+                        .map(|c| (c.rx_bytes, c.tx_bytes))
+                        .or(if can_backfill_zero {
+                            Some((0, 0))
+                        } else {
+                            None
+                        });
+                    ConfiguredServiceMetrics {
+                        unit: escape_label_value(unit),
+                        today,
+                        month,
                     }
+                })
+                .collect();
 
-                    write_gauge_header(
-                        &mut out,
-                        "netledger_service_today_tx_bytes",
-                        "Transmitted bytes attributed to a configured systemd unit on the primary interface for the current day.",
-                    );
-                    for (unit, row) in &configured_rows {
-                        if let Some(today) = &row.today {
-                            let _ = writeln!(
-                                out,
-                                "netledger_service_today_tx_bytes{{interface=\"{iface}\",unit=\"{unit}\"}} {}",
-                                today.tx_bytes
-                            );
-                        }
+            if configured_rows.iter().any(|row| row.today.is_some()) {
+                write_gauge_header(
+                    &mut out,
+                    "netledger_service_today_rx_bytes",
+                    "Received bytes attributed to a configured systemd unit on the primary interface for the current day.",
+                );
+                for row in &configured_rows {
+                    if let Some((rx_bytes, _)) = row.today {
+                        let _ = writeln!(
+                            out,
+                            "netledger_service_today_rx_bytes{{interface=\"{iface}\",unit=\"{}\"}} {rx_bytes}",
+                            row.unit
+                        );
                     }
                 }
 
-                if configured_rows.iter().any(|(_, row)| row.month.is_some()) {
-                    write_gauge_header(
-                        &mut out,
-                        "netledger_service_cycle_rx_bytes",
-                        "Received bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.",
-                    );
-                    for (unit, row) in &configured_rows {
-                        if let Some(month) = &row.month {
-                            let _ = writeln!(
-                                out,
-                                "netledger_service_cycle_rx_bytes{{interface=\"{iface}\",unit=\"{unit}\"}} {}",
-                                month.rx_bytes
-                            );
-                        }
-                    }
-
-                    write_gauge_header(
-                        &mut out,
-                        "netledger_service_cycle_tx_bytes",
-                        "Transmitted bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.",
-                    );
-                    for (unit, row) in &configured_rows {
-                        if let Some(month) = &row.month {
-                            let _ = writeln!(
-                                out,
-                                "netledger_service_cycle_tx_bytes{{interface=\"{iface}\",unit=\"{unit}\"}} {}",
-                                month.tx_bytes
-                            );
-                        }
+                write_gauge_header(
+                    &mut out,
+                    "netledger_service_today_tx_bytes",
+                    "Transmitted bytes attributed to a configured systemd unit on the primary interface for the current day.",
+                );
+                for row in &configured_rows {
+                    if let Some((_, tx_bytes)) = row.today {
+                        let _ = writeln!(
+                            out,
+                            "netledger_service_today_tx_bytes{{interface=\"{iface}\",unit=\"{}\"}} {tx_bytes}",
+                            row.unit
+                        );
                     }
                 }
             }
 
-            if let Some(unattributed) = entry.unattributed {
-                if let Some(today) = unattributed.today {
-                    write_gauge_header(
-                        &mut out,
-                        "netledger_service_unattributed_today_rx_bytes",
-                        "Signed unattributed received bytes on the primary interface for the current day.",
-                    );
-                    let _ = writeln!(
-                        out,
-                        "netledger_service_unattributed_today_rx_bytes{{interface=\"{iface}\"}} {}",
-                        today.rx_bytes
-                    );
-
-                    write_gauge_header(
-                        &mut out,
-                        "netledger_service_unattributed_today_tx_bytes",
-                        "Signed unattributed transmitted bytes on the primary interface for the current day.",
-                    );
-                    let _ = writeln!(
-                        out,
-                        "netledger_service_unattributed_today_tx_bytes{{interface=\"{iface}\"}} {}",
-                        today.tx_bytes
-                    );
+            if configured_rows.iter().any(|row| row.month.is_some()) {
+                write_gauge_header(
+                    &mut out,
+                    "netledger_service_cycle_rx_bytes",
+                    "Received bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.",
+                );
+                for row in &configured_rows {
+                    if let Some((rx_bytes, _)) = row.month {
+                        let _ = writeln!(
+                            out,
+                            "netledger_service_cycle_rx_bytes{{interface=\"{iface}\",unit=\"{}\"}} {rx_bytes}",
+                            row.unit
+                        );
+                    }
                 }
 
-                if let Some(month) = unattributed.month {
-                    write_gauge_header(
-                        &mut out,
-                        "netledger_service_unattributed_cycle_rx_bytes",
-                        "Signed unattributed received bytes on the primary interface for the current cycle or calendar month.",
-                    );
-                    let _ = writeln!(
-                        out,
-                        "netledger_service_unattributed_cycle_rx_bytes{{interface=\"{iface}\"}} {}",
-                        month.rx_bytes
-                    );
-
-                    write_gauge_header(
-                        &mut out,
-                        "netledger_service_unattributed_cycle_tx_bytes",
-                        "Signed unattributed transmitted bytes on the primary interface for the current cycle or calendar month.",
-                    );
-                    let _ = writeln!(
-                        out,
-                        "netledger_service_unattributed_cycle_tx_bytes{{interface=\"{iface}\"}} {}",
-                        month.tx_bytes
-                    );
+                write_gauge_header(
+                    &mut out,
+                    "netledger_service_cycle_tx_bytes",
+                    "Transmitted bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.",
+                );
+                for row in &configured_rows {
+                    if let Some((_, tx_bytes)) = row.month {
+                        let _ = writeln!(
+                            out,
+                            "netledger_service_cycle_tx_bytes{{interface=\"{iface}\",unit=\"{}\"}} {tx_bytes}",
+                            row.unit
+                        );
+                    }
                 }
+            }
+
+            let unattributed_today = entry
+                .unattributed
+                .and_then(|u| u.today)
+                .map(|c| (c.rx_bytes, c.tx_bytes))
+                .or_else(|| {
+                    if can_backfill_zero {
+                        Some((
+                            i128::from(entry.today.rx_bytes),
+                            i128::from(entry.today.tx_bytes),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+            if let Some((rx_bytes, tx_bytes)) = unattributed_today {
+                write_gauge_header(
+                    &mut out,
+                    "netledger_service_unattributed_today_rx_bytes",
+                    "Signed unattributed received bytes on the primary interface for the current day.",
+                );
+                let _ = writeln!(
+                    out,
+                    "netledger_service_unattributed_today_rx_bytes{{interface=\"{iface}\"}} {rx_bytes}"
+                );
+
+                write_gauge_header(
+                    &mut out,
+                    "netledger_service_unattributed_today_tx_bytes",
+                    "Signed unattributed transmitted bytes on the primary interface for the current day.",
+                );
+                let _ = writeln!(
+                    out,
+                    "netledger_service_unattributed_today_tx_bytes{{interface=\"{iface}\"}} {tx_bytes}"
+                );
+            }
+
+            let unattributed_month = entry
+                .unattributed
+                .and_then(|u| u.month)
+                .map(|c| (c.rx_bytes, c.tx_bytes))
+                .or_else(|| {
+                    if can_backfill_zero {
+                        Some((
+                            i128::from(entry.month.rx_bytes),
+                            i128::from(entry.month.tx_bytes),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+            if let Some((rx_bytes, tx_bytes)) = unattributed_month {
+                write_gauge_header(
+                    &mut out,
+                    "netledger_service_unattributed_cycle_rx_bytes",
+                    "Signed unattributed received bytes on the primary interface for the current cycle or calendar month.",
+                );
+                let _ = writeln!(
+                    out,
+                    "netledger_service_unattributed_cycle_rx_bytes{{interface=\"{iface}\"}} {rx_bytes}"
+                );
+
+                write_gauge_header(
+                    &mut out,
+                    "netledger_service_unattributed_cycle_tx_bytes",
+                    "Signed unattributed transmitted bytes on the primary interface for the current cycle or calendar month.",
+                );
+                let _ = writeln!(
+                    out,
+                    "netledger_service_unattributed_cycle_tx_bytes{{interface=\"{iface}\"}} {tx_bytes}"
+                );
             }
         }
     }
@@ -850,6 +909,342 @@ mod tests {
         assert_valid_prometheus_text(&secondary_text);
         assert!(!secondary_text.contains("netledger_service_"));
         assert!(!secondary_text.contains("netledger_collect_bpf_status"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn service_test_config(dir: &Path, units: &[&str]) -> Config {
+        let units_toml = units
+            .iter()
+            .map(|u| format!("\"{u}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [services]
+            enabled = true
+            units = [{units_toml}]
+            "#,
+            dir.display()
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn backfills_zero_service_metrics_after_day_rollover() {
+        let dir = temp_dir("prom-day-rollover-zero");
+        let cfg = service_test_config(&dir, &["zeta.service", "alpha.service"]);
+        let store = LedgerStore::new(&dir);
+
+        // Previous day in the same month had service traffic for zeta.service.
+        let mut prev_day = DayBucket::new(Date::constant(2026, 12, 3));
+        prev_day.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(5_000, 3_000),
+        );
+        prev_day.add_traffic(
+            &EntityKey::Service("zeta.service".to_string()),
+            TrafficBytes::new(2_000, 1_000),
+        );
+
+        // After midnight rollover, today has non-service primary traffic only.
+        let mut today_bucket = DayBucket::new(Date::constant(2026, 12, 4));
+        today_bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(400, 150),
+        );
+
+        let mut archives = BTreeMap::new();
+        archives.insert(Date::constant(2026, 12, 3), prev_day);
+
+        let mut state = CurrentState::empty();
+        state.seq = 2;
+        state.updated_at = Some("2026-12-04T00:05:00Z".to_string());
+        state.active_day = Some(today_bucket);
+
+        let lock = store.lock_exclusive().unwrap();
+        store.commit(&lock, &archives, &state).unwrap();
+        drop(lock);
+
+        write_health(
+            &dir,
+            &CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T00:05:00Z"),
+        )
+        .unwrap();
+
+        let now: Timestamp = "2026-12-04T00:05:00Z".parse().unwrap();
+        let text = build_all_status(&cfg, now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&text);
+
+        // Configured order (zeta.service before alpha.service) is preserved and today is backfilled to 0.
+        let zeta_today_pos = text
+            .find("netledger_service_today_rx_bytes{interface=\"eth0\",unit=\"zeta.service\"} 0\n")
+            .expect("missing zeta.service today rx");
+        let alpha_today_pos = text
+            .find("netledger_service_today_rx_bytes{interface=\"eth0\",unit=\"alpha.service\"} 0\n")
+            .expect("missing alpha.service today rx");
+        assert!(zeta_today_pos < alpha_today_pos);
+        assert!(text.contains(
+            "netledger_service_today_tx_bytes{interface=\"eth0\",unit=\"zeta.service\"} 0\n"
+        ));
+        assert!(text.contains(
+            "netledger_service_today_tx_bytes{interface=\"eth0\",unit=\"alpha.service\"} 0\n"
+        ));
+
+        // Cycle retains previous day's traffic for zeta.service and 0 for alpha.service.
+        assert!(text.contains(
+            "netledger_service_cycle_rx_bytes{interface=\"eth0\",unit=\"zeta.service\"} 2000\n"
+        ));
+        assert!(text.contains(
+            "netledger_service_cycle_tx_bytes{interface=\"eth0\",unit=\"zeta.service\"} 1000\n"
+        ));
+        assert!(text.contains(
+            "netledger_service_cycle_rx_bytes{interface=\"eth0\",unit=\"alpha.service\"} 0\n"
+        ));
+        assert!(text.contains(
+            "netledger_service_cycle_tx_bytes{interface=\"eth0\",unit=\"alpha.service\"} 0\n"
+        ));
+
+        // Unattributed today equals primary today traffic; cycle equals (5000+400-2000, 3000+150-1000).
+        assert!(
+            text.contains(
+                "netledger_service_unattributed_today_rx_bytes{interface=\"eth0\"} 400\n"
+            )
+        );
+        assert!(
+            text.contains(
+                "netledger_service_unattributed_today_tx_bytes{interface=\"eth0\"} 150\n"
+            )
+        );
+        assert!(
+            text.contains(
+                "netledger_service_unattributed_cycle_rx_bytes{interface=\"eth0\"} 3400\n"
+            )
+        );
+        assert!(
+            text.contains(
+                "netledger_service_unattributed_cycle_tx_bytes{interface=\"eth0\"} 2150\n"
+            )
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backfills_all_zero_service_metrics_after_cycle_reset() {
+        let dir = temp_dir("prom-cycle-reset-zero");
+        let cfg = service_test_config(&dir, &["app.service"]);
+        let store = LedgerStore::new(&dir);
+
+        // Fresh cycle with valid sample timestamp and zero interface/service traffic.
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-01T00:01:00Z".to_string());
+        state.active_day = Some(DayBucket::new(Date::constant(2026, 12, 1)));
+
+        let lock = store.lock_exclusive().unwrap();
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        write_health(
+            &dir,
+            &CollectHealth::new(BpfHealth::Ok, "", "2026-12-01T00:01:00Z"),
+        )
+        .unwrap();
+
+        let now: Timestamp = "2026-12-01T00:01:00Z".parse().unwrap();
+        let text = build_status(&cfg, Some("eth0"), now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&text);
+
+        assert!(text.contains("netledger_collect_bpf_status{status=\"ok\"} 1\n"));
+        assert!(text.contains(
+            "netledger_service_today_rx_bytes{interface=\"eth0\",unit=\"app.service\"} 0\n"
+        ));
+        assert!(text.contains(
+            "netledger_service_today_tx_bytes{interface=\"eth0\",unit=\"app.service\"} 0\n"
+        ));
+        assert!(text.contains(
+            "netledger_service_cycle_rx_bytes{interface=\"eth0\",unit=\"app.service\"} 0\n"
+        ));
+        assert!(text.contains(
+            "netledger_service_cycle_tx_bytes{interface=\"eth0\",unit=\"app.service\"} 0\n"
+        ));
+        assert!(
+            text.contains("netledger_service_unattributed_today_rx_bytes{interface=\"eth0\"} 0\n")
+        );
+        assert!(
+            text.contains("netledger_service_unattributed_today_tx_bytes{interface=\"eth0\"} 0\n")
+        );
+        assert!(
+            text.contains("netledger_service_unattributed_cycle_rx_bytes{interface=\"eth0\"} 0\n")
+        );
+        assert!(
+            text.contains("netledger_service_unattributed_cycle_tx_bytes{interface=\"eth0\"} 0\n")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omits_zero_service_backfill_when_unready_unhealthy_or_units_empty() {
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+
+        // 1. Empty ledger (updated_at == None) even when collect-health.json is ok.
+        let empty_dir = temp_dir("prom-empty-services");
+        let empty_cfg = service_test_config(&empty_dir, &["app.service"]);
+        let empty_store = LedgerStore::new(&empty_dir);
+        write_health(
+            &empty_dir,
+            &CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T12:00:00Z"),
+        )
+        .unwrap();
+        let empty_text = build_all_status(&empty_cfg, now, &empty_store)
+            .unwrap()
+            .render_prometheus(&empty_cfg);
+        assert_valid_prometheus_text(&empty_text);
+        assert!(empty_text.contains("netledger_collect_bpf_status{status=\"ok\"} 1\n"));
+        assert!(!empty_text.contains("netledger_service_"));
+        let _ = fs::remove_dir_all(&empty_dir);
+
+        // 2. Non-ok bpf statuses (unknown, degraded, off) with updated_at present and zero service bytes.
+        let health_dir = temp_dir("prom-non-ok-bpf-zero");
+        let health_cfg = service_test_config(&health_dir, &["app.service"]);
+        let health_store = LedgerStore::new(&health_dir);
+        let mut bucket = DayBucket::new(Date::constant(2026, 12, 4));
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 500),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(bucket);
+        let lock = health_store.lock_exclusive().unwrap();
+        health_store
+            .commit(&lock, &BTreeMap::new(), &state)
+            .unwrap();
+        drop(lock);
+
+        // Missing collect-health.json -> unknown.
+        let unknown_text = build_all_status(&health_cfg, now, &health_store)
+            .unwrap()
+            .render_prometheus(&health_cfg);
+        assert_valid_prometheus_text(&unknown_text);
+        assert!(unknown_text.contains("netledger_collect_bpf_status{status=\"unknown\"} 1\n"));
+        assert!(!unknown_text.contains("netledger_service_"));
+
+        for (health, label) in [
+            (
+                CollectHealth::new(BpfHealth::Degraded, "attach failed", "2026-12-04T12:00:00Z"),
+                "degraded",
+            ),
+            (
+                CollectHealth::new(BpfHealth::Off, "disabled", "2026-12-04T12:00:00Z"),
+                "off",
+            ),
+        ] {
+            write_health(&health_dir, &health).unwrap();
+            let text = build_all_status(&health_cfg, now, &health_store)
+                .unwrap()
+                .render_prometheus(&health_cfg);
+            assert_valid_prometheus_text(&text);
+            assert!(text.contains(&format!(
+                "netledger_collect_bpf_status{{status=\"{label}\"}} 1\n"
+            )));
+            assert!(!text.contains("netledger_service_"));
+        }
+        let _ = fs::remove_dir_all(&health_dir);
+
+        // 3. services.units = [] with updated_at present and bpf_status == ok.
+        let no_units_dir = temp_dir("prom-empty-units");
+        let no_units_cfg = service_test_config(&no_units_dir, &[]);
+        let no_units_store = LedgerStore::new(&no_units_dir);
+        let lock = no_units_store.lock_exclusive().unwrap();
+        no_units_store
+            .commit(&lock, &BTreeMap::new(), &state)
+            .unwrap();
+        drop(lock);
+        write_health(
+            &no_units_dir,
+            &CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T12:00:00Z"),
+        )
+        .unwrap();
+        let no_units_text = build_all_status(&no_units_cfg, now, &no_units_store)
+            .unwrap()
+            .render_prometheus(&no_units_cfg);
+        assert_valid_prometheus_text(&no_units_text);
+        assert!(no_units_text.contains("netledger_collect_bpf_status{status=\"ok\"} 1\n"));
+        assert!(!no_units_text.contains("netledger_service_"));
+        let _ = fs::remove_dir_all(&no_units_dir);
+    }
+
+    #[test]
+    fn preserves_reconciled_unattributed_when_only_legacy_unit_has_traffic() {
+        let dir = temp_dir("prom-legacy-only-unattributed");
+        let cfg = service_test_config(&dir, &["app.service"]);
+        let store = LedgerStore::new(&dir);
+
+        let mut bucket = DayBucket::new(Date::constant(2026, 12, 4));
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 500),
+        );
+        // Only historical unconfigured unit has traffic; configured app.service has 0 bytes.
+        bucket.add_traffic(
+            &EntityKey::Service("legacy.service".to_string()),
+            TrafficBytes::new(300, 100),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(bucket);
+        let lock = store.lock_exclusive().unwrap();
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        write_health(
+            &dir,
+            &CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T12:00:00Z"),
+        )
+        .unwrap();
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let text = build_status(&cfg, Some("eth0"), now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&text);
+        assert!(!text.contains("legacy.service"));
+        assert!(text.contains(
+            "netledger_service_today_rx_bytes{interface=\"eth0\",unit=\"app.service\"} 0\n"
+        ));
+        // Must preserve deducted unattributed (1000 - 300 = 700, 500 - 100 = 400).
+        assert!(
+            text.contains(
+                "netledger_service_unattributed_today_rx_bytes{interface=\"eth0\"} 700\n"
+            )
+        );
+        assert!(
+            text.contains(
+                "netledger_service_unattributed_today_tx_bytes{interface=\"eth0\"} 400\n"
+            )
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
