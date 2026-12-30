@@ -38,6 +38,12 @@ pub trait Runtime {
         false
     }
 
+    /// Returns the terminal type (typically `$TERM`) for stdout.
+    ///
+    /// The default `None` disables interactive TTY refresh in `netledger live` even when
+    /// `stdout_is_terminal()` returns `true`, causing it to fall back to timestamped streaming
+    /// output. Custom `Runtime` implementations that enable `stdout_is_terminal()` should
+    /// override this to return a capable `TERM` value if interactive refresh is desired.
     fn stdout_term(&self) -> Option<String> {
         None
     }
