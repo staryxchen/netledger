@@ -308,7 +308,8 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   -h, --help               Print this help message\n\
              \n\
              --days, --weeks, --months, and --years are mutually exclusive.\n\
-             --begin, --end, and --top apply to daily history only (combinable with each other, not with --days/--weeks/--months/--years).\n",
+             --begin, --end, and --top apply to daily history only (combinable with each other,\n\
+             not with --days/--weeks/--months/--years).\n",
         ),
         "live" => Some(
             "netledger live - stream live interface throughput rates\n\
@@ -2003,7 +2004,8 @@ mod tests {
             );
             assert!(
                 history_help.contains(
-                    "--begin, --end, and --top apply to daily history only (combinable with each other, not with --days/--weeks/--months/--years)."
+                    "--begin, --end, and --top apply to daily history only (combinable with each other,\n\
+                     not with --days/--weeks/--months/--years)."
                 ),
                 "{history_help}"
             );
