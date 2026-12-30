@@ -15,7 +15,7 @@ _netledger() {
     'sample:Collect one counter snapshot and persist atomically'
     'collect:Run the resident sampler until SIGTERM'
     'status:Show today and current-month traffic summary'
-    'history:Show daily or monthly traffic history'
+    'history:Show daily, weekly, monthly, or yearly traffic history'
     'alert:Evaluate current billing period usage against configured quota'
     'live:Stream live interface throughput rates'
     'metrics:Export read-only Prometheus 0.0.4 text metrics'
@@ -88,7 +88,9 @@ _netledger() {
             '(-i --interface)'{-i,--interface=}'[Target configured interface]:interface:_netledger_interfaces' \
             '--all[Show all configured interfaces]' \
             '--days=[Show last N days (1..=3650)]:days:' \
+            '--weeks=[Show last N ISO weeks (1..=520)]:weeks:' \
             '--months=[Show last N months (1..=120)]:months:' \
+            '--years=[Show last N years (1..=10)]:years:' \
             '--begin=[Start date for history (YYYY-MM-DD)]:date:' \
             '--end=[End date for history (YYYY-MM-DD)]:date:' \
             '--top=[Show top N days by total traffic (1..=3650)]:count:' \

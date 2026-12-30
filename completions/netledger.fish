@@ -16,7 +16,7 @@ function __netledger_subcommand
   while test $i -le $count
     set -l tok $tokens[$i]
     switch $tok
-      case -c --config -i --interface --timezone --data-dir --days --months --begin --end --top --interval --duration --output
+      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --output
         set i (math $i + 2)
       case '-*'
         set i (math $i + 1)
@@ -45,7 +45,7 @@ function __netledger_help_needs_topic
   while test $i -le $count
     set -l tok $tokens[$i]
     switch $tok
-      case -c --config -i --interface --timezone --data-dir --days --months --begin --end --top --interval --duration --output
+      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --output
         set i (math $i + 2)
       case '-*'
         set i (math $i + 1)
@@ -78,7 +78,7 @@ complete -c netledger -n '__netledger_needs_command' -a init -d 'Detect host int
 complete -c netledger -n '__netledger_needs_command' -a sample -d 'Collect one counter snapshot and persist atomically'
 complete -c netledger -n '__netledger_needs_command' -a collect -d 'Run the resident sampler until SIGTERM'
 complete -c netledger -n '__netledger_needs_command' -a status -d 'Show today and current-month traffic summary'
-complete -c netledger -n '__netledger_needs_command' -a history -d 'Show daily or monthly traffic history'
+complete -c netledger -n '__netledger_needs_command' -a history -d 'Show daily, weekly, monthly, or yearly traffic history'
 complete -c netledger -n '__netledger_needs_command' -a alert -d 'Evaluate current billing period usage against configured quota'
 complete -c netledger -n '__netledger_needs_command' -a live -d 'Stream live interface throughput rates'
 complete -c netledger -n '__netledger_needs_command' -a metrics -d 'Export read-only Prometheus 0.0.4 text metrics'
@@ -128,7 +128,9 @@ complete -c netledger -n '__netledger_using_command history' -s c -l config -r -
 complete -c netledger -n '__netledger_using_command history' -s i -l interface -x -a '(__netledger_interfaces)' -d 'Target configured interface'
 complete -c netledger -n '__netledger_using_command history' -l all -d 'Show all configured interfaces'
 complete -c netledger -n '__netledger_using_command history' -l days -x -d 'Show last N days (1..=3650)'
+complete -c netledger -n '__netledger_using_command history' -l weeks -x -d 'Show last N ISO weeks (1..=520)'
 complete -c netledger -n '__netledger_using_command history' -l months -x -d 'Show last N months (1..=120)'
+complete -c netledger -n '__netledger_using_command history' -l years -x -d 'Show last N years (1..=10)'
 complete -c netledger -n '__netledger_using_command history' -l begin -x -d 'Start date for history (YYYY-MM-DD)'
 complete -c netledger -n '__netledger_using_command history' -l end -x -d 'End date for history (YYYY-MM-DD)'
 complete -c netledger -n '__netledger_using_command history' -l top -x -d 'Show top N days by total traffic (1..=3650)'

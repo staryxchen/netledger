@@ -475,6 +475,7 @@ impl HistorySection<'_> {
     fn append_table(&self, out: &mut String, mark_primary: bool) {
         let header_col = match self.granularity {
             HistoryGranularity::Daily => "date",
+            HistoryGranularity::Weekly => "week",
             HistoryGranularity::Monthly => {
                 if self.rows.iter().any(|row| row.period.contains("..")) {
                     "cycle"
@@ -482,6 +483,7 @@ impl HistorySection<'_> {
                     "month"
                 }
             }
+            HistoryGranularity::Yearly => "year",
         };
         let width = self.label_width(header_col);
         let child_width = width.saturating_sub(2);

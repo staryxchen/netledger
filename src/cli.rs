@@ -16,9 +16,9 @@ use crate::live::{
 };
 use crate::report::{
     AlertMode, AllHistoryReport, AllStatusReport, DEFAULT_HISTORY_DAYS, HistoryGranularity,
-    HistoryQuery, HistoryReport, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, ReportError, StatusReport,
-    build_alert, build_all_history_with_query, build_all_status, build_history_with_query,
-    build_status, format_local_minute,
+    HistoryQuery, HistoryReport, MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, MAX_HISTORY_WEEKS,
+    MAX_HISTORY_YEARS, ReportError, StatusReport, build_alert, build_all_history_with_query,
+    build_all_status, build_history_with_query, build_status, format_local_minute,
 };
 use crate::sampler::sample_once;
 use crate::source::{CounterSource, EntityKey, ProcNetDevSource};
@@ -201,7 +201,7 @@ pub fn usage_text() -> &'static str {
      \x20   sample          Collect one counter snapshot and persist atomically\n\
      \x20   collect         Run the resident sampler until SIGTERM\n\
      \x20   status          Show today and current-month traffic summary\n\
-     \x20   history         Show daily or monthly traffic history\n\
+     \x20   history         Show daily, weekly, monthly, or yearly traffic history\n\
      \x20   alert           Evaluate current billing period usage against configured quota\n\
      \x20   live            Stream live interface throughput rates\n\
      \x20   metrics         Export read-only Prometheus 0.0.4 text metrics\n\
@@ -287,7 +287,7 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   -h, --help               Print this help message\n",
         ),
         "history" => Some(
-            "netledger history - show daily or monthly traffic history\n\
+            "netledger history - show daily, weekly, monthly, or yearly traffic history\n\
              \n\
              USAGE:\n\
              \x20   netledger history [OPTIONS]\n\
@@ -297,7 +297,9 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   -i, --interface <NAME>   Target configured interface (supports iface1+iface2 merge)\n\
              \x20   --all                    Show all configured interfaces (cannot be combined with -i/--interface or --by-service)\n\
              \x20   --days <N>               Show last N days (1..=3650, default: 7)\n\
-             \x20   --months <N>             Show last N months (1..=120, cannot be combined with --days)\n\
+             \x20   --weeks <N>              Show last N ISO weeks (1..=520)\n\
+             \x20   --months <N>             Show last N months (1..=120)\n\
+             \x20   --years <N>              Show last N years (1..=10)\n\
              \x20   --begin <YYYY-MM-DD>     Start date for history (inclusive)\n\
              \x20   --end <YYYY-MM-DD>       End date for history (inclusive)\n\
              \x20   --top <N>                Show top N days by total traffic (1..=3650)\n\
@@ -391,6 +393,8 @@ const OPT_ESTIMATE: u32 = 1 << 19;
 const OPT_STREAM: u32 = 1 << 20;
 const OPT_FAIL_ON_UNHEALTHY: u32 = 1 << 21;
 const OPT_OUTPUT: u32 = 1 << 22;
+const OPT_WEEKS: u32 = 1 << 23;
+const OPT_YEARS: u32 = 1 << 24;
 
 const ALLOWED_NONE: u32 = 0;
 const ALLOWED_INIT: u32 =
@@ -405,7 +409,9 @@ const ALLOWED_HISTORY: u32 = OPT_CONFIG
     | OPT_INTERFACE
     | OPT_ALL
     | OPT_DAYS
+    | OPT_WEEKS
     | OPT_MONTHS
+    | OPT_YEARS
     | OPT_BEGIN
     | OPT_END
     | OPT_TOP
@@ -458,7 +464,9 @@ where
     let mut subcommand: Option<String> = None;
     let mut help_topic: Option<String> = None;
     let mut days: Option<u32> = None;
+    let mut weeks: Option<u32> = None;
     let mut months: Option<u32> = None;
+    let mut years: Option<u32> = None;
     let mut all = false;
     let mut write = false;
     let mut force = false;
@@ -569,6 +577,15 @@ where
                 );
                 seen_opts.push((OPT_DAYS, flag));
             }
+            ("--weeks", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                weeks = Some(
+                    parse_positive_u32(val, "--weeks", MAX_HISTORY_WEEKS)
+                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
+                );
+                seen_opts.push((OPT_WEEKS, flag));
+            }
             ("--months", inline) => {
                 let val = take_opt_value(&items, &mut i, flag, inline)
                     .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
@@ -577,6 +594,15 @@ where
                         .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
                 );
                 seen_opts.push((OPT_MONTHS, flag));
+            }
+            ("--years", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                years = Some(
+                    parse_positive_u32(val, "--years", MAX_HISTORY_YEARS)
+                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
+                );
+                seen_opts.push((OPT_YEARS, flag));
             }
             ("--all", None) => {
                 all = true;
@@ -828,11 +854,11 @@ where
                     Some("history"),
                 ));
             }
-            if (days.is_some() || months.is_some())
+            if (days.is_some() || weeks.is_some() || months.is_some() || years.is_some())
                 && (begin.is_some() || end.is_some() || top.is_some())
             {
                 return Err(parse_err(
-                    "'--days' and '--months' cannot be used together with '--begin', '--end', or '--top'",
+                    "'--days', '--weeks', '--months', and '--years' cannot be used together with '--begin', '--end', or '--top'",
                     Some("history"),
                 ));
             }
@@ -844,16 +870,18 @@ where
                     ));
                 }
             }
-            let (granularity, limit) = match (days, months) {
-                (Some(_), Some(_)) => {
+            let (granularity, limit) = match (days, weeks, months, years) {
+                (Some(d), None, None, None) => (HistoryGranularity::Daily, d),
+                (None, Some(w), None, None) => (HistoryGranularity::Weekly, w),
+                (None, None, Some(m), None) => (HistoryGranularity::Monthly, m),
+                (None, None, None, Some(y)) => (HistoryGranularity::Yearly, y),
+                (None, None, None, None) => (HistoryGranularity::Daily, DEFAULT_HISTORY_DAYS),
+                _ => {
                     return Err(parse_err(
-                        "'--days' and '--months' cannot be used together",
+                        "'--days', '--weeks', '--months', and '--years' cannot be used together",
                         Some("history"),
                     ));
                 }
-                (Some(d), None) => (HistoryGranularity::Daily, d),
-                (None, Some(m)) => (HistoryGranularity::Monthly, m),
-                (None, None) => (HistoryGranularity::Daily, DEFAULT_HISTORY_DAYS),
             };
             Command::History {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
@@ -928,7 +956,7 @@ fn take_value<'a>(items: &'a [String], idx: usize, flag: &str) -> Result<&'a str
         .ok_or_else(|| format!("missing value for '{flag}'"))?;
     let allow_negative_num = matches!(
         flag,
-        "--days" | "--months" | "--top" | "--interval" | "--duration"
+        "--days" | "--weeks" | "--months" | "--years" | "--top" | "--interval" | "--duration"
     ) && is_negative_number(next);
     if next.is_empty() || (next.starts_with('-') && !allow_negative_num) {
         return Err(format!("missing value for '{flag}'"));
@@ -4525,7 +4553,9 @@ mod tests {
             (OPT_WRITE, &["--write"]),
             (OPT_FORCE, &["--force"]),
             (OPT_DAYS, &["--days", "7"]),
+            (OPT_WEEKS, &["--weeks", "4"]),
             (OPT_MONTHS, &["--months", "2"]),
+            (OPT_YEARS, &["--years", "2"]),
             (OPT_ALL, &["--all"]),
             (OPT_BEGIN, &["--begin", "2026-01-01"]),
             (OPT_END, &["--end", "2026-01-31"]),
@@ -5110,7 +5140,9 @@ mod tests {
             (OPT_WRITE, None, "--write", false),
             (OPT_FORCE, None, "--force", false),
             (OPT_DAYS, None, "--days", true),
+            (OPT_WEEKS, None, "--weeks", true),
             (OPT_MONTHS, None, "--months", true),
+            (OPT_YEARS, None, "--years", true),
             (OPT_ALL, None, "--all", false),
             (OPT_BEGIN, None, "--begin", true),
             (OPT_END, None, "--end", true),
@@ -5742,6 +5774,246 @@ warn_percent = 80
         assert_eq!(code, 1);
         assert!(out.is_empty());
         assert!(stderr.contains("failed to write metrics"), "{stderr}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_parses_weeks_and_years_with_bounds_and_mutual_exclusion() {
+        // Normal parsing (space-separated and inline '=')
+        assert_eq!(
+            parse_args(["history", "--weeks", "8", "--json"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                all: false,
+                granularity: HistoryGranularity::Weekly,
+                limit: 8,
+                begin: None,
+                end: None,
+                top: None,
+                json: true,
+                by_service: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["history", "--weeks=520"]).unwrap(),
+            parse_args(["history", "--weeks", "520"]).unwrap()
+        );
+        assert_eq!(
+            parse_args(["history", "--years", "3", "--all", "--json"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                all: true,
+                granularity: HistoryGranularity::Yearly,
+                limit: 3,
+                begin: None,
+                end: None,
+                top: None,
+                json: true,
+                by_service: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["history", "--years=10"]).unwrap(),
+            parse_args(["history", "--years", "10"]).unwrap()
+        );
+        assert_eq!(
+            parse_args(["history", "--weeks", "4", "--by-service"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                all: false,
+                granularity: HistoryGranularity::Weekly,
+                limit: 4,
+                begin: None,
+                end: None,
+                top: None,
+                json: false,
+                by_service: true,
+            }
+        );
+
+        // Bounds validation: 0, negative, above max, non-numeric, missing value
+        let rt = MockRuntime::new("2026-01-02T12:00:00Z", 10, Vec::new());
+        for (args, expected_substr) in [
+            (
+                vec!["history", "--weeks", "0"],
+                "invalid value '0' for '--weeks' (expected 1..=520)",
+            ),
+            (
+                vec!["history", "--weeks", "-3"],
+                "invalid value '-3' for '--weeks' (expected 1..=520)",
+            ),
+            (
+                vec!["history", "--weeks", "521"],
+                "invalid value '521' for '--weeks' (expected 1..=520)",
+            ),
+            (
+                vec!["history", "--weeks", "abc"],
+                "invalid value 'abc' for '--weeks' (expected 1..=520)",
+            ),
+            (
+                vec!["history", "--weeks", "--json"],
+                "missing value for '--weeks'",
+            ),
+            (vec!["history", "--weeks="], "missing value for '--weeks'"),
+            (
+                vec!["history", "--years", "0"],
+                "invalid value '0' for '--years' (expected 1..=10)",
+            ),
+            (
+                vec!["history", "--years", "-1"],
+                "invalid value '-1' for '--years' (expected 1..=10)",
+            ),
+            (
+                vec!["history", "--years", "11"],
+                "invalid value '11' for '--years' (expected 1..=10)",
+            ),
+            (
+                vec!["history", "--years", "abc"],
+                "invalid value 'abc' for '--years' (expected 1..=10)",
+            ),
+            (
+                vec!["history", "--years", "--json"],
+                "missing value for '--years'",
+            ),
+            (vec!["history", "--years="], "missing value for '--years'"),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(args.clone(), &rt, &mut out, &mut err);
+            let stderr = String::from_utf8(err).unwrap();
+            assert_eq!(code, 2, "expected exit 2 for {args:?}, stderr: {stderr}");
+            assert!(
+                stderr.contains(expected_substr),
+                "unexpected stderr for {args:?}: {stderr}"
+            );
+        }
+
+        // Pairwise mutual exclusion across all four granularities
+        for args in [
+            vec!["history", "--days", "7", "--weeks", "2"],
+            vec!["history", "--days", "7", "--months", "2"],
+            vec!["history", "--days", "7", "--years", "2"],
+            vec!["history", "--weeks", "2", "--months", "2"],
+            vec!["history", "--weeks", "2", "--years", "2"],
+            vec!["history", "--months", "2", "--years", "2"],
+        ] {
+            let err = parse_args(args.clone()).unwrap_err();
+            assert!(
+                err.contains("cannot be used together"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+
+        // Rejection when combined with --begin, --end, or --top
+        for args in [
+            vec!["history", "--weeks", "2", "--begin", "2026-01-01"],
+            vec!["history", "--weeks", "2", "--end", "2026-01-31"],
+            vec!["history", "--weeks", "2", "--top", "5"],
+            vec!["history", "--years", "2", "--begin", "2026-01-01"],
+            vec!["history", "--years", "2", "--end", "2026-01-31"],
+            vec!["history", "--years", "2", "--top", "5"],
+        ] {
+            let err = parse_args(args.clone()).unwrap_err();
+            assert!(
+                err.contains("cannot be used together"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn history_cli_renders_weekly_and_yearly_tables_and_json() {
+        let dir = temp_dir("cli-history-weeks-years");
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                r#"
+                [general]
+                data_dir = "{}"
+                timezone = "UTC"
+
+                [[interfaces]]
+                name = "eth0"
+                primary = true
+
+                [[interfaces]]
+                name = "wg0"
+                primary = false
+                "#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let store = LedgerStore::new(&data_dir);
+        let lock = store.lock_exclusive().unwrap();
+        let mut flushed = std::collections::BTreeMap::new();
+        for (date, rx, tx) in [
+            (Date::constant(2024, 6, 15), 100, 200),
+            (Date::constant(2025, 12, 30), 300, 400),
+        ] {
+            let mut b = crate::ledger::DayBucket::new(date);
+            b.add_traffic(
+                &EntityKey::Interface("eth0".to_string()),
+                crate::source::TrafficBytes::new(rx, tx),
+            );
+            flushed.insert(date, b);
+        }
+        let mut active = crate::ledger::DayBucket::new(Date::constant(2026, 1, 2));
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            crate::source::TrafficBytes::new(500, 600),
+        );
+        let mut state = crate::ledger::CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-01-02T12:00:00Z".to_string());
+        state.active_day = Some(active);
+        store.commit(&lock, &flushed, &state).unwrap();
+        drop(lock);
+
+        let rt = MockRuntime::new("2026-01-02T12:00:00Z", 10, Vec::new());
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+
+        // Weekly table
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["history", "-c", &cfg_str, "--weeks", "2"],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(stdout.contains("eth0 weekly 2025-W52..2026-W01 (UTC)"));
+        assert!(stdout.contains("week "));
+        assert!(stdout.contains("2026-W01"));
+
+        // Yearly JSON
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["history", "-c", &cfg_str, "--years", "3", "--json"],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(json["granularity"], "yearly");
+        assert_eq!(json["window_start"], "2024");
+        assert_eq!(json["window_end"], "2026");
+        assert_eq!(json["rows"].as_array().unwrap().len(), 3);
+        assert_eq!(json["rows"][0]["period"], "2024");
+        assert_eq!(json["rows"][1]["period"], "2025");
+        assert_eq!(json["rows"][2]["period"], "2026");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -131,6 +131,18 @@ assert_reply_empty "split --days="
 run_complete 4 netledger history --days "=" "7"
 assert_reply_empty "split --days=7"
 
+run_complete 3 netledger history --weeks "="
+assert_reply_empty "split --weeks="
+
+run_complete 4 netledger history --weeks "=" "4"
+assert_reply_empty "split --weeks=4"
+
+run_complete 3 netledger history --years "="
+assert_reply_empty "split --years="
+
+run_complete 4 netledger history --years "=" "2"
+assert_reply_empty "split --years=2"
+
 # 2. Single-word --option=value (when '=' is removed from COMP_WORDBREAKS)
 run_complete 2 netledger status "--config=${tmp}/ho"
 assert_reply_contains "single-word --config=partial" "--config=${tmp}/hosts"
@@ -146,6 +158,12 @@ assert_compopt_filenames "single-word --interface=partial" 0
 
 run_complete 2 netledger history "--days=7"
 assert_reply_empty "single-word --days=7"
+
+run_complete 2 netledger history "--weeks=4"
+assert_reply_empty "single-word --weeks=4"
+
+run_complete 2 netledger history "--years=2"
+assert_reply_empty "single-word --years=2"
 
 # 3. Global option followed by subcommand recognition (split '=' and space-separated)
 run_complete 4 netledger --config "=" "${tmp}/hosts" ""

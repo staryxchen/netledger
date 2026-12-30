@@ -29,7 +29,7 @@ _netledger_complete_opt_value() {
     -i|--interface)
       mapfile -t COMPREPLY < <(compgen -W "$(_netledger_interfaces)" -- "$val")
       ;;
-    --timezone|--days|--months|--begin|--end|--top|--interval|--duration)
+    --timezone|--days|--weeks|--months|--years|--begin|--end|--top|--interval|--duration)
       COMPREPLY=()
       return 0
       ;;
@@ -66,7 +66,7 @@ _netledger() {
   while ((i < COMP_CWORD)); do
     word="${COMP_WORDS[i]}"
     case "$word" in
-      -c|--config|-i|--interface|--timezone|--data-dir|--days|--months|--begin|--end|--top|--interval|--duration|--output)
+      -c|--config|-i|--interface|--timezone|--data-dir|--days|--weeks|--months|--years|--begin|--end|--top|--interval|--duration|--output)
         if [[ "$word" == --* && $((i + 1)) -lt COMP_CWORD && "${COMP_WORDS[i + 1]}" == "=" ]]; then
           ((i += 3))
         else
@@ -142,7 +142,7 @@ _netledger() {
       mapfile -t COMPREPLY < <(compgen -W "-c --config -i --interface --estimate --fail-on-unhealthy --quiet --json -h --help" -- "$cur")
       ;;
     history)
-      mapfile -t COMPREPLY < <(compgen -W "-c --config -i --interface --all --days --months --begin --end --top --by-service --json -h --help" -- "$cur")
+      mapfile -t COMPREPLY < <(compgen -W "-c --config -i --interface --all --days --weeks --months --years --begin --end --top --by-service --json -h --help" -- "$cur")
       ;;
     live)
       mapfile -t COMPREPLY < <(compgen -W "-c --config -i --interface --interval --duration --stream --json -h --help" -- "$cur")
