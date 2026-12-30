@@ -65,11 +65,11 @@ _netledger() {
         status)
           _arguments \
             '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
-            '(-i --interface)'{-i,--interface=}'[Target configured interface]:interface:_netledger_interfaces' \
-            '--all[Show all configured interfaces]' \
-            '--compact[Single-line summary output]' \
-            '--json[Emit JSON output]' \
-            '--check-quota[Exit with quota status code (0/3/4)]' \
+            '(-i --interface --all)'{-i,--interface=}'[Target configured interface]:interface:_netledger_interfaces' \
+            '(-i --interface --check-quota)--all[Show all configured interfaces]' \
+            '(--json)--compact[Single-line summary output]' \
+            '(--compact)--json[Emit JSON output]' \
+            '(--all)--check-quota[Exit with quota status code (0/3/4)]' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
         alert)
@@ -78,23 +78,23 @@ _netledger() {
             '(-i --interface)'{-i,--interface=}'[Target configured interface]:interface:_netledger_interfaces' \
             '--estimate[Evaluate projected end-of-period traffic]' \
             '--fail-on-unhealthy[Exit with code 1 when quota is ok and unhealthy]' \
-            '--quiet[Suppress normal output]' \
-            '--json[Emit JSON output]' \
+            '(--json)--quiet[Suppress normal output]' \
+            '(--quiet)--json[Emit JSON output]' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
         history)
           _arguments \
             '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
-            '(-i --interface)'{-i,--interface=}'[Target configured interface]:interface:_netledger_interfaces' \
-            '--all[Show all configured interfaces]' \
-            '--days=[Show last N days (1..=3650)]:days:' \
-            '--weeks=[Show last N ISO weeks (1..=520)]:weeks:' \
-            '--months=[Show last N months (1..=120)]:months:' \
-            '--years=[Show last N years (1..=10)]:years:' \
-            '--begin=[Start date for history (YYYY-MM-DD)]:date:' \
-            '--end=[End date for history (YYYY-MM-DD)]:date:' \
-            '--top=[Show top N days by total traffic (1..=3650)]:count:' \
-            '--by-service[Show services and unattributed]' \
+            '(-i --interface --all)'{-i,--interface=}'[Target configured interface]:interface:_netledger_interfaces' \
+            '(-i --interface --by-service)--all[Show all configured interfaces]' \
+            '(--weeks --months --years --begin --end --top)--days=[Show last N days (1..=3650)]:days:' \
+            '(--days --months --years --begin --end --top)--weeks=[Show last N ISO weeks (1..=520)]:weeks:' \
+            '(--days --weeks --years --begin --end --top)--months=[Show last N months (1..=120)]:months:' \
+            '(--days --weeks --months --begin --end --top)--years=[Show last N years (1..=10)]:years:' \
+            '(--days --weeks --months --years)--begin=[Start date for history (YYYY-MM-DD)]:date:' \
+            '(--days --weeks --months --years)--end=[End date for history (YYYY-MM-DD)]:date:' \
+            '(--days --weeks --months --years)--top=[Show top N days by total traffic (1..=3650)]:count:' \
+            '(--all)--by-service[Show services and unattributed]' \
             '--json[Emit JSON output]' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
@@ -104,8 +104,8 @@ _netledger() {
             '(-i --interface)'{-i,--interface=}'[Target interface or iface1+iface2 merge]:interface:_netledger_interfaces' \
             '--interval=[Polling interval in seconds (1..=60)]:seconds:' \
             '--duration=[Stop live monitoring after N seconds (1..=86400)]:seconds:' \
-            '--stream[Emit timestamped line-by-line text]' \
-            '--json[Emit newline-delimited JSON output]' \
+            '(--json)--stream[Emit timestamped line-by-line text]' \
+            '(--stream)--json[Emit newline-delimited JSON output]' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
         metrics)
