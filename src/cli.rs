@@ -344,8 +344,10 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   --json                   Emit newline-delimited JSON (NDJSON) output (cannot be combined with --stream)\n\
              \x20   -h, --help               Print this help message\n\
              \n\
-             On an interactive TTY, text output refreshes a single line in place; when piped or with --stream,\n\
-             each sample and status line is prefixed with a local timestamp.\n",
+             On an interactive TTY with a non-empty TERM other than dumb, text output refreshes a single line\n\
+             in place and adapts truncation to the latest terminal width on each sample. When piped, with\n\
+             --stream, or when TERM is unset, empty, or dumb, each sample and status line is prefixed with a\n\
+             local timestamp without ANSI escape sequences.\n",
         ),
         "metrics" => Some(
             "netledger metrics - export read-only Prometheus 0.0.4 text metrics\n\
@@ -4384,6 +4386,22 @@ mod tests {
             frames[3]
         );
         assert!(frames[3].chars().count() <= 119);
+    }
+
+    #[test]
+    fn live_help_documents_term_fallback_and_dynamic_tty_width() {
+        let rt = MockRuntime::new("2026-12-30T12:00:00Z", 100, Vec::new());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(["live", "--help"], &rt, &mut out, &mut err), 0);
+        assert!(err.is_empty());
+
+        let help = String::from_utf8(out).unwrap();
+        assert_eq!(help, subcommand_usage_text("live").unwrap());
+        assert!(help.contains("non-empty TERM other than dumb"));
+        assert!(help.contains("latest terminal width on each sample"));
+        assert!(help.contains("when TERM is unset, empty, or dumb"));
+        assert!(help.contains("without ANSI escape sequences"));
     }
 
     #[test]
