@@ -37,6 +37,39 @@ function __netledger_needs_command
   not __netledger_subcommand >/dev/null
 end
 
+function __netledger_has_opt
+  set -l tokens (commandline -opc)
+  set -l count (count $tokens)
+  set -l i 2
+  while test $i -le $count
+    set -l tok $tokens[$i]
+    set -l matched ""
+    switch $tok
+      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --output
+        # Ignore a trailing value-taking option whose argument is currently being completed
+        # so its own -x/-a rule stays active for space-separated value completion.
+        if test $i -lt $count
+          set matched $tok
+        end
+        set i (math $i + 2)
+      case '--'
+        break
+      case '--*=*'
+        set matched (string replace -r '=.*$' '' -- $tok)
+        set i (math $i + 1)
+      case '-*'
+        set matched $tok
+        set i (math $i + 1)
+      case '*'
+        set i (math $i + 1)
+    end
+    if test -n "$matched"; and contains -- $matched $argv
+      return 0
+    end
+  end
+  return 1
+end
+
 function __netledger_help_needs_topic
   set -l tokens (commandline -opc)
   set -l count (count $tokens)
@@ -107,11 +140,11 @@ complete -c netledger -n '__netledger_using_command collect' -s h -l help -d 'Pr
 
 # status
 complete -c netledger -n '__netledger_using_command status' -s c -l config -r -F -d 'Path to config file'
-complete -c netledger -n '__netledger_using_command status' -s i -l interface -x -a '(__netledger_interfaces)' -d 'Target configured interface'
-complete -c netledger -n '__netledger_using_command status' -l all -d 'Show all configured interfaces'
-complete -c netledger -n '__netledger_using_command status' -l compact -d 'Single-line summary output'
-complete -c netledger -n '__netledger_using_command status' -l json -d 'Emit JSON output'
-complete -c netledger -n '__netledger_using_command status' -l check-quota -d 'Exit with quota status code (0/3/4)'
+complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt -i --interface --all' -s i -l interface -x -a '(__netledger_interfaces)' -d 'Target configured interface'
+complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --all -i --interface --check-quota' -l all -d 'Show all configured interfaces'
+complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --compact --json' -l compact -d 'Single-line summary output'
+complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --json --compact' -l json -d 'Emit JSON output'
+complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --check-quota --all' -l check-quota -d 'Exit with quota status code (0/3/4)'
 complete -c netledger -n '__netledger_using_command status' -s h -l help -d 'Print help message'
 
 # alert
@@ -119,22 +152,22 @@ complete -c netledger -n '__netledger_using_command alert' -s c -l config -r -F 
 complete -c netledger -n '__netledger_using_command alert' -s i -l interface -x -a '(__netledger_interfaces)' -d 'Target configured interface'
 complete -c netledger -n '__netledger_using_command alert' -l estimate -d 'Evaluate projected end-of-period traffic'
 complete -c netledger -n '__netledger_using_command alert' -l fail-on-unhealthy -d 'Exit with code 1 when quota is ok and unhealthy'
-complete -c netledger -n '__netledger_using_command alert' -l quiet -d 'Suppress normal output'
-complete -c netledger -n '__netledger_using_command alert' -l json -d 'Emit JSON output'
+complete -c netledger -n '__netledger_using_command alert; and not __netledger_has_opt --quiet --json' -l quiet -d 'Suppress normal output'
+complete -c netledger -n '__netledger_using_command alert; and not __netledger_has_opt --json --quiet' -l json -d 'Emit JSON output'
 complete -c netledger -n '__netledger_using_command alert' -s h -l help -d 'Print help message'
 
 # history
 complete -c netledger -n '__netledger_using_command history' -s c -l config -r -F -d 'Path to config file'
-complete -c netledger -n '__netledger_using_command history' -s i -l interface -x -a '(__netledger_interfaces)' -d 'Target configured interface'
-complete -c netledger -n '__netledger_using_command history' -l all -d 'Show all configured interfaces'
-complete -c netledger -n '__netledger_using_command history' -l days -x -d 'Show last N days (1..=3650)'
-complete -c netledger -n '__netledger_using_command history' -l weeks -x -d 'Show last N ISO weeks (1..=520)'
-complete -c netledger -n '__netledger_using_command history' -l months -x -d 'Show last N months (1..=120)'
-complete -c netledger -n '__netledger_using_command history' -l years -x -d 'Show last N years (1..=10)'
-complete -c netledger -n '__netledger_using_command history' -l begin -x -d 'Start date for history (YYYY-MM-DD)'
-complete -c netledger -n '__netledger_using_command history' -l end -x -d 'End date for history (YYYY-MM-DD)'
-complete -c netledger -n '__netledger_using_command history' -l top -x -d 'Show top N days by total traffic (1..=3650)'
-complete -c netledger -n '__netledger_using_command history' -l by-service -d 'Show services and unattributed'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt -i --interface --all' -s i -l interface -x -a '(__netledger_interfaces)' -d 'Target configured interface'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --all -i --interface --by-service' -l all -d 'Show all configured interfaces'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --days --weeks --months --years --begin --end --top' -l days -x -d 'Show last N days (1..=3650)'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --days --weeks --months --years --begin --end --top' -l weeks -x -d 'Show last N ISO weeks (1..=520)'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --days --weeks --months --years --begin --end --top' -l months -x -d 'Show last N months (1..=120)'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --days --weeks --months --years --begin --end --top' -l years -x -d 'Show last N years (1..=10)'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --begin --days --weeks --months --years' -l begin -x -d 'Start date for history (YYYY-MM-DD)'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --end --days --weeks --months --years' -l end -x -d 'End date for history (YYYY-MM-DD)'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --top --days --weeks --months --years' -l top -x -d 'Show top N days by total traffic (1..=3650)'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --by-service --all' -l by-service -d 'Show services and unattributed'
 complete -c netledger -n '__netledger_using_command history' -l json -d 'Emit JSON output'
 complete -c netledger -n '__netledger_using_command history' -s h -l help -d 'Print help message'
 
@@ -143,8 +176,8 @@ complete -c netledger -n '__netledger_using_command live' -s c -l config -r -F -
 complete -c netledger -n '__netledger_using_command live' -s i -l interface -x -a '(__netledger_interfaces)' -d 'Target interface or iface1+iface2 merge'
 complete -c netledger -n '__netledger_using_command live' -l interval -x -d 'Polling interval in seconds (1..=60)'
 complete -c netledger -n '__netledger_using_command live' -l duration -x -d 'Stop live monitoring after N seconds (1..=86400)'
-complete -c netledger -n '__netledger_using_command live' -l stream -d 'Emit timestamped line-by-line text'
-complete -c netledger -n '__netledger_using_command live' -l json -d 'Emit newline-delimited JSON output'
+complete -c netledger -n '__netledger_using_command live; and not __netledger_has_opt --stream --json' -l stream -d 'Emit timestamped line-by-line text'
+complete -c netledger -n '__netledger_using_command live; and not __netledger_has_opt --json --stream' -l json -d 'Emit newline-delimited JSON output'
 complete -c netledger -n '__netledger_using_command live' -s h -l help -d 'Print help message'
 
 # metrics
