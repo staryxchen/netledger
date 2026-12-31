@@ -185,6 +185,15 @@ Print help for
 .RI [ OPTIONS ]
 .PP
 Show daily, weekly, monthly, or yearly traffic history from persisted ledger data.
+In table mode, prints
+.B (no samples yet)
+when no samples have been recorded,
+.B (no data)
+when samples exist but the requested window has no traffic, and appends
+.B note: interface '<name>' is currently missing
+at the end of a section when the target interface (or any interface in a
+.B +
+merged query) is currently missing.
 .TP
 .BR \-c ", " \-\-config " " \fIPATH\fR
 Path to configuration file (default:
@@ -295,7 +304,14 @@ and cannot be combined with
 or non-primary interfaces.
 .TP
 .B \-\-json
-Emit structured JSON output.
+Emit structured JSON output (schema_version 1), including
+.B updated_at
+(null when no samples exist) and
+.B missing
+(per-interface inside
+.B interfaces
+with
+.BR \-\-all ).
 .TP
 .BR \-h ", " \-\-help
 Print help for

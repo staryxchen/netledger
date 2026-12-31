@@ -571,6 +571,8 @@ fn format_updated_label(
 struct HistorySection<'a> {
     interface: &'a str,
     timezone: &'a str,
+    updated_at: Option<&'a str>,
+    missing: bool,
     granularity: HistoryGranularity,
     window_start: Option<&'a str>,
     window_end: Option<&'a str>,
@@ -659,7 +661,18 @@ impl HistorySection<'_> {
             let _ = writeln!(out, "{}", format_health_line(health));
         }
         if self.rows.is_empty() {
-            let _ = writeln!(out, "(no data)");
+            if self.updated_at.is_none() {
+                let _ = writeln!(out, "(no samples yet)");
+            } else {
+                let _ = writeln!(out, "(no data)");
+            }
+            if self.missing {
+                let _ = writeln!(
+                    out,
+                    "note: interface '{}' is currently missing",
+                    self.interface
+                );
+            }
             return;
         }
         let mut rendered_rows = Vec::with_capacity(self.rows.len());
@@ -728,6 +741,13 @@ impl HistorySection<'_> {
             "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
             "total", total_rx, total_tx, total_all
         );
+        if self.missing {
+            let _ = writeln!(
+                out,
+                "note: interface '{}' is currently missing",
+                self.interface
+            );
+        }
     }
 
     fn label_width(&self, header_col: &str) -> usize {
@@ -752,6 +772,8 @@ impl HistoryReport {
         HistorySection {
             interface: &self.interface,
             timezone: &self.timezone,
+            updated_at: self.updated_at.as_deref(),
+            missing: self.missing,
             granularity: self.granularity,
             window_start: self.window_start.as_deref(),
             window_end: self.window_end.as_deref(),
@@ -780,6 +802,8 @@ impl AllHistoryReport {
         HistorySection {
             interface: &entry.interface,
             timezone: &self.timezone,
+            updated_at: self.updated_at.as_deref(),
+            missing: entry.missing,
             granularity: self.granularity,
             window_start: self.window_start.as_deref(),
             window_end: self.window_end.as_deref(),
@@ -1021,5 +1045,178 @@ mod tests {
         };
         assert_eq!(format_health_line(&blank), "collect: off");
         assert_eq!(format_compact_health(&blank), "bpf=off");
+    }
+
+    #[test]
+    fn renders_history_no_samples_empty_window_and_missing_notes() {
+        let zero = ByteCount {
+            rx_bytes: 0,
+            tx_bytes: 0,
+            total_bytes: 0,
+        };
+        let sample_row = HistoryRow {
+            period: "2026-12-04".to_string(),
+            rx_bytes: 1_024,
+            tx_bytes: 2_048,
+            total_bytes: 3_072,
+            services: None,
+            unattributed: None,
+        };
+
+        // 1. No samples yet (updated_at == None, rows empty).
+        let no_samples = HistoryReport {
+            schema_version: 1,
+            interface: "eth0".to_string(),
+            timezone: "UTC".to_string(),
+            updated_at: None,
+            missing: false,
+            granularity: HistoryGranularity::Daily,
+            limit: 7,
+            window_start: Some("2026-11-28".to_string()),
+            window_end: Some("2026-12-04".to_string()),
+            total: zero.clone(),
+            begin: None,
+            end: None,
+            top: None,
+            rows: Vec::new(),
+            stale: false,
+            stale_age_seconds: None,
+            collect_health: None,
+        };
+        let no_samples_table = no_samples.render_table();
+        assert!(no_samples_table.contains("(no samples yet)\n"));
+        assert!(!no_samples_table.contains("(no data)"));
+        assert!(!no_samples_table.contains("is currently missing"));
+        let no_samples_json: serde_json::Value =
+            serde_json::from_str(&no_samples.render_json()).unwrap();
+        assert!(no_samples_json["updated_at"].is_null());
+        assert_eq!(no_samples_json["missing"], false);
+
+        // 2. Sampled ledger with empty window (updated_at == Some, rows empty).
+        let empty_window = HistoryReport {
+            updated_at: Some("2026-12-04T12:00:00Z".to_string()),
+            ..no_samples.clone()
+        };
+        let empty_window_table = empty_window.render_table();
+        assert!(empty_window_table.contains("(no data)\n"));
+        assert!(!empty_window_table.contains("(no samples yet)"));
+        assert!(!empty_window_table.contains("is currently missing"));
+        let empty_window_json: serde_json::Value =
+            serde_json::from_str(&empty_window.render_json()).unwrap();
+        assert_eq!(empty_window_json["updated_at"], "2026-12-04T12:00:00Z");
+        assert_eq!(empty_window_json["missing"], false);
+
+        // 3. Missing interface with no rows.
+        let missing_empty = HistoryReport {
+            interface: "wg0".to_string(),
+            updated_at: Some("2026-12-04T12:00:00Z".to_string()),
+            missing: true,
+            ..no_samples.clone()
+        };
+        let missing_empty_table = missing_empty.render_table();
+        assert!(
+            missing_empty_table
+                .ends_with("(no data)\nnote: interface 'wg0' is currently missing\n")
+        );
+        let missing_empty_json: serde_json::Value =
+            serde_json::from_str(&missing_empty.render_json()).unwrap();
+        assert_eq!(missing_empty_json["missing"], true);
+
+        // 4. Missing merged interface with rows.
+        let missing_merged = HistoryReport {
+            interface: "eth0+wg0".to_string(),
+            updated_at: Some("2026-12-04T12:00:00Z".to_string()),
+            missing: true,
+            total: ByteCount {
+                rx_bytes: 1_024,
+                tx_bytes: 2_048,
+                total_bytes: 3_072,
+            },
+            rows: vec![sample_row.clone()],
+            ..no_samples.clone()
+        };
+        let missing_merged_table = missing_merged.render_table();
+        assert!(missing_merged_table.contains("\ntotal "));
+        assert!(
+            missing_merged_table.ends_with("note: interface 'eth0+wg0' is currently missing\n")
+        );
+
+        // 5. AllHistoryReport: no samples yet vs mixed present/missing entries.
+        let all_no_samples = AllHistoryReport {
+            schema_version: 1,
+            timezone: "UTC".to_string(),
+            updated_at: None,
+            granularity: HistoryGranularity::Daily,
+            window_start: Some("2026-11-28".to_string()),
+            window_end: Some("2026-12-04".to_string()),
+            begin: None,
+            end: None,
+            top: None,
+            stale: false,
+            stale_age_seconds: None,
+            interfaces: vec![
+                AllHistoryEntry {
+                    interface: "eth0".to_string(),
+                    primary: true,
+                    missing: false,
+                    limit: 7,
+                    total: zero.clone(),
+                    rows: Vec::new(),
+                },
+                AllHistoryEntry {
+                    interface: "wg0".to_string(),
+                    primary: false,
+                    missing: false,
+                    limit: 7,
+                    total: zero.clone(),
+                    rows: Vec::new(),
+                },
+            ],
+        };
+        let all_no_samples_table = all_no_samples.render_table();
+        assert_eq!(all_no_samples_table.matches("(no samples yet)").count(), 2);
+        assert!(!all_no_samples_table.contains("(no data)"));
+        let all_no_samples_json: serde_json::Value =
+            serde_json::from_str(&all_no_samples.render_json()).unwrap();
+        assert!(all_no_samples_json["updated_at"].is_null());
+        assert_eq!(all_no_samples_json["interfaces"][0]["missing"], false);
+        assert_eq!(all_no_samples_json["interfaces"][1]["missing"], false);
+
+        let all_missing = AllHistoryReport {
+            updated_at: Some("2026-12-04T12:00:00Z".to_string()),
+            interfaces: vec![
+                AllHistoryEntry {
+                    interface: "eth0".to_string(),
+                    primary: true,
+                    missing: false,
+                    limit: 7,
+                    total: ByteCount {
+                        rx_bytes: 1_024,
+                        tx_bytes: 2_048,
+                        total_bytes: 3_072,
+                    },
+                    rows: vec![sample_row],
+                },
+                AllHistoryEntry {
+                    interface: "wg0".to_string(),
+                    primary: false,
+                    missing: true,
+                    limit: 7,
+                    total: zero,
+                    rows: Vec::new(),
+                },
+            ],
+            ..all_no_samples
+        };
+        let all_missing_table = all_missing.render_table();
+        assert!(!all_missing_table.contains("note: interface 'eth0' is currently missing"));
+        assert!(
+            all_missing_table.ends_with("(no data)\nnote: interface 'wg0' is currently missing\n")
+        );
+        let all_missing_json: serde_json::Value =
+            serde_json::from_str(&all_missing.render_json()).unwrap();
+        assert_eq!(all_missing_json["updated_at"], "2026-12-04T12:00:00Z");
+        assert_eq!(all_missing_json["interfaces"][0]["missing"], false);
+        assert_eq!(all_missing_json["interfaces"][1]["missing"], true);
     }
 }
