@@ -24,13 +24,17 @@
 
 ## 输出示例
 
-服务统计打开，并且查看的是主网卡时，`netledger status` 先打印今日和本月，再打印每个 unit 和 `unattributed`。下面这组数字的观测时刻是 `Asia/Shanghai` 的 2026-12-04 15:45:00。屏幕上的时间只写到分钟。`estimated` 按当天或当月已经过的秒数，把当前累计流量线性推算到期末。
+服务统计打开，并且查看的是主网卡时，`netledger status` 存在对应历史统计数据时，先按顺序打印起始日期（`since:`）、昨日（`yesterday:`）、今日（`today:`）、上一周期、当前周期和累计总量（`all-time:`），无历史数据时自动省略相应行，再打印每个 unit 和 `unattributed`。下面这组数字的观测时刻是 `Asia/Shanghai` 的 2026-12-04 15:45:00。屏幕上的时间只写到分钟。`estimated` 按当天或当前周期已经过的秒数，把当前累计流量线性推算到期末，`yesterday:`、上一周期和 `all-time:` 行的 `estimated` 列固定显示 `--`。
 
 ```text
 eth0 (Asia/Shanghai, updated 2026-12-04 15:45)
-                    rx /          tx /       total /   estimated
-  today:      6.10 GiB /   12.32 GiB /   18.42 GiB /   28.07 GiB
-  2026-12:   24.50 GiB /   49.65 GiB /   74.15 GiB /  628.69 GiB
+  since: 2026-11-01
+                      rx /          tx /       total /   estimated
+  yesterday:    5.20 GiB /   10.40 GiB /   15.60 GiB /          --
+  today:        6.10 GiB /   12.32 GiB /   18.42 GiB /   28.07 GiB
+  2026-11:    180.00 GiB /  320.00 GiB /  500.00 GiB /          --
+  2026-12:     24.50 GiB /   49.65 GiB /   74.15 GiB /  628.69 GiB
+  all-time:   204.50 GiB /  369.65 GiB /  574.15 GiB /          --
 
 services (primary eth0):
                                  rx /          tx /       total
