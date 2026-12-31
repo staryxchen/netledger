@@ -10,9 +10,10 @@ use serde::Serialize;
 
 use crate::cgroup::{self, CGROUP_MOUNT, CgroupTree};
 use crate::collect::{self, CgroupLayout, FsCgroupTree};
-use crate::config::{Config, ConfigError, DEFAULT_DATA_DIR};
+use crate::config::{Config, ConfigError, DEFAULT_CONFIG_PATH, DEFAULT_DATA_DIR};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
+const DEFAULT_BINARY_PATH: &str = "/usr/local/bin/netledger";
 
 const AT_FDCWD: std::ffi::c_int = -100;
 const AT_EACCESS: std::ffi::c_int = 0x200;
@@ -122,6 +123,12 @@ pub trait EnvProbe {
     fn effective_uid(&self) -> Option<u32> {
         None
     }
+
+    /// Path to the current `netledger` executable used when formatting root re-verify commands.
+    /// Defaults to `None` for minimal test probes (which falls back to `/usr/local/bin/netledger`).
+    fn current_exe(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 #[derive(Debug, Default)]
@@ -169,6 +176,10 @@ impl EnvProbe for LinuxEnvProbe {
     fn effective_uid(&self) -> Option<u32> {
         // SAFETY: `geteuid` has no preconditions and always succeeds on Linux.
         Some(unsafe { geteuid() })
+    }
+
+    fn current_exe(&self) -> Option<PathBuf> {
+        std::env::current_exe().ok()
     }
 }
 
@@ -619,6 +630,42 @@ pub(crate) fn format_relative_data_dir_warning(data_dir: &Path) -> String {
     }
 }
 
+fn is_shell_safe_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '/' | ':' | '@' | '+' | ',' | '-')
+}
+
+pub(crate) fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty() && arg.chars().all(is_shell_safe_char) {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+pub(crate) fn format_check_config_cmd(bin: &str, config_path: &Path) -> String {
+    let quoted_bin = shell_quote(bin);
+    if config_path == Path::new(DEFAULT_CONFIG_PATH) {
+        format!("{quoted_bin} check-config")
+    } else {
+        let path_str = config_path.display().to_string();
+        format!("{quoted_bin} check-config -c {}", shell_quote(&path_str))
+    }
+}
+
+pub(crate) fn format_root_reverify_cmd(bin: &Path, config_path: &Path) -> String {
+    let bin_str = bin.display().to_string();
+    let check_cmd = format_check_config_cmd(&bin_str, config_path);
+    format!("su -s /bin/sh netledger -c {}", shell_quote(&check_cmd))
+}
+
+pub(crate) fn format_install_data_dir_cmd(data_dir: &Path) -> String {
+    let dir_str = data_dir.display().to_string();
+    format!(
+        "install -d -o netledger -g netledger -m 0755 {}",
+        shell_quote(&dir_str)
+    )
+}
+
 pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
     let config_path = path.display().to_string();
     let cfg = match Config::load(path) {
@@ -672,19 +719,26 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
     }
 
     if probe.effective_uid() == Some(0) {
-        warnings.push(
-            "running as root (euid=0); data_dir write permissions were checked as root, not as netledger.service's User=netledger; re-verify with: su -s /bin/sh netledger -c '/usr/local/bin/netledger check-config'"
-                .to_string(),
-        );
+        let exe = probe
+            .current_exe()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_BINARY_PATH));
+        let reverify_cmd = format_root_reverify_cmd(&exe, path);
+        warnings.push(format!(
+            "running as root (euid=0); data_dir write permissions were checked as root, not as netledger.service's User=netledger; re-verify with: {reverify_cmd}"
+        ));
     }
 
     match probe.check_data_dir(&cfg.general.data_dir) {
         DataDirStatus::Writable => {}
-        DataDirStatus::Creatable { parent } => warnings.push(format!(
-            "data_dir '{}' does not exist yet (nearest existing parent: '{}')",
-            cfg.general.data_dir.display(),
-            parent.display()
-        )),
+        DataDirStatus::Creatable { parent } => {
+            let install_cmd = format_install_data_dir_cmd(&cfg.general.data_dir);
+            warnings.push(format!(
+                "data_dir '{}' does not exist yet (nearest existing parent: '{}'); create it with: {install_cmd}",
+                cfg.general.data_dir.display(),
+                parent.display()
+            ));
+        }
         DataDirStatus::NotADirectory => errors.push(format!(
             "data_dir '{}' exists but is not a directory",
             cfg.general.data_dir.display()
@@ -1175,6 +1229,18 @@ mod tests {
         let text = report.render_text();
         assert!(text.contains("status: OK (with warnings)"));
         assert!(text.contains("not found under /sys/class/net"));
+        assert!(
+            text.contains("install -d -o netledger -g netledger -m 0755 /var/lib/netledger"),
+            "{text}"
+        );
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        let json_warnings = json["warnings"].as_array().unwrap();
+        assert!(json_warnings.iter().any(|w| {
+            w.as_str().is_some_and(|s| {
+                s.contains("install -d -o netledger -g netledger -m 0755 /var/lib/netledger")
+            })
+        }));
     }
 
     #[test]
@@ -2187,12 +2253,160 @@ eth1\t00000000\t0100A8C0\t0003\t0\t0\t10
         let warn = &report.warnings[0];
         assert!(warn.contains("root"), "{warn}");
         assert!(warn.contains("User=netledger"), "{warn}");
-        assert!(
-            warn.contains("su -s /bin/sh netledger -c '/usr/local/bin/netledger check-config'"),
-            "{warn}"
+        let expected_cmd = format!(
+            "su -s /bin/sh netledger -c '/usr/local/bin/netledger check-config -c {}'",
+            path.display()
         );
+        assert!(warn.contains(&expected_cmd), "{warn}");
         let text = report.render_text();
         assert!(text.contains("status: OK (with warnings)\n"), "{text}");
+    }
+
+    #[test]
+    fn formats_shell_quoted_check_config_root_reverify_and_install_cmds() {
+        assert_eq!(shell_quote("/var/lib/netledger"), "/var/lib/netledger");
+        assert_eq!(shell_quote(""), "''");
+        assert_eq!(
+            shell_quote("/tmp/my dir/config.toml"),
+            "'/tmp/my dir/config.toml'"
+        );
+        assert_eq!(
+            shell_quote("/tmp/it's/config.toml"),
+            "'/tmp/it'\\''s/config.toml'"
+        );
+
+        assert_eq!(
+            format_check_config_cmd("netledger", Path::new(DEFAULT_CONFIG_PATH)),
+            "netledger check-config"
+        );
+        assert_eq!(
+            format_check_config_cmd("netledger", Path::new("/custom/config.toml")),
+            "netledger check-config -c /custom/config.toml"
+        );
+        assert_eq!(
+            format_check_config_cmd("netledger", Path::new("/custom dir/my config.toml")),
+            "netledger check-config -c '/custom dir/my config.toml'"
+        );
+
+        assert_eq!(
+            format_root_reverify_cmd(
+                Path::new("/usr/local/bin/netledger"),
+                Path::new(DEFAULT_CONFIG_PATH)
+            ),
+            "su -s /bin/sh netledger -c '/usr/local/bin/netledger check-config'"
+        );
+        assert_eq!(
+            format_root_reverify_cmd(
+                Path::new("/opt/bin/netledger"),
+                Path::new("/custom/config.toml")
+            ),
+            "su -s /bin/sh netledger -c '/opt/bin/netledger check-config -c /custom/config.toml'"
+        );
+        assert_eq!(
+            format_root_reverify_cmd(
+                Path::new("/opt/my bin/netledger"),
+                Path::new("/custom dir/config.toml")
+            ),
+            "su -s /bin/sh netledger -c ''\\''/opt/my bin/netledger'\\'' check-config -c '\\''/custom dir/config.toml'\\'''"
+        );
+
+        assert_eq!(
+            format_install_data_dir_cmd(Path::new("/var/lib/netledger")),
+            "install -d -o netledger -g netledger -m 0755 /var/lib/netledger"
+        );
+        assert_eq!(
+            format_install_data_dir_cmd(Path::new("/var/lib/net ledger")),
+            "install -d -o netledger -g netledger -m 0755 '/var/lib/net ledger'"
+        );
+    }
+
+    #[test]
+    fn warns_as_root_with_custom_exe_quoted_paths_and_creatable_data_dir() {
+        struct RootExeMockProbe {
+            exe: PathBuf,
+            data_dir_status: DataDirStatus,
+        }
+
+        impl EnvProbe for RootExeMockProbe {
+            fn proc_net_dev_readable(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn interface_exists(&self, name: &str) -> bool {
+                name == "eth0"
+            }
+            fn check_data_dir(&self, _path: &Path) -> DataDirStatus {
+                self.data_dir_status.clone()
+            }
+            fn effective_uid(&self) -> Option<u32> {
+                Some(0)
+            }
+            fn current_exe(&self) -> Option<PathBuf> {
+                Some(self.exe.clone())
+            }
+        }
+
+        let dir = temp_dir("root-quoted").join("dir with spaces");
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("my config.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger/sub dir"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        )
+        .unwrap();
+
+        let exe = PathBuf::from("/opt/netledger bin/netledger");
+        let probe = RootExeMockProbe {
+            exe: exe.clone(),
+            data_dir_status: DataDirStatus::Creatable {
+                parent: PathBuf::from("/var/lib"),
+            },
+        };
+        let report = run_check(&cfg_path, &probe);
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+
+        assert!(report.ok);
+        assert!(report.errors.is_empty());
+        assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
+
+        let expected_reverify = format_root_reverify_cmd(&exe, &cfg_path);
+        assert!(
+            report.warnings[0].contains(&expected_reverify),
+            "{}",
+            report.warnings[0]
+        );
+        let expected_install =
+            "install -d -o netledger -g netledger -m 0755 '/var/lib/netledger/sub dir'";
+        assert!(
+            report.warnings[1].contains("does not exist yet (nearest existing parent: '/var/lib')"),
+            "{}",
+            report.warnings[1]
+        );
+        assert!(
+            report.warnings[1].contains(expected_install),
+            "{}",
+            report.warnings[1]
+        );
+
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        let warnings = json["warnings"].as_array().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains(&expected_reverify)))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains(expected_install)))
+        );
     }
 
     #[test]
