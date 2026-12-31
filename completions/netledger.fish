@@ -142,8 +142,10 @@ complete -c netledger -n '__netledger_using_command collect' -s h -l help -d 'Pr
 complete -c netledger -n '__netledger_using_command status' -s c -l config -r -F -d 'Path to config file'
 complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt -i --interface --all' -s i -l interface -x -a '(__netledger_interfaces)' -d 'Target configured interface'
 complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --all -i --interface --check-quota' -l all -d 'Show all configured interfaces'
-complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --compact --json' -l compact -d 'Single-line summary output'
-complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --json --compact' -l json -d 'Emit JSON output'
+complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --compact --oneline --csv --json' -l compact -d 'Single-line human-readable summary output'
+complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --oneline --compact --csv --json' -l oneline -d 'Semicolon-delimited raw-byte single-line output'
+complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --csv --compact --oneline --json' -l csv -d 'Emit RFC-4180 CSV output with header'
+complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --json --compact --oneline --csv' -l json -d 'Emit JSON output'
 complete -c netledger -n '__netledger_using_command status; and not __netledger_has_opt --check-quota --all' -l check-quota -d 'Exit with quota status code (0/3/4)'
 complete -c netledger -n '__netledger_using_command status' -s h -l help -d 'Print help message'
 
@@ -168,7 +170,8 @@ complete -c netledger -n '__netledger_using_command history; and not __netledger
 complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --end --days --weeks --months --years' -l end -x -d 'End date for daily history (YYYY-MM-DD)'
 complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --top --days --weeks --months --years' -l top -x -d 'Show top N days by total traffic (1..=3650)'
 complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --by-service --all' -l by-service -d 'Show services and unattributed'
-complete -c netledger -n '__netledger_using_command history' -l json -d 'Emit JSON output'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --csv --json' -l csv -d 'Emit RFC-4180 CSV output with header'
+complete -c netledger -n '__netledger_using_command history; and not __netledger_has_opt --json --csv' -l json -d 'Emit JSON output'
 complete -c netledger -n '__netledger_using_command history' -s h -l help -d 'Print help message'
 
 # live

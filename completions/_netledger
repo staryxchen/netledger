@@ -67,8 +67,10 @@ _netledger() {
             '(-c --config)'{-c,--config=}'[Path to config file]:config file:_files' \
             '(-i --interface --all)'{-i,--interface=}'[Target configured interface]:interface:_netledger_interfaces' \
             '(-i --interface --check-quota)--all[Show all configured interfaces]' \
-            '(--json)--compact[Single-line summary output]' \
-            '(--compact)--json[Emit JSON output]' \
+            '(--oneline --csv --json)--compact[Single-line human-readable summary output]' \
+            '(--compact --csv --json)--oneline[Semicolon-delimited raw-byte single-line output]' \
+            '(--compact --oneline --json)--csv[Emit RFC-4180 CSV output with header]' \
+            '(--compact --oneline --csv)--json[Emit JSON output]' \
             '(--all)--check-quota[Exit with quota status code (0/3/4)]' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
@@ -95,7 +97,8 @@ _netledger() {
             '(--days --weeks --months --years)--end=[End date for daily history (YYYY-MM-DD)]:date:' \
             '(--days --weeks --months --years)--top=[Show top N days by total traffic (1..=3650)]:count:' \
             '(--all)--by-service[Show services and unattributed]' \
-            '--json[Emit JSON output]' \
+            '(--json)--csv[Emit RFC-4180 CSV output with header]' \
+            '(--csv)--json[Emit JSON output]' \
             '(-h --help)'{-h,--help}'[Print help message]'
           ;;
         live)

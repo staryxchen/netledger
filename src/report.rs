@@ -4573,4 +4573,277 @@ units = ["app.service"]
         let _ = fs::remove_dir_all(&future_only_dir);
         let _ = fs::remove_dir_all(&empty_dir);
     }
+
+    #[test]
+    fn renders_status_oneline_and_csv_for_single_all_empty_and_escaped_fields() {
+        let dir = temp_dir("status-oneline-csv");
+        let cfg = test_config(&dir, "Asia/Shanghai");
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let d1 = Date::constant(2026, 12, 1);
+        let d4 = Date::constant(2026, 12, 4);
+        let mut b1 = DayBucket::new(d1);
+        b1.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1000, 2000),
+        );
+        let mut b4 = DayBucket::new(d4);
+        b4.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(500, 1500),
+        );
+        b4.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(10, 20),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 2;
+        state.updated_at = Some("2026-12-04T04:00:00Z".to_string());
+        state.active_day = Some(b4);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 1,
+                boot_time_ns: 100,
+                wall_time: "2026-12-04T04:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        state.cursors.interfaces.insert(
+            "wg0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 2,
+                boot_time_ns: 100,
+                wall_time: "2026-12-04T04:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: true,
+            },
+        );
+        store
+            .commit(&lock, &BTreeMap::from([(d1, b1)]), &state)
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T04:00:00Z".parse().unwrap();
+        let report = build_status(&cfg, None, now, &store).unwrap();
+
+        let oneline = report.render_oneline();
+        assert!(oneline.ends_with('\n'));
+        let lines: Vec<&str> = oneline.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let cols: Vec<&str> = lines[0].split(';').collect();
+        assert_eq!(cols.len(), 15, "{oneline}");
+        assert_eq!(cols[0], "1");
+        assert_eq!(cols[1], "eth0");
+        assert_eq!(cols[2], "2026-12-04");
+        assert_eq!(cols[3], "500");
+        assert_eq!(cols[4], "1500");
+        assert_eq!(cols[5], "2000");
+        assert_eq!(cols[6], "4000");
+        assert_eq!(cols[7], "2026-12");
+        assert_eq!(cols[8], "1500");
+        assert_eq!(cols[9], "3500");
+        assert_eq!(cols[10], "5000");
+        assert_eq!(cols[11], "1429"); // 5000 / 3.5 = 1428.571... -> 1429
+        assert_eq!(cols[12], report.month.estimated_bytes.unwrap().to_string());
+        assert_eq!(cols[13], "0");
+        assert_eq!(cols[14], "0");
+
+        let csv = report.render_csv();
+        let csv_lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(csv_lines.len(), 2);
+        assert_eq!(
+            csv_lines[0],
+            "interface,timezone,updated_at,missing,stale,today_date,today_rx_bytes,today_tx_bytes,today_total_bytes,today_estimated_bytes,month_period,month_rx_bytes,month_tx_bytes,month_total_bytes,month_daily_avg_bytes,month_estimated_bytes"
+        );
+        let csv_cols: Vec<&str> = csv_lines[1].split(',').collect();
+        assert_eq!(csv_cols.len(), 16, "{csv}");
+        assert_eq!(csv_cols[0], "eth0");
+        assert_eq!(csv_cols[1], "Asia/Shanghai");
+        assert_eq!(csv_cols[2], "2026-12-04T04:00:00Z");
+        assert_eq!(csv_cols[3], "0");
+        assert_eq!(csv_cols[4], "0");
+        assert_eq!(csv_cols[5], "2026-12-04");
+        assert_eq!(csv_cols[9], "4000");
+        assert_eq!(csv_cols[14], "1429");
+
+        // AllStatusReport emits two oneline rows and a single CSV header + two rows in config order.
+        let stale_now: Timestamp = "2026-12-04T05:00:00Z".parse().unwrap();
+        let all = build_all_status(&cfg, stale_now, &store).unwrap();
+        let all_oneline = all.render_oneline();
+        let all_oneline_lines: Vec<&str> = all_oneline.lines().collect();
+        assert_eq!(all_oneline_lines.len(), 2);
+        assert_eq!(all_oneline_lines[0].split(';').count(), 15);
+        assert_eq!(all_oneline_lines[1].split(';').count(), 15);
+        assert!(all_oneline_lines[0].starts_with("1;eth0;"));
+        assert!(all_oneline_lines[0].ends_with(";0;1"));
+        assert!(all_oneline_lines[1].starts_with("1;wg0;"));
+        assert!(all_oneline_lines[1].ends_with(";1;1"));
+
+        let all_csv = all.render_csv();
+        let all_csv_lines: Vec<&str> = all_csv.lines().collect();
+        assert_eq!(all_csv_lines.len(), 3);
+        assert_eq!(all_csv_lines[0], csv_lines[0]);
+        assert!(all_csv_lines[1].starts_with("eth0,Asia/Shanghai,2026-12-04T04:00:00Z,0,1,"));
+        assert!(all_csv_lines[2].starts_with("wg0,Asia/Shanghai,2026-12-04T04:00:00Z,1,1,"));
+
+        // Empty ledger: updated_at and estimated_bytes render as empty cells, not "--".
+        let empty_dir = temp_dir("status-oneline-csv-empty");
+        let empty_cfg = test_config(&empty_dir, "UTC");
+        let empty_store = LedgerStore::new(&empty_dir);
+        let empty = build_status(&empty_cfg, None, now, &empty_store).unwrap();
+        let empty_oneline = empty.render_oneline();
+        let empty_cols: Vec<&str> = empty_oneline.trim_end().split(';').collect();
+        assert_eq!(empty_cols.len(), 15);
+        assert_eq!(empty_cols[6], "");
+        assert_eq!(empty_cols[11], "0");
+        assert_eq!(empty_cols[12], "");
+        assert!(!empty_oneline.contains("--"));
+
+        let empty_csv = empty.render_csv();
+        let empty_csv_lines: Vec<&str> = empty_csv.lines().collect();
+        assert_eq!(empty_csv_lines.len(), 2);
+        let empty_csv_cols: Vec<&str> = empty_csv_lines[1].split(',').collect();
+        assert_eq!(empty_csv_cols.len(), 16);
+        assert_eq!(empty_csv_cols[2], "");
+        assert_eq!(empty_csv_cols[9], "");
+        assert_eq!(empty_csv_cols[15], "");
+        assert!(!empty_csv.contains("--"));
+
+        // RFC-4180 escaping for fields containing commas, quotes, or newlines.
+        let mut escaped = empty.clone();
+        escaped.interface = "eth0,\"prod\"".to_string();
+        escaped.timezone = "UTC\n+0".to_string();
+        let escaped_csv = escaped.render_csv();
+        assert!(
+            escaped_csv.contains("\"eth0,\"\"prod\"\"\",\"UTC\n+0\","),
+            "{escaped_csv}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&empty_dir);
+    }
+
+    #[test]
+    fn renders_history_csv_for_default_by_service_empty_all_and_escaped_units() {
+        let dir = temp_dir("history-csv");
+        let cfg = enabled_config(&dir);
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let d = Date::constant(2026, 12, 4);
+        let mut bucket = DayBucket::new(d);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1000, 2000),
+        );
+        bucket.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(300, 400),
+        );
+        // Service traffic exceeds interface rx to produce negative unattributed rx_bytes.
+        bucket.add_traffic(
+            &EntityKey::Service("edge-proxy.service".to_string()),
+            TrafficBytes::new(1200, 500),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(bucket);
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+
+        // Default history CSV (no total row).
+        let report =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
+        let csv = report.render_csv(false);
+        assert_eq!(
+            csv,
+            "interface,granularity,period,rx_bytes,tx_bytes,total_bytes\n\
+             eth0,daily,2026-12-04,1000,2000,3000\n"
+        );
+        assert!(!csv.contains("total,"));
+
+        // --by-service history CSV with empty unit on interface row and negative unattributed.
+        let svc_report =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, true).unwrap();
+        let svc_csv = svc_report.render_csv(true);
+        assert_eq!(
+            svc_csv,
+            "interface,granularity,period,unit,rx_bytes,tx_bytes,total_bytes\n\
+             eth0,daily,2026-12-04,,1000,2000,3000\n\
+             eth0,daily,2026-12-04,app.service,0,0,0\n\
+             eth0,daily,2026-12-04,edge-proxy.service,1200,500,1700\n\
+             eth0,daily,2026-12-04,unattributed,-200,1500,1300\n"
+        );
+
+        // AllHistoryReport CSV emits header once and includes interfaces in config order.
+        let all_report = build_all_history_with_query(
+            &cfg,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: 7,
+                begin: None,
+                end: None,
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(
+            all_report.render_csv(),
+            "interface,granularity,period,rx_bytes,tx_bytes,total_bytes\n\
+             eth0,daily,2026-12-04,1000,2000,3000\n\
+             wg0,daily,2026-12-04,300,400,700\n"
+        );
+
+        // Empty query window emits only the header line (no "(no data)").
+        let empty_report = build_history_with_query(
+            &cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: 7,
+                begin: Some(Date::constant(2026, 11, 1)),
+                end: Some(Date::constant(2026, 11, 5)),
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(
+            empty_report.render_csv(false),
+            "interface,granularity,period,rx_bytes,tx_bytes,total_bytes\n"
+        );
+        assert_eq!(
+            empty_report.render_csv(true),
+            "interface,granularity,period,unit,rx_bytes,tx_bytes,total_bytes\n"
+        );
+
+        // RFC-4180 escaping on special characters in unit names.
+        let mut special_report = svc_report;
+        special_report.rows[0].services.as_mut().unwrap()[1].unit =
+            "svc,\"alpha\",1.service".to_string();
+        let special_csv = special_report.render_csv(true);
+        assert!(
+            special_csv
+                .contains("eth0,daily,2026-12-04,\"svc,\"\"alpha\"\",1.service\",1200,500,1700\n"),
+            "{special_csv}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

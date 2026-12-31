@@ -173,6 +173,8 @@ pub enum Command {
         interface: Option<String>,
         all: bool,
         compact: bool,
+        oneline: bool,
+        csv: bool,
         json: bool,
         check_quota: bool,
     },
@@ -193,6 +195,7 @@ pub enum Command {
         begin: Option<Date>,
         end: Option<Date>,
         top: Option<u32>,
+        csv: bool,
         json: bool,
         by_service: bool,
     },
@@ -292,10 +295,14 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   -c, --config <PATH>      Path to config file (default: /etc/netledger/config.toml)\n\
              \x20   -i, --interface <NAME>   Target configured interface (supports iface1+iface2 merge)\n\
              \x20   --all                    Show all configured interfaces (cannot be combined with -i/--interface or --check-quota)\n\
-             \x20   --compact                Single-line summary output\n\
-             \x20   --json                   Emit JSON output (cannot be combined with --compact)\n\
+             \x20   --compact                Single-line human-readable summary output\n\
+             \x20   --oneline                Semicolon-delimited raw-byte single-line output (15 columns)\n\
+             \x20   --csv                    Emit RFC-4180 CSV output with header (raw bytes)\n\
+             \x20   --json                   Emit JSON output\n\
              \x20   --check-quota            Exit with quota status code (0=ok, 3=warn, 4=exceeded; requires [billing] monthly_quota_gib)\n\
-             \x20   -h, --help               Print this help message\n",
+             \x20   -h, --help               Print this help message\n\
+             \n\
+             --compact, --oneline, --csv, and --json are mutually exclusive.\n",
         ),
         "alert" => Some(
             "netledger alert - evaluate current billing period usage against configured quota\n\
@@ -330,7 +337,8 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   --end <YYYY-MM-DD>       End date for daily history (inclusive)\n\
              \x20   --top <N>                Show top N days by total traffic (1..=3650)\n\
              \x20   --by-service             Show services and unattributed (requires [services] enabled = true)\n\
-             \x20   --json                   Emit JSON output\n\
+             \x20   --csv                    Emit RFC-4180 CSV output with header (cannot be combined with --json)\n\
+             \x20   --json                   Emit JSON output (cannot be combined with --csv)\n\
              \x20   -h, --help               Print this help message\n\
              \n\
              --days, --weeks, --months, and --years are mutually exclusive.\n\
@@ -429,14 +437,22 @@ const OPT_OUTPUT: u32 = 1 << 22;
 const OPT_WEEKS: u32 = 1 << 23;
 const OPT_YEARS: u32 = 1 << 24;
 const OPT_MODE: u32 = 1 << 25;
+const OPT_ONELINE: u32 = 1 << 26;
+const OPT_CSV: u32 = 1 << 27;
 
 const ALLOWED_NONE: u32 = 0;
 const ALLOWED_INIT: u32 =
     OPT_CONFIG | OPT_WRITE | OPT_FORCE | OPT_INTERFACE | OPT_TIMEZONE | OPT_DATA_DIR;
 const ALLOWED_CHECK_CONFIG: u32 = OPT_CONFIG | OPT_JSON;
 const ALLOWED_SAMPLE_OR_COLLECT: u32 = OPT_CONFIG | OPT_QUIET;
-const ALLOWED_STATUS: u32 =
-    OPT_CONFIG | OPT_INTERFACE | OPT_ALL | OPT_COMPACT | OPT_JSON | OPT_CHECK_QUOTA;
+const ALLOWED_STATUS: u32 = OPT_CONFIG
+    | OPT_INTERFACE
+    | OPT_ALL
+    | OPT_COMPACT
+    | OPT_ONELINE
+    | OPT_CSV
+    | OPT_JSON
+    | OPT_CHECK_QUOTA;
 const ALLOWED_ALERT: u32 =
     OPT_CONFIG | OPT_INTERFACE | OPT_ESTIMATE | OPT_QUIET | OPT_JSON | OPT_FAIL_ON_UNHEALTHY;
 const ALLOWED_HISTORY: u32 = OPT_CONFIG
@@ -450,6 +466,7 @@ const ALLOWED_HISTORY: u32 = OPT_CONFIG
     | OPT_END
     | OPT_TOP
     | OPT_BY_SERVICE
+    | OPT_CSV
     | OPT_JSON;
 const ALLOWED_LIVE: u32 =
     OPT_CONFIG | OPT_INTERFACE | OPT_INTERVAL | OPT_DURATION | OPT_MODE | OPT_STREAM | OPT_JSON;
@@ -511,6 +528,8 @@ where
     let mut duration: Option<u32> = None;
     let mut mode: Option<LiveMode> = None;
     let mut compact = false;
+    let mut oneline = false;
+    let mut csv = false;
     let mut quiet = false;
     let mut stream = false;
     let mut json = false;
@@ -549,6 +568,8 @@ where
                 | "--force"
                 | "--all"
                 | "--compact"
+                | "--oneline"
+                | "--csv"
                 | "--by-service"
                 | "--quiet"
                 | "--stream"
@@ -702,6 +723,16 @@ where
                 seen_opts.push((OPT_COMPACT, flag));
                 i += 1;
             }
+            ("--oneline", None) => {
+                oneline = true;
+                seen_opts.push((OPT_ONELINE, flag));
+                i += 1;
+            }
+            ("--csv", None) => {
+                csv = true;
+                seen_opts.push((OPT_CSV, flag));
+                i += 1;
+            }
             ("--by-service", None) => {
                 by_service = true;
                 seen_opts.push((OPT_BY_SERVICE, flag));
@@ -851,9 +882,25 @@ where
                     Some("status"),
                 ));
             }
-            if compact && json {
+            let mut status_formats = Vec::new();
+            if compact {
+                status_formats.push("--compact");
+            }
+            if oneline {
+                status_formats.push("--oneline");
+            }
+            if csv {
+                status_formats.push("--csv");
+            }
+            if json {
+                status_formats.push("--json");
+            }
+            if status_formats.len() > 1 {
                 return Err(parse_err(
-                    "'--compact' and '--json' cannot be used together",
+                    format!(
+                        "'{}' and '{}' cannot be used together",
+                        status_formats[0], status_formats[1]
+                    ),
                     Some("status"),
                 ));
             }
@@ -862,6 +909,8 @@ where
                 interface,
                 all,
                 compact,
+                oneline,
+                csv,
                 json,
                 check_quota,
             }
@@ -926,6 +975,12 @@ where
                     ));
                 }
             };
+            if csv && json {
+                return Err(parse_err(
+                    "'--csv' and '--json' cannot be used together",
+                    Some("history"),
+                ));
+            }
             Command::History {
                 config_path: config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH)),
                 interface,
@@ -935,6 +990,7 @@ where
                 begin,
                 end,
                 top,
+                csv,
                 json,
                 by_service,
             }
@@ -1067,9 +1123,20 @@ fn parse_live_mode(raw: &str) -> Result<LiveMode, String> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusFormat {
+    Table,
+    Compact,
+    Oneline,
+    Csv,
+    Json,
+}
+
 trait StatusOutput {
     fn render_json(&self) -> String;
     fn render_compact(&self) -> String;
+    fn render_oneline(&self) -> String;
+    fn render_csv(&self) -> String;
     fn render_table(&self, tz: &TimeZone) -> String;
 }
 
@@ -1080,6 +1147,14 @@ impl StatusOutput for StatusReport {
 
     fn render_compact(&self) -> String {
         StatusReport::render_compact(self)
+    }
+
+    fn render_oneline(&self) -> String {
+        StatusReport::render_oneline(self)
+    }
+
+    fn render_csv(&self) -> String {
+        StatusReport::render_csv(self)
     }
 
     fn render_table(&self, tz: &TimeZone) -> String {
@@ -1096,6 +1171,14 @@ impl StatusOutput for AllStatusReport {
         AllStatusReport::render_compact(self)
     }
 
+    fn render_oneline(&self) -> String {
+        AllStatusReport::render_oneline(self)
+    }
+
+    fn render_csv(&self) -> String {
+        AllStatusReport::render_csv(self)
+    }
+
     fn render_table(&self, tz: &TimeZone) -> String {
         AllStatusReport::render_table(self, tz)
     }
@@ -1104,8 +1187,7 @@ impl StatusOutput for AllStatusReport {
 fn write_status_result<R, W, E, F>(
     result: Result<R, ReportError>,
     tz: &TimeZone,
-    json: bool,
-    compact: bool,
+    format: StatusFormat,
     out: &mut W,
     err: &mut E,
     resolve_exit_code: F,
@@ -1125,12 +1207,22 @@ where
                     return 1;
                 }
             };
-            if json {
-                let _ = writeln!(out, "{}", report.render_json());
-            } else if compact {
-                let _ = out.write_all(report.render_compact().as_bytes());
-            } else {
-                let _ = out.write_all(report.render_table(tz).as_bytes());
+            match format {
+                StatusFormat::Json => {
+                    let _ = writeln!(out, "{}", report.render_json());
+                }
+                StatusFormat::Compact => {
+                    let _ = out.write_all(report.render_compact().as_bytes());
+                }
+                StatusFormat::Oneline => {
+                    let _ = out.write_all(report.render_oneline().as_bytes());
+                }
+                StatusFormat::Csv => {
+                    let _ = out.write_all(report.render_csv().as_bytes());
+                }
+                StatusFormat::Table => {
+                    let _ = out.write_all(report.render_table(tz).as_bytes());
+                }
             }
             code
         }
@@ -1141,14 +1233,26 @@ where
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryFormat {
+    Table,
+    Csv,
+    Json,
+}
+
 trait HistoryOutput {
     fn render_json(&self) -> String;
+    fn render_csv(&self, by_service: bool) -> String;
     fn render_table(&self) -> String;
 }
 
 impl HistoryOutput for HistoryReport {
     fn render_json(&self) -> String {
         HistoryReport::render_json(self)
+    }
+
+    fn render_csv(&self, by_service: bool) -> String {
+        HistoryReport::render_csv(self, by_service)
     }
 
     fn render_table(&self) -> String {
@@ -1161,6 +1265,10 @@ impl HistoryOutput for AllHistoryReport {
         AllHistoryReport::render_json(self)
     }
 
+    fn render_csv(&self, _by_service: bool) -> String {
+        AllHistoryReport::render_csv(self)
+    }
+
     fn render_table(&self) -> String {
         AllHistoryReport::render_table(self)
     }
@@ -1168,16 +1276,23 @@ impl HistoryOutput for AllHistoryReport {
 
 fn write_history_result<R: HistoryOutput, W: Write, E: Write>(
     result: Result<R, ReportError>,
-    json: bool,
+    format: HistoryFormat,
+    by_service: bool,
     out: &mut W,
     err: &mut E,
 ) -> u8 {
     match result {
         Ok(report) => {
-            if json {
-                let _ = writeln!(out, "{}", report.render_json());
-            } else {
-                let _ = out.write_all(report.render_table().as_bytes());
+            match format {
+                HistoryFormat::Json => {
+                    let _ = writeln!(out, "{}", report.render_json());
+                }
+                HistoryFormat::Csv => {
+                    let _ = out.write_all(report.render_csv(by_service).as_bytes());
+                }
+                HistoryFormat::Table => {
+                    let _ = out.write_all(report.render_table().as_bytes());
+                }
             }
             0
         }
@@ -1427,6 +1542,8 @@ where
             interface,
             all,
             compact,
+            oneline,
+            csv,
             json,
             check_quota,
         } => {
@@ -1453,12 +1570,22 @@ where
             };
             let store = LedgerStore::new(&cfg.general.data_dir);
             let tz = cfg.timezone();
+            let format = if json {
+                StatusFormat::Json
+            } else if compact {
+                StatusFormat::Compact
+            } else if oneline {
+                StatusFormat::Oneline
+            } else if csv {
+                StatusFormat::Csv
+            } else {
+                StatusFormat::Table
+            };
             if all {
                 write_status_result(
                     build_all_status(&cfg, snap.wall_time, &store),
                     &tz,
-                    json,
-                    compact,
+                    format,
                     &mut out,
                     &mut err,
                     |_| Ok(0),
@@ -1467,8 +1594,7 @@ where
                 write_status_result(
                     build_status(&cfg, interface.as_deref(), snap.wall_time, &store),
                     &tz,
-                    json,
-                    compact,
+                    format,
                     &mut out,
                     &mut err,
                     |report| {
@@ -1540,6 +1666,7 @@ where
             begin,
             end,
             top,
+            csv,
             json,
             by_service,
         } => {
@@ -1566,10 +1693,18 @@ where
                 top,
                 by_service,
             };
+            let format = if json {
+                HistoryFormat::Json
+            } else if csv {
+                HistoryFormat::Csv
+            } else {
+                HistoryFormat::Table
+            };
             if all {
                 write_history_result(
                     build_all_history_with_query(&cfg, query, snap.wall_time, &store),
-                    json,
+                    format,
+                    false,
                     &mut out,
                     &mut err,
                 )
@@ -1582,7 +1717,8 @@ where
                         snap.wall_time,
                         &store,
                     ),
-                    json,
+                    format,
+                    by_service,
                     &mut out,
                     &mut err,
                 )
@@ -2396,6 +2532,8 @@ mod tests {
                 interface: Some("eth0".to_string()),
                 all: false,
                 compact: true,
+                oneline: false,
+                csv: false,
                 json: false,
                 check_quota: false,
             }
@@ -2407,6 +2545,8 @@ mod tests {
                 interface: None,
                 all: true,
                 compact: false,
+                oneline: false,
+                csv: false,
                 json: false,
                 check_quota: false,
             }
@@ -2418,6 +2558,8 @@ mod tests {
                 interface: None,
                 all: true,
                 compact: true,
+                oneline: false,
+                csv: false,
                 json: false,
                 check_quota: false,
             }
@@ -2429,6 +2571,8 @@ mod tests {
                 interface: None,
                 all: true,
                 compact: false,
+                oneline: false,
+                csv: false,
                 json: true,
                 check_quota: false,
             }
@@ -2444,6 +2588,7 @@ mod tests {
                 begin: None,
                 end: None,
                 top: None,
+                csv: false,
                 json: true,
                 by_service: false,
             }
@@ -2459,6 +2604,7 @@ mod tests {
                 begin: None,
                 end: None,
                 top: None,
+                csv: false,
                 json: true,
                 by_service: false,
             }
@@ -2470,6 +2616,8 @@ mod tests {
                 interface: Some("eth0+wg0".to_string()),
                 all: false,
                 compact: false,
+                oneline: false,
+                csv: false,
                 json: false,
                 check_quota: false,
             }
@@ -2485,6 +2633,7 @@ mod tests {
                 begin: None,
                 end: None,
                 top: None,
+                csv: false,
                 json: false,
                 by_service: false,
             }
@@ -2500,6 +2649,7 @@ mod tests {
                 begin: None,
                 end: None,
                 top: None,
+                csv: false,
                 json: false,
                 by_service: true,
             }
@@ -2515,6 +2665,7 @@ mod tests {
                 begin: None,
                 end: None,
                 top: None,
+                csv: false,
                 json: false,
                 by_service: false,
             }
@@ -2540,6 +2691,7 @@ mod tests {
                 begin: Some(Date::constant(2026, 1, 1)),
                 end: Some(Date::constant(2026, 1, 31)),
                 top: Some(5),
+                csv: false,
                 json: true,
                 by_service: true,
             }
@@ -2555,6 +2707,7 @@ mod tests {
                 begin: Some(Date::constant(2026, 2, 1)),
                 end: None,
                 top: Some(10),
+                csv: false,
                 json: false,
                 by_service: false,
             }
@@ -2570,6 +2723,7 @@ mod tests {
                 begin: None,
                 end: Some(Date::constant(2026, 3, 15)),
                 top: None,
+                csv: false,
                 json: false,
                 by_service: false,
             }
@@ -4821,6 +4975,8 @@ mod tests {
             "--force",
             "--all",
             "--compact",
+            "--oneline",
+            "--csv",
             "--by-service",
             "--quiet",
             "--json",
@@ -5018,6 +5174,8 @@ mod tests {
             (OPT_INTERVAL, &["--interval", "2"]),
             (OPT_DURATION, &["--duration", "10"]),
             (OPT_COMPACT, &["--compact"]),
+            (OPT_ONELINE, &["--oneline"]),
+            (OPT_CSV, &["--csv"]),
             (OPT_BY_SERVICE, &["--by-service"]),
             (OPT_QUIET, &["--quiet"]),
             (OPT_STREAM, &["--stream"]),
@@ -5270,6 +5428,12 @@ mod tests {
             fn render_compact(&self) -> String {
                 "compact\n".to_string()
             }
+            fn render_oneline(&self) -> String {
+                "1;eth0\n".to_string()
+            }
+            fn render_csv(&self) -> String {
+                "interface\neth0\n".to_string()
+            }
             fn render_table(&self, _tz: &TimeZone) -> String {
                 "table\n".to_string()
             }
@@ -5280,8 +5444,7 @@ mod tests {
         let code = write_status_result(
             Ok(DummyStatus),
             &TimeZone::UTC,
-            true,
-            false,
+            StatusFormat::Json,
             &mut out,
             &mut err,
             |_| Err("billing.monthly_quota_gib is not configured"),
@@ -5606,6 +5769,8 @@ mod tests {
             (OPT_DURATION, None, "--duration", true),
             (OPT_MODE, None, "--mode", true),
             (OPT_COMPACT, None, "--compact", false),
+            (OPT_ONELINE, None, "--oneline", false),
+            (OPT_CSV, None, "--csv", false),
             (OPT_BY_SERVICE, None, "--by-service", false),
             (OPT_QUIET, None, "--quiet", false),
             (OPT_JSON, None, "--json", false),
@@ -6045,14 +6210,18 @@ mod tests {
         for (cmd, opt_needle, excluded) in [
             ("status", "{-i,--interface=}", &["--all"][..]),
             ("status", "--all[", &["-i", "--interface", "--check-quota"]),
-            ("status", "--compact[", &["--json"]),
-            ("status", "--json[", &["--compact"]),
+            ("status", "--compact[", &["--oneline", "--csv", "--json"]),
+            ("status", "--oneline[", &["--compact", "--csv", "--json"]),
+            ("status", "--csv[", &["--compact", "--oneline", "--json"]),
+            ("status", "--json[", &["--compact", "--oneline", "--csv"]),
             ("status", "--check-quota[", &["--all"]),
             ("alert", "--quiet[", &["--json"]),
             ("alert", "--json[", &["--quiet"]),
             ("history", "{-i,--interface=}", &["--all"]),
             ("history", "--all[", &["-i", "--interface", "--by-service"]),
             ("history", "--by-service[", &["--all"]),
+            ("history", "--csv[", &["--json"]),
+            ("history", "--json[", &["--csv"]),
             (
                 "history",
                 "--days=[",
@@ -6120,14 +6289,18 @@ mod tests {
         for (cmd, long_name, excluded) in [
             ("status", "interface", &["--all"][..]),
             ("status", "all", &["-i", "--interface", "--check-quota"]),
-            ("status", "compact", &["--json"]),
-            ("status", "json", &["--compact"]),
+            ("status", "compact", &["--oneline", "--csv", "--json"]),
+            ("status", "oneline", &["--compact", "--csv", "--json"]),
+            ("status", "csv", &["--compact", "--oneline", "--json"]),
+            ("status", "json", &["--compact", "--oneline", "--csv"]),
             ("status", "check-quota", &["--all"]),
             ("alert", "quiet", &["--json"]),
             ("alert", "json", &["--quiet"]),
             ("history", "interface", &["--all"]),
             ("history", "all", &["-i", "--interface", "--by-service"]),
             ("history", "by-service", &["--all"]),
+            ("history", "csv", &["--json"]),
+            ("history", "json", &["--csv"]),
             (
                 "history",
                 "days",
@@ -6404,6 +6577,7 @@ warn_percent = 80
                 begin: None,
                 end: None,
                 top: None,
+                csv: false,
                 json: true,
                 by_service: false,
             }
@@ -6423,6 +6597,7 @@ warn_percent = 80
                 begin: None,
                 end: None,
                 top: None,
+                csv: false,
                 json: true,
                 by_service: false,
             }
@@ -6442,6 +6617,7 @@ warn_percent = 80
                 begin: None,
                 end: None,
                 top: None,
+                csv: false,
                 json: false,
                 by_service: true,
             }
@@ -6751,5 +6927,306 @@ warn_percent = 80
         assert!(stdout.contains("pkt avg:"), "{stdout}");
         assert!(stdout.contains("15 p/s"), "{stdout}");
         assert!(stdout.contains("30 p/s"), "{stdout}");
+    }
+
+    #[test]
+    fn parses_oneline_and_csv_flags_and_enforces_mutual_exclusion() {
+        assert_eq!(
+            parse_args(["status", "--oneline"]).unwrap(),
+            Command::Status {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                all: false,
+                compact: false,
+                oneline: true,
+                csv: false,
+                json: false,
+                check_quota: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["status", "--all", "--csv"]).unwrap(),
+            Command::Status {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                all: true,
+                compact: false,
+                oneline: false,
+                csv: true,
+                json: false,
+                check_quota: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["history", "--days", "14", "--by-service", "--csv"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                all: false,
+                granularity: HistoryGranularity::Daily,
+                limit: 14,
+                begin: None,
+                end: None,
+                top: None,
+                csv: true,
+                json: false,
+                by_service: true,
+            }
+        );
+        assert_eq!(
+            parse_args(["history", "--all", "--months", "3", "--csv"]).unwrap(),
+            Command::History {
+                config_path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                interface: None,
+                all: true,
+                granularity: HistoryGranularity::Monthly,
+                limit: 3,
+                begin: None,
+                end: None,
+                top: None,
+                csv: true,
+                json: false,
+                by_service: false,
+            }
+        );
+
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
+        let conflict_cases: &[(&[&str], &str)] = &[
+            (
+                &["status", "--compact", "--oneline"],
+                "'--compact' and '--oneline' cannot be used together",
+            ),
+            (
+                &["status", "--compact", "--csv"],
+                "'--compact' and '--csv' cannot be used together",
+            ),
+            (
+                &["status", "--compact", "--json"],
+                "'--compact' and '--json' cannot be used together",
+            ),
+            (
+                &["status", "--oneline", "--csv"],
+                "'--oneline' and '--csv' cannot be used together",
+            ),
+            (
+                &["status", "--oneline", "--json"],
+                "'--oneline' and '--json' cannot be used together",
+            ),
+            (
+                &["status", "--csv", "--json"],
+                "'--csv' and '--json' cannot be used together",
+            ),
+            (
+                &["status", "--all", "--oneline", "--csv"],
+                "'--oneline' and '--csv' cannot be used together",
+            ),
+            (
+                &["history", "--csv", "--json"],
+                "'--csv' and '--json' cannot be used together",
+            ),
+            (
+                &["history", "--oneline"],
+                "'--oneline' is not valid for 'history'",
+            ),
+            (
+                &["status", "--oneline=1"],
+                "'--oneline' does not take a value",
+            ),
+            (&["status", "--csv=true"], "'--csv' does not take a value"),
+            (&["history", "--csv="], "'--csv' does not take a value"),
+        ];
+
+        for &(args, expected_err) in conflict_cases {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(args.iter().copied(), &rt, &mut out, &mut err);
+            assert_eq!(code, 2, "expected exit code 2 for {args:?}");
+            assert!(out.is_empty(), "expected empty stdout for {args:?}");
+            let stderr = String::from_utf8(err).unwrap();
+            assert!(
+                stderr.contains(expected_err),
+                "expected '{expected_err}' for {args:?}: {stderr}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_and_history_cli_render_oneline_csv_and_preserve_check_quota_exit_codes() {
+        use crate::config::BYTES_PER_GIB;
+        use crate::ledger::{CurrentState, DayBucket, EntityCursor};
+        use crate::source::TrafficBytes;
+        use std::collections::BTreeMap;
+
+        let dir = temp_dir("cli-oneline-csv");
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        let cfg_path = dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                r#"
+                [general]
+                data_dir = "{}"
+                timezone = "UTC"
+
+                [[interfaces]]
+                name = "eth0"
+                primary = true
+
+                [[interfaces]]
+                name = "wg0"
+                primary = false
+
+                [billing]
+                monthly_quota_gib = 100
+                warn_percent = 80
+                "#,
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let store = LedgerStore::new(&data_dir);
+        let write_usage = |eth0_gib: u64| {
+            let lock = store.lock_exclusive().unwrap();
+            let d = Date::constant(2026, 12, 4);
+            let mut bucket = DayBucket::new(d);
+            bucket.add_traffic(
+                &EntityKey::Interface("eth0".to_string()),
+                TrafficBytes::new(eth0_gib * BYTES_PER_GIB / 2, eth0_gib * BYTES_PER_GIB / 2),
+            );
+            bucket.add_traffic(
+                &EntityKey::Interface("wg0".to_string()),
+                TrafficBytes::new(100, 200),
+            );
+            let mut state = CurrentState::empty();
+            state.seq = 1;
+            state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+            state.active_day = Some(bucket);
+            state.cursors.interfaces.insert(
+                "eth0".to_string(),
+                EntityCursor {
+                    boot_id: "b1".to_string(),
+                    generation_id: 1,
+                    boot_time_ns: 100,
+                    wall_time: "2026-12-04T12:00:00Z".to_string(),
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    missing: false,
+                },
+            );
+            state.cursors.interfaces.insert(
+                "wg0".to_string(),
+                EntityCursor {
+                    boot_id: "b1".to_string(),
+                    generation_id: 2,
+                    boot_time_ns: 100,
+                    wall_time: "2026-12-04T12:00:00Z".to_string(),
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    missing: true,
+                },
+            );
+            store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        };
+
+        let rt = MockRuntime::new("2026-12-04T12:00:00Z", 100, Vec::new());
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+
+        // Check quota exit codes 0 (ok), 3 (warning), 4 (exceeded) with --oneline and --csv.
+        for (gib, expected_code) in [(10, 0), (85, 3), (120, 4)] {
+            write_usage(gib);
+            for flag in ["--oneline", "--csv"] {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = run(
+                    ["status", "-c", &cfg_str, "--check-quota", flag],
+                    &rt,
+                    &mut out,
+                    &mut err,
+                );
+                assert_eq!(
+                    code,
+                    expected_code,
+                    "flag={flag} gib={gib} stderr={}",
+                    String::from_utf8_lossy(&err)
+                );
+                assert!(err.is_empty());
+                let stdout = String::from_utf8(out).unwrap();
+                if flag == "--oneline" {
+                    let lines: Vec<&str> = stdout.lines().collect();
+                    assert_eq!(lines.len(), 1);
+                    let cols: Vec<&str> = lines[0].split(';').collect();
+                    assert_eq!(cols.len(), 15);
+                    assert_eq!(cols[0], "1");
+                    assert_eq!(cols[1], "eth0");
+                    assert_eq!(cols[5], (gib * BYTES_PER_GIB).to_string());
+                } else {
+                    let lines: Vec<&str> = stdout.lines().collect();
+                    assert_eq!(lines.len(), 2);
+                    assert!(lines[0].starts_with("interface,timezone,updated_at,"));
+                    assert!(lines[1].starts_with("eth0,UTC,2026-12-04T12:00:00Z,0,0,"));
+                }
+            }
+        }
+
+        // status --all --oneline and --all --csv
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["status", "-c", &cfg_str, "--all", "--oneline"],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        let stdout = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("1;eth0;"));
+        assert!(lines[1].starts_with("1;wg0;"));
+        assert!(lines[1].ends_with(";1;0"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["status", "-c", &cfg_str, "--all", "--csv"],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        let stdout = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            "interface,timezone,updated_at,missing,stale,today_date,today_rx_bytes,today_tx_bytes,today_total_bytes,today_estimated_bytes,month_period,month_rx_bytes,month_tx_bytes,month_total_bytes,month_daily_avg_bytes,month_estimated_bytes"
+        );
+        assert!(lines[1].starts_with("eth0,UTC,"));
+        assert!(lines[2].starts_with("wg0,UTC,"));
+
+        // history --all --csv
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["history", "-c", &cfg_str, "--all", "--days", "7", "--csv"],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        let stdout = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[0],
+            "interface,granularity,period,rx_bytes,tx_bytes,total_bytes"
+        );
+        assert!(lines[1].starts_with("eth0,daily,2026-12-04,"));
+        assert_eq!(lines[2], "wg0,daily,2026-12-04,100,200,300");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

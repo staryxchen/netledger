@@ -154,14 +154,53 @@ or
 .BR \-\-check\-quota .
 .TP
 .B \-\-compact
-Render a single-line summary suitable for scripts.
+Render a single-line human-readable summary suitable for scripts.
 Cannot be combined with
+.BR \-\-oneline ,
+.BR \-\-csv ,
+or
+.BR \-\-json .
+.TP
+.B \-\-oneline
+Render a headerless semicolon-delimited 15-column raw-byte summary (one line
+per interface, schema version 1):
+.BR 1;interface;today_date;today_rx_bytes;today_tx_bytes;today_total_bytes;today_estimated_bytes;month_period;month_rx_bytes;month_tx_bytes;month_total_bytes;month_daily_avg_bytes;month_estimated_bytes;missing;stale .
+Unavailable estimates are empty fields,
+.B missing
+and
+.B stale
+are
+.B 0
+or
+.BR 1 ,
+and
+.B month_daily_avg_bytes
+is rounded to a non-negative integer.
+Cannot be combined with
+.BR \-\-compact ,
+.BR \-\-csv ,
+or
+.BR \-\-json .
+.TP
+.B \-\-csv
+Emit RFC-4180 CSV output with a single 16-column header and raw-byte rows
+(one row per interface).
+Unavailable
+.B updated_at
+or estimate fields are empty cells.
+Cannot be combined with
+.BR \-\-compact ,
+.BR \-\-oneline ,
+or
 .BR \-\-json .
 .TP
 .B \-\-json
 Emit structured JSON output.
 Cannot be combined with
-.BR \-\-compact .
+.BR \-\-compact ,
+.BR \-\-oneline ,
+or
+.BR \-\-csv .
 .TP
 .B \-\-check\-quota
 Exit with a quota status code
@@ -303,6 +342,19 @@ and cannot be combined with
 .B \-\-all
 or non-primary interfaces.
 .TP
+.B \-\-csv
+Emit RFC-4180 CSV output with a single header row and raw-byte records
+.RB ( interface,granularity,period,rx_bytes,tx_bytes,total_bytes ,
+or
+.B interface,granularity,period,unit,rx_bytes,tx_bytes,total_bytes
+with
+.BR \-\-by\-service ).
+Summary
+.B total
+rows are omitted, and an empty query window still emits the header row.
+Cannot be combined with
+.BR \-\-json .
+.TP
 .B \-\-json
 Emit structured JSON output (schema_version 1), including
 .B updated_at
@@ -312,6 +364,8 @@ Emit structured JSON output (schema_version 1), including
 .B interfaces
 with
 .BR \-\-all ).
+Cannot be combined with
+.BR \-\-csv .
 .TP
 .BR \-h ", " \-\-help
 Print help for
