@@ -105,20 +105,38 @@ mod tests {
 
         assert_eq!(report.interface, "eth0");
         assert_eq!(report.today.total_bytes, 6 * 1024_u64.pow(3));
-        // Exactly 12h elapsed out of 24h -> estimated today = 12 GiB
+        // Exactly 12h elapsed out of 24h -> estimated today = 12 GiB, avg rate = 6 GiB / 43200s
         assert_eq!(report.today.estimated_bytes, Some(12 * 1024_u64.pow(3)));
+        assert!(
+            (report.today.avg_rate_bps.unwrap() - (6.0 * 1024.0_f64.powi(3) / 43_200.0)).abs()
+                < 1e-6
+        );
         assert_eq!(report.month.total_bytes, 36 * 1024_u64.pow(3));
         assert_eq!(report.month.day_of_month, 4);
         assert_eq!(report.month.days_in_month, 31);
-        // 3.5 days elapsed -> 36 * (31 / 3.5) = 318.857... GiB
+        // 3.5 days elapsed (302400s) -> 36 * (31 / 3.5) = 318.857... GiB
         assert!(report.month.estimated_bytes.unwrap() > 318 * 1024_u64.pow(3));
+        assert!(
+            (report.month.avg_rate_bps.unwrap() - (36.0 * 1024.0_f64.powi(3) / 302_400.0)).abs()
+                < 1e-6
+        );
 
         let table = report.render_table(&cfg.timezone());
         assert!(table.contains("eth0 (Asia/Shanghai, updated 2026-12-04 12:00)"));
+        assert!(table.contains("avg rate"), "{table}");
+        assert!(table.contains("145.64 KiB/s"), "{table}");
+        assert!(table.contains("124.83 KiB/s"), "{table}");
         assert!(table.contains("today:"));
         assert!(table.contains("2026-12:"));
         assert!(table.contains("12.00 GiB"));
         assert!(table.contains("anomalies: reboots=1"));
+        for line in table.lines() {
+            assert!(
+                line.len() <= 80,
+                "status line exceeded 80 columns ({} chars): {line:?}\n{table}",
+                line.len()
+            );
+        }
 
         let compact = report.render_compact();
         assert!(compact.starts_with("eth0 today=6.00 GiB"));
@@ -127,7 +145,9 @@ mod tests {
         let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["today"]["total_bytes"], 6 * 1024_u64.pow(3));
+        assert!(json["today"]["avg_rate_bps"].as_f64().is_some());
         assert_eq!(json["month"]["month"], "2026-12");
+        assert!(json["month"]["avg_rate_bps"].as_f64().is_some());
         assert!(json.get("services").is_none());
         assert!(json.get("unattributed").is_none());
         assert!(json.get("collect_health").is_none());
@@ -139,13 +159,14 @@ mod tests {
         assert!(!report.render_compact().contains("svc="));
 
         // Querying 6 hours later (18:00+08:00) without new samples keeps the 12:00-based
-        // projection (12 GiB, not 8 GiB).
+        // projection (12 GiB, not 8 GiB) and avg_rate_bps.
         let later_same_day: Timestamp = "2026-12-04T10:00:00Z".parse().unwrap();
         let later_report = build_status(&cfg, None, later_same_day, &store).unwrap();
         assert_eq!(
             later_report.today.estimated_bytes,
             Some(12 * 1024_u64.pow(3))
         );
+        assert_eq!(later_report.today.avg_rate_bps, report.today.avg_rate_bps);
         assert_eq!(
             later_report.month.estimated_bytes,
             report.month.estimated_bytes
@@ -154,23 +175,32 @@ mod tests {
             later_report.month.daily_avg_bytes,
             report.month.daily_avg_bytes
         );
+        assert_eq!(later_report.month.avg_rate_bps, report.month.avg_rate_bps);
 
-        // Next day (no observation on Dec 5): today estimate unavailable, month estimate still
-        // anchored to Dec 4 12:00 observation.
+        // Next day (no observation on Dec 5): today estimate and avg_rate_bps unavailable,
+        // month estimate and avg_rate_bps still anchored to Dec 4 12:00 observation.
         let next_day: Timestamp = "2026-12-05T04:00:00Z".parse().unwrap();
         let next_day_report = build_status(&cfg, None, next_day, &store).unwrap();
         assert_eq!(next_day_report.today.total_bytes, 0);
         assert_eq!(next_day_report.today.estimated_bytes, None);
+        assert_eq!(next_day_report.today.avg_rate_bps, None);
         assert_eq!(
             next_day_report.month.estimated_bytes,
             report.month.estimated_bytes
         );
+        assert_eq!(
+            next_day_report.month.avg_rate_bps,
+            report.month.avg_rate_bps
+        );
 
-        // Next month (no observation in Jan 2027): both estimates unavailable and daily_avg is 0.
+        // Next month (no observation in Jan 2027): both estimates and avg_rate_bps unavailable,
+        // daily_avg is 0.
         let next_month: Timestamp = "2027-01-10T04:00:00Z".parse().unwrap();
         let next_month_report = build_status(&cfg, None, next_month, &store).unwrap();
         assert_eq!(next_month_report.today.estimated_bytes, None);
+        assert_eq!(next_month_report.today.avg_rate_bps, None);
         assert_eq!(next_month_report.month.estimated_bytes, None);
+        assert_eq!(next_month_report.month.avg_rate_bps, None);
         assert_eq!(next_month_report.month.daily_avg_bytes, 0.0);
 
         let _ = fs::remove_dir_all(&dir);
@@ -186,7 +216,9 @@ mod tests {
         let midnight: Timestamp = "2026-12-01T00:00:00Z".parse().unwrap();
         let report = build_status(&cfg, None, midnight, &store).unwrap();
         assert_eq!(report.today.estimated_bytes, None);
+        assert_eq!(report.today.avg_rate_bps, None);
         assert_eq!(report.month.estimated_bytes, None);
+        assert_eq!(report.month.avg_rate_bps, None);
         assert_eq!(report.month.daily_avg_bytes, 0.0);
         let table = report.render_table(&cfg.timezone());
         assert!(table.contains("no samples yet"));
@@ -616,7 +648,7 @@ mod tests {
         assert!(plain_json["rows"][0].get("unattributed").is_none());
         let plain_table = plain.render_table();
         assert!(!plain_table.contains("unattributed"));
-        assert!(plain_table.contains("------------------------+--------------+-------------"));
+        assert!(plain_table.contains("avg rate"), "{plain_table}");
         assert!(plain_table.lines().all(|line| !line.starts_with("  ")));
 
         let daily =
@@ -1397,6 +1429,10 @@ mod tests {
             .collect()
     }
 
+    fn slash_separator_positions(line: &str) -> Vec<usize> {
+        line.match_indices(" / ").map(|(idx, _)| idx + 1).collect()
+    }
+
     #[test]
     fn history_and_status_tables_align_dividers_with_negative_values_and_rounded_iec_units() {
         let dir = temp_dir("table-alignment");
@@ -1435,11 +1471,11 @@ mod tests {
 
         let status_lines: Vec<&str> = status_table.lines().collect();
         assert_eq!(status_lines[1], "  since: 2026-12-04", "{status_table}");
-        let summary_slashes = char_positions(status_lines[2], '/');
-        assert_eq!(summary_slashes.len(), 3, "{status_table}");
-        assert_eq!(char_positions(status_lines[3], '/'), summary_slashes);
-        assert_eq!(char_positions(status_lines[4], '/'), summary_slashes);
-        assert_eq!(char_positions(status_lines[5], '/'), summary_slashes);
+        let summary_slashes = slash_separator_positions(status_lines[2]);
+        assert_eq!(summary_slashes.len(), 4, "{status_table}");
+        assert_eq!(slash_separator_positions(status_lines[3]), summary_slashes);
+        assert_eq!(slash_separator_positions(status_lines[4]), summary_slashes);
+        assert_eq!(slash_separator_positions(status_lines[5]), summary_slashes);
 
         let svc_header_idx = status_lines
             .iter()
@@ -1471,7 +1507,7 @@ mod tests {
 
         let hist_lines: Vec<&str> = history_table.lines().collect();
         let header_pipes = char_positions(hist_lines[1], '|');
-        assert_eq!(header_pipes.len(), 2, "{history_table}");
+        assert_eq!(header_pipes.len(), 3, "{history_table}");
         let sep_pluses = char_positions(hist_lines[2], '+');
         assert_eq!(sep_pluses, header_pipes, "{history_table}");
         assert_eq!(hist_lines[2].len(), hist_lines[1].len(), "{history_table}");
@@ -1524,6 +1560,7 @@ mod tests {
                 tx_bytes: 0,
                 total_bytes: 1_048_575,
             },
+            avg_rate_bps: None,
             begin: None,
             end: None,
             top: None,
@@ -1535,6 +1572,7 @@ mod tests {
                 rx_bytes: 1_048_575,
                 tx_bytes: 0,
                 total_bytes: 1_048_575,
+                avg_rate_bps: None,
                 services: None,
                 unattributed: Some(wide_signed),
             }],
@@ -1542,7 +1580,7 @@ mod tests {
         let table = history.render_table();
         let lines: Vec<&str> = table.lines().collect();
         let header_pipes = char_positions(lines[1], '|');
-        assert_eq!(header_pipes.len(), 2, "{table}");
+        assert_eq!(header_pipes.len(), 3, "{table}");
         assert_eq!(char_positions(lines[2], '+'), header_pipes, "{table}");
         assert_eq!(lines[2].len(), lines[1].len(), "{table}");
         let footer_sep_idx = lines.len() - 2;
@@ -1701,12 +1739,12 @@ mod tests {
         let slash_lines: Vec<Vec<usize>> = table
             .lines()
             .filter(|line| {
-                line.contains('/')
+                line.contains(" / ")
                     && (line.contains("estimated")
                         || line.trim_start().starts_with("today:")
                         || line.trim_start().starts_with("2026-12:"))
             })
-            .map(|line| char_positions(line, '/'))
+            .map(slash_separator_positions)
             .collect();
         assert_eq!(slash_lines.len(), 9, "{table}");
         for positions in &slash_lines {
@@ -4163,8 +4201,8 @@ units = ["app.service"]
         );
         let slash_lines: Vec<Vec<usize>> = table
             .lines()
-            .filter(|line| line.contains('/'))
-            .map(|line| char_positions(line, '/'))
+            .filter(|line| line.contains(" / "))
+            .map(slash_separator_positions)
             .collect();
         assert_eq!(slash_lines.len(), 6, "{table}");
         for positions in &slash_lines {
@@ -4319,8 +4357,8 @@ units = ["app.service"]
         assert!(table.contains("  all-time:   "), "{table}");
         let slash_lines: Vec<Vec<usize>> = table
             .lines()
-            .filter(|line| line.contains('/'))
-            .map(|line| char_positions(line, '/'))
+            .filter(|line| line.contains(" / "))
+            .map(slash_separator_positions)
             .collect();
         assert_eq!(slash_lines.len(), 6, "{table}");
         for positions in &slash_lines {
@@ -4501,8 +4539,8 @@ units = ["app.service"]
         let all_table = all.render_table(&cfg.timezone());
         let slash_lines: Vec<Vec<usize>> = all_table
             .lines()
-            .filter(|line| line.contains('/'))
-            .map(|line| char_positions(line, '/'))
+            .filter(|line| line.contains(" / "))
+            .map(slash_separator_positions)
             .collect();
         // eth0: header + 5 rows = 6, wg0: header + 5 rows = 6, eth1: header + 2 rows = 3 -> 15
         assert_eq!(slash_lines.len(), 15, "{all_table}");
@@ -4842,6 +4880,296 @@ units = ["app.service"]
             special_csv
                 .contains("eth0,daily,2026-12-04,\"svc,\"\"alpha\"\",1.service\",1200,500,1700\n"),
             "{special_csv}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_and_status_avg_rate_covers_completed_custom_cycle_by_service_all_and_80_cols() {
+        let dir = temp_dir("avg-rate-full");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [services]
+            enabled = true
+            units = ["app.service"]
+
+            [billing]
+            reset_day = 15
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        // Previous cycle: 2026-11-15..2026-12-14 (30 days = 2,592,000s)
+        // Current cycle:  2026-12-15..2027-01-14; now = 2026-12-16T12:00:00Z (1.5 days = 129,600s)
+        let d_prev = Date::constant(2026, 11, 20);
+        let d_yest = Date::constant(2026, 12, 15);
+        let d_today = Date::constant(2026, 12, 16);
+
+        let mut b_prev = DayBucket::new(d_prev);
+        b_prev.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(2_592_000 * 50, 2_592_000 * 50), // 100 B/s over 30-day cycle
+        );
+
+        let mut b_yest = DayBucket::new(d_yest);
+        b_yest.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(86_400 * 1_024, 86_400 * 1_024), // 2.00 KiB/s over 86,400s
+        );
+        b_yest.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(86_400 * 512, 0), // 512 B/s over 86,400s
+        );
+
+        let mut b_today = DayBucket::new(d_today);
+        b_today.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(43_200 * 2_048, 43_200 * 2_048), // 4.00 KiB/s over 43,200s
+        );
+        // Deliberately exceed primary traffic so unattributed is negative.
+        b_today.add_traffic(
+            &EntityKey::Service("app.service".to_string()),
+            TrafficBytes::new(43_200 * 3_072, 43_200 * 2_048), // 5.00 KiB/s over 43,200s
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-16T12:00:00Z".to_string());
+        state.active_day = Some(b_today);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 1,
+                boot_time_ns: 100,
+                wall_time: "2026-12-16T12:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        state.cursors.interfaces.insert(
+            "wg0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 1,
+                boot_time_ns: 100,
+                wall_time: "2026-12-16T12:00:00Z".to_string(),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                missing: false,
+            },
+        );
+        store
+            .commit(
+                &lock,
+                &BTreeMap::from([(d_prev, b_prev), (d_yest, b_yest)]),
+                &state,
+            )
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-16T12:00:00Z".parse().unwrap();
+
+        // 1. Daily history with --by-service: completed day + half-day today + negative unattributed.
+        let daily =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, true).unwrap();
+        assert_eq!(daily.rows.len(), 2);
+        assert!((daily.rows[0].avg_rate_bps.unwrap() - 2_048.0).abs() < 1e-6);
+        assert!((daily.rows[1].avg_rate_bps.unwrap() - 4_096.0).abs() < 1e-6);
+        // Service row reuses parent row elapsed seconds (43,200s -> 5.00 KiB/s).
+        let svc_row = &daily.rows[1].services.as_ref().unwrap()[0];
+        assert_eq!(svc_row.unit, "app.service");
+        assert!((svc_row.avg_rate_bps.unwrap() - 5_120.0).abs() < 1e-6);
+        assert!(daily.rows[1].unattributed.unwrap().total_bytes < 0);
+        // Total spans 86,400 + 43,200 = 129,600s -> (2048*86400 + 4096*43200) / 129600 = 2730.666... B/s.
+        let expected_daily_total = (86_400.0 * 2_048.0 + 43_200.0 * 4_096.0) / 129_600.0;
+        assert!((daily.avg_rate_bps.unwrap() - expected_daily_total).abs() < 1e-6);
+
+        let daily_table = daily.render_table();
+        assert!(daily_table.contains("avg rate"), "{daily_table}");
+        assert!(daily_table.contains("2.00 KiB/s"), "{daily_table}");
+        assert!(daily_table.contains("4.00 KiB/s"), "{daily_table}");
+        assert!(daily_table.contains("5.00 KiB/s"), "{daily_table}");
+        // Negative unattributed row must display "--", never "0 B/s".
+        let unattr_line = daily_table
+            .lines()
+            .find(|line| line.trim_start().starts_with("unattributed"))
+            .expect("unattributed line present");
+        assert!(
+            unattr_line.trim_end().ends_with("|       --")
+                || unattr_line.trim_end().ends_with("| --")
+                || unattr_line.ends_with("--"),
+            "{unattr_line}"
+        );
+        assert!(!unattr_line.contains("0 B/s"), "{unattr_line}");
+        for line in daily_table.lines() {
+            assert!(
+                line.len() <= 80,
+                "daily history line exceeded 80 cols ({} chars): {line:?}\n{daily_table}",
+                line.len()
+            );
+        }
+
+        let daily_json: serde_json::Value = serde_json::from_str(&daily.render_json()).unwrap();
+        assert!(daily_json["avg_rate_bps"].as_f64().is_some());
+        assert!(daily_json["rows"][0]["avg_rate_bps"].as_f64().is_some());
+        assert!(
+            daily_json["rows"][1]["services"][0]["avg_rate_bps"]
+                .as_f64()
+                .is_some()
+        );
+
+        // 2. --top 1 computes total avg_rate_bps only over the retained top row.
+        let top1 = build_history_with_query(
+            &cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: 7,
+                begin: None,
+                end: None,
+                top: Some(1),
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(top1.rows.len(), 1);
+        assert_eq!(top1.avg_rate_bps, top1.rows[0].avg_rate_bps);
+
+        // 3. Custom billing cycle monthly history (22-char labels still <= 80 cols).
+        let monthly = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Monthly,
+            2,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert_eq!(monthly.rows.len(), 2);
+        assert_eq!(monthly.rows[0].period, "2026-11-15..2026-12-14");
+        assert!((monthly.rows[0].avg_rate_bps.unwrap() - 100.0).abs() < 1e-6);
+        assert_eq!(monthly.rows[1].period, "2026-12-15..2027-01-14");
+        assert!((monthly.rows[1].avg_rate_bps.unwrap() - expected_daily_total).abs() < 1e-6);
+        let monthly_table = monthly.render_table();
+        assert!(monthly_table.contains("100 B/s"), "{monthly_table}");
+        for line in monthly_table.lines() {
+            assert!(
+                line.len() <= 80,
+                "custom-cycle monthly history line exceeded 80 cols ({} chars): {line:?}\n{monthly_table}",
+                line.len()
+            );
+        }
+
+        // 4. history --all exposes per-interface avg_rate_bps and renders <= 80 cols.
+        let all_hist = build_all_history_with_query(
+            &cfg,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: 7,
+                begin: None,
+                end: None,
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(all_hist.interfaces.len(), 2);
+        assert!(all_hist.interfaces[0].avg_rate_bps.is_some());
+        assert!((all_hist.interfaces[1].avg_rate_bps.unwrap() - 512.0).abs() < 1e-6);
+        let all_hist_table = all_hist.render_table();
+        assert!(all_hist_table.contains("512 B/s"), "{all_hist_table}");
+        for line in all_hist_table.lines() {
+            assert!(
+                line.len() <= 80,
+                "history --all line exceeded 80 cols ({} chars): {line:?}\n{all_hist_table}",
+                line.len()
+            );
+        }
+        let all_hist_json: serde_json::Value =
+            serde_json::from_str(&all_hist.render_json()).unwrap();
+        assert!(
+            all_hist_json["interfaces"][0]["avg_rate_bps"]
+                .as_f64()
+                .is_some()
+        );
+        assert!(
+            all_hist_json["interfaces"][1]["avg_rate_bps"]
+                .as_f64()
+                .is_some()
+        );
+
+        // 5. Weekly and yearly history also compute avg_rate_bps cleanly.
+        let weekly = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Weekly,
+            4,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert!(weekly.rows.iter().all(|r| r.avg_rate_bps.is_some()));
+        assert!(weekly.avg_rate_bps.is_some());
+        let yearly = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Yearly,
+            2,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert_eq!(yearly.rows.len(), 1);
+        assert!(yearly.rows[0].avg_rate_bps.is_some());
+        assert_eq!(yearly.avg_rate_bps, yearly.rows[0].avg_rate_bps);
+
+        // 6. status --all stays <= 80 cols with custom cycle and avg rate column.
+        let all_status = build_all_status(&cfg, now, &store).unwrap();
+        let all_status_table = all_status.render_table(&cfg.timezone());
+        assert!(all_status_table.contains("avg rate"), "{all_status_table}");
+        for line in all_status_table.lines() {
+            assert!(
+                line.len() <= 80,
+                "status --all line exceeded 80 cols ({} chars): {line:?}\n{all_status_table}",
+                line.len()
+            );
+        }
+        let all_status_json: serde_json::Value =
+            serde_json::from_str(&all_status.render_json()).unwrap();
+        assert!(
+            all_status_json["interfaces"][0]["today"]["avg_rate_bps"]
+                .as_f64()
+                .is_some()
+        );
+        assert!(
+            all_status_json["interfaces"][0]["month"]["avg_rate_bps"]
+                .as_f64()
+                .is_some()
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -48,12 +48,13 @@ impl From<LedgerError> for ReportError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DayStatus {
     pub date: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub total_bytes: u64,
+    pub avg_rate_bps: Option<f64>,
     pub estimated_bytes: Option<u64>,
 }
 
@@ -66,6 +67,7 @@ pub struct MonthStatus {
     pub tx_bytes: u64,
     pub total_bytes: u64,
     pub daily_avg_bytes: f64,
+    pub avg_rate_bps: Option<f64>,
     pub estimated_bytes: Option<u64>,
 }
 
@@ -329,20 +331,22 @@ impl fmt::Display for HistoryGranularity {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HistoryServiceRow {
     pub unit: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub total_bytes: u64,
+    pub avg_rate_bps: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HistoryRow {
     pub period: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub total_bytes: u64,
+    pub avg_rate_bps: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<HistoryServiceRow>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -359,7 +363,7 @@ pub struct HistoryQuery {
     pub by_service: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct HistoryReport {
     pub schema_version: u32,
     pub interface: String,
@@ -373,6 +377,7 @@ pub struct HistoryReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_end: Option<String>,
     pub total: ByteCount,
+    pub avg_rate_bps: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub begin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -387,17 +392,18 @@ pub struct HistoryReport {
     pub collect_health: Option<HealthSurface>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AllHistoryEntry {
     pub interface: String,
     pub primary: bool,
     pub missing: bool,
     pub limit: u32,
     pub total: ByteCount,
+    pub avg_rate_bps: Option<f64>,
     pub rows: Vec<HistoryRow>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AllHistoryReport {
     pub schema_version: u32,
     pub timezone: String,
@@ -717,41 +723,17 @@ fn build_status_from_snapshot(
         }
     }
 
-    let (updated_at, missing, anomalies, obs_ts) = match &snapshot.state {
-        Some(state) => {
-            let mut is_missing = false;
-            let mut obs_ts: Option<Timestamp> = None;
-            for iface in ifaces {
-                let cursor = state.cursors.interfaces.get(*iface);
-                if let Some(c) = cursor {
-                    let ts = c.wall_time.parse::<Timestamp>().map_err(|err| {
-                        ReportError::new(format!(
-                            "invalid cursor wall_time '{}': {err}",
-                            c.wall_time
-                        ))
-                    })?;
-                    obs_ts = Some(match obs_ts {
-                        Some(prev) => prev.max(ts),
-                        None => ts,
-                    });
-                }
-                if is_interface_missing(state, iface) {
-                    is_missing = true;
-                }
-            }
-            (
-                state.updated_at.clone(),
-                is_missing,
-                state.anomalies.clone(),
-                obs_ts,
-            )
-        }
-        None => (None, false, AnomalyCounts::default(), None),
-    };
+    let state = snapshot.state.as_ref();
+    let updated_at = state.and_then(|s| s.updated_at.clone());
+    let missing = any_interface_missing(state, ifaces);
+    let anomalies = state.map(|s| s.anomalies.clone()).unwrap_or_default();
+    let obs_ts = latest_obs_ts(state, ifaces)?;
 
     let day_elapsed = day_elapsed_secs(today, obs_ts, tz)?;
     let month_elapsed = month_elapsed_secs(period, obs_ts, tz)?;
 
+    let today_avg_rate_bps = avg_rate_bps(today_bytes.total(), day_elapsed.map(|(e, _)| e));
+    let month_avg_rate_bps = avg_rate_bps(month_bytes.total(), month_elapsed.map(|(e, _)| e));
     let today_est = day_elapsed
         .and_then(|(elapsed, total)| linear_estimate(today_bytes.total(), elapsed, total));
     let month_est = month_elapsed
@@ -814,6 +796,7 @@ fn build_status_from_snapshot(
             rx_bytes: today_bytes.rx_bytes,
             tx_bytes: today_bytes.tx_bytes,
             total_bytes: today_bytes.total(),
+            avg_rate_bps: today_avg_rate_bps,
             estimated_bytes: today_est,
         },
         month: MonthStatus {
@@ -824,6 +807,7 @@ fn build_status_from_snapshot(
             tx_bytes: month_bytes.tx_bytes,
             total_bytes: month_bytes.total(),
             daily_avg_bytes,
+            avg_rate_bps: month_avg_rate_bps,
             estimated_bytes: month_est,
         },
         yesterday,
@@ -1035,6 +1019,19 @@ fn load_history_snapshot(
     }
 }
 
+struct HistoryRateContext<'a> {
+    today: Date,
+    obs_ts: Option<Timestamp>,
+    tz: &'a TimeZone,
+}
+
+struct BuiltHistoryRows {
+    rows: Vec<HistoryRow>,
+    total: ByteCount,
+    avg_rate_bps: Option<f64>,
+    report_limit: u32,
+}
+
 fn build_history_rows(
     days: &BTreeMap<Date, crate::ledger::DayBucket>,
     ifaces: &[&str],
@@ -1042,11 +1039,12 @@ fn build_history_rows(
     query: HistoryQuery,
     reset_day: u8,
     has_range_or_top: bool,
-) -> Result<(Vec<HistoryRow>, ByteCount, u32), ReportError> {
-    let (rows, report_limit) = if has_range_or_top {
-        let mut out = collect_daily_rows(days, ifaces, configured, query.by_service)?;
+    rate_ctx: &HistoryRateContext<'_>,
+) -> Result<BuiltHistoryRows, ReportError> {
+    let (rows_with_secs, report_limit) = if has_range_or_top {
+        let mut out = collect_daily_rows(days, ifaces, configured, query.by_service, rate_ctx)?;
         if let Some(top) = query.top {
-            out.sort_by(|a, b| {
+            out.sort_by(|(a, _), (b, _)| {
                 b.total_bytes
                     .cmp(&a.total_bytes)
                     .then_with(|| b.period.cmp(&a.period))
@@ -1060,28 +1058,69 @@ fn build_history_rows(
     } else {
         let out = match query.granularity {
             HistoryGranularity::Daily => {
-                collect_daily_rows(days, ifaces, configured, query.by_service)?
+                collect_daily_rows(days, ifaces, configured, query.by_service, rate_ctx)?
             }
             HistoryGranularity::Weekly => {
-                collect_weekly_rows(days, ifaces, configured, query.by_service)?
+                collect_weekly_rows(days, ifaces, configured, query.by_service, rate_ctx)?
             }
-            HistoryGranularity::Monthly => {
-                collect_monthly_rows(days, ifaces, configured, reset_day, query.by_service)?
-            }
+            HistoryGranularity::Monthly => collect_monthly_rows(
+                days,
+                ifaces,
+                configured,
+                reset_day,
+                query.by_service,
+                rate_ctx,
+            )?,
             HistoryGranularity::Yearly => {
-                collect_yearly_rows(days, ifaces, configured, query.by_service)?
+                collect_yearly_rows(days, ifaces, configured, query.by_service, rate_ctx)?
             }
         };
         (out, query.limit)
     };
 
     let mut total_traffic = TrafficBytes::ZERO;
-    for row in &rows {
+    let mut rate_bytes: u64 = 0;
+    let mut total_elapsed_secs: u64 = 0;
+    let mut rows = Vec::with_capacity(rows_with_secs.len());
+    for (row, elapsed_secs) in rows_with_secs {
         total_traffic.add_assign(TrafficBytes::new(row.rx_bytes, row.tx_bytes));
+        if let Some(secs) = elapsed_secs {
+            rate_bytes = rate_bytes.saturating_add(row.total_bytes);
+            total_elapsed_secs = total_elapsed_secs.saturating_add(secs);
+        }
+        rows.push(row);
     }
     let total = ByteCount::from_traffic(total_traffic);
+    let total_avg_rate_bps = avg_rate_bps(rate_bytes, Some(total_elapsed_secs));
 
-    Ok((rows, total, report_limit))
+    Ok(BuiltHistoryRows {
+        rows,
+        total,
+        avg_rate_bps: total_avg_rate_bps,
+        report_limit,
+    })
+}
+
+fn latest_obs_ts(
+    state: Option<&CurrentState>,
+    ifaces: &[&str],
+) -> Result<Option<Timestamp>, ReportError> {
+    let Some(state) = state else {
+        return Ok(None);
+    };
+    let mut obs_ts: Option<Timestamp> = None;
+    for iface in ifaces {
+        if let Some(c) = state.cursors.interfaces.get(*iface) {
+            let ts = c.wall_time.parse::<Timestamp>().map_err(|err| {
+                ReportError::new(format!("invalid cursor wall_time '{}': {err}", c.wall_time))
+            })?;
+            obs_ts = Some(match obs_ts {
+                Some(prev) => prev.max(ts),
+                None => ts,
+            });
+        }
+    }
+    Ok(obs_ts)
 }
 
 fn is_interface_missing(state: &CurrentState, iface: &str) -> bool {
@@ -1123,18 +1162,27 @@ pub fn build_history_with_query(
         )));
     }
 
+    let tz = config.timezone();
+    let today = now_ts.to_zoned_datetime(tz.clone()).date();
     let loaded = load_history_snapshot(config, query, now_ts, store)?;
+    let state = loaded.snapshot.state.as_ref();
+    let obs_ts = latest_obs_ts(state, &selection.interfaces)?;
+    let rate_ctx = HistoryRateContext {
+        today,
+        obs_ts,
+        tz: &tz,
+    };
     let configured = config.services.units.as_slice();
-    let (rows, total, report_limit) = build_history_rows(
+    let built = build_history_rows(
         &loaded.snapshot.days,
         &selection.interfaces,
         configured,
         query,
         config.cycle.reset_day,
         loaded.has_range_or_top,
+        &rate_ctx,
     )?;
 
-    let state = loaded.snapshot.state.as_ref();
     let updated_at = state.and_then(|s| s.updated_at.clone());
     let missing = any_interface_missing(state, &selection.interfaces);
     let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
@@ -1152,14 +1200,15 @@ pub fn build_history_with_query(
         updated_at,
         missing,
         granularity: query.granularity,
-        limit: report_limit,
+        limit: built.report_limit,
         window_start: loaded.window_start,
         window_end: loaded.window_end,
-        total,
+        total: built.total,
+        avg_rate_bps: built.avg_rate_bps,
         begin: query.begin.map(|d| d.to_string()),
         end: query.end.map(|d| d.to_string()),
         top: query.top,
-        rows,
+        rows: built.rows,
         stale,
         stale_age_seconds,
         collect_health,
@@ -1178,6 +1227,8 @@ pub fn build_all_history_with_query(
         ));
     }
 
+    let tz = config.timezone();
+    let today = now_ts.to_zoned_datetime(tz.clone()).date();
     let loaded = load_history_snapshot(config, query, now_ts, store)?;
     let state = loaded.snapshot.state.as_ref();
     let updated_at = state.and_then(|s| s.updated_at.clone());
@@ -1186,21 +1237,29 @@ pub fn build_all_history_with_query(
     let mut interfaces = Vec::with_capacity(config.interfaces.len());
     for iface in &config.interfaces {
         let single = [iface.name.as_str()];
-        let (rows, total, report_limit) = build_history_rows(
+        let obs_ts = latest_obs_ts(state, &single)?;
+        let rate_ctx = HistoryRateContext {
+            today,
+            obs_ts,
+            tz: &tz,
+        };
+        let built = build_history_rows(
             &loaded.snapshot.days,
             &single,
             &[],
             query,
             config.cycle.reset_day,
             loaded.has_range_or_top,
+            &rate_ctx,
         )?;
         interfaces.push(AllHistoryEntry {
             interface: iface.name.clone(),
             primary: iface.primary,
             missing: any_interface_missing(state, &single),
-            limit: report_limit,
-            total,
-            rows,
+            limit: built.report_limit,
+            total: built.total,
+            avg_rate_bps: built.avg_rate_bps,
+            rows: built.rows,
         });
     }
 
@@ -1225,7 +1284,8 @@ fn collect_daily_rows(
     ifaces: &[&str],
     configured: &[String],
     by_service: bool,
-) -> Result<Vec<HistoryRow>, ReportError> {
+    rate_ctx: &HistoryRateContext<'_>,
+) -> Result<Vec<(HistoryRow, Option<u64>)>, ReportError> {
     let mut out = Vec::new();
     for (date, bucket) in days {
         let mut sum = TrafficBytes::ZERO;
@@ -1237,11 +1297,22 @@ fn collect_daily_rows(
             }
         }
         let iface_bytes = if found { Some(sum) } else { None };
+        let tomorrow = date
+            .tomorrow()
+            .map_err(|err| ReportError::new(format!("date overflow after {date}: {err}")))?;
+        let elapsed_secs = date_range_elapsed_secs(
+            *date,
+            tomorrow,
+            rate_ctx.today,
+            rate_ctx.obs_ts,
+            rate_ctx.tz,
+        )?;
         let breakdown = if by_service {
             history_breakdown(
                 configured,
                 iface_bytes.unwrap_or(TrafficBytes::ZERO),
                 &bucket.services,
+                elapsed_secs,
             )?
         } else {
             None
@@ -1250,7 +1321,10 @@ fn collect_daily_rows(
             continue;
         }
         let bytes = iface_bytes.unwrap_or(TrafficBytes::ZERO);
-        out.push(history_row(date.to_string(), bytes, breakdown));
+        out.push((
+            history_row(date.to_string(), bytes, elapsed_secs, breakdown),
+            elapsed_secs,
+        ));
     }
     Ok(out)
 }
@@ -1259,18 +1333,25 @@ fn format_iso_week(year: i16, week: i8) -> String {
     format!("{year:04}-W{week:02}")
 }
 
-fn collect_grouped_rows<K, KeyFn, LabelFn>(
+fn iso_week_monday(date: Date) -> Result<Date, ReportError> {
+    let monday_offset = i64::from(date.weekday().to_monday_zero_offset());
+    date.checked_sub(monday_offset.days())
+        .map_err(|err| ReportError::new(format!("invalid week start for {date}: {err}")))
+}
+
+fn collect_grouped_rows<K, KeyFn, MetaFn>(
     days: &BTreeMap<Date, crate::ledger::DayBucket>,
     ifaces: &[&str],
     configured: &[String],
     by_service: bool,
+    rate_ctx: &HistoryRateContext<'_>,
     mut key_fn: KeyFn,
-    mut label_fn: LabelFn,
-) -> Result<Vec<HistoryRow>, ReportError>
+    mut meta_fn: MetaFn,
+) -> Result<Vec<(HistoryRow, Option<u64>)>, ReportError>
 where
     K: Ord + Copy,
     KeyFn: FnMut(Date) -> Result<K, ReportError>,
-    LabelFn: FnMut(K) -> String,
+    MetaFn: FnMut(K) -> Result<(String, Date, Date), ReportError>,
 {
     let mut by_group: BTreeMap<K, TrafficBytes> = BTreeMap::new();
     let mut by_group_services: BTreeMap<K, BTreeMap<String, TrafficBytes>> = BTreeMap::new();
@@ -1294,15 +1375,31 @@ where
         .map(|key| {
             let bytes = by_group.get(&key).copied().unwrap_or_default();
             let services = by_group_services.get(&key);
+            let (label, start_date, next_start_date) = meta_fn(key)?;
+            let elapsed_secs = date_range_elapsed_secs(
+                start_date,
+                next_start_date,
+                rate_ctx.today,
+                rate_ctx.obs_ts,
+                rate_ctx.tz,
+            )?;
             let breakdown = if by_service {
-                history_breakdown(configured, bytes, services.unwrap_or(&empty_services))?
+                history_breakdown(
+                    configured,
+                    bytes,
+                    services.unwrap_or(&empty_services),
+                    elapsed_secs,
+                )?
             } else {
                 None
             };
             if !by_group.contains_key(&key) && breakdown.is_none() {
                 return Ok(None);
             }
-            Ok(Some(history_row(label_fn(key), bytes, breakdown)))
+            Ok(Some((
+                history_row(label, bytes, elapsed_secs, breakdown),
+                elapsed_secs,
+            )))
         })
         .collect::<Result<Vec<_>, ReportError>>()
         .map(|rows| rows.into_iter().flatten().collect())
@@ -1313,17 +1410,22 @@ fn collect_weekly_rows(
     ifaces: &[&str],
     configured: &[String],
     by_service: bool,
-) -> Result<Vec<HistoryRow>, ReportError> {
+    rate_ctx: &HistoryRateContext<'_>,
+) -> Result<Vec<(HistoryRow, Option<u64>)>, ReportError> {
     collect_grouped_rows(
         days,
         ifaces,
         configured,
         by_service,
-        |date| {
-            let iso = date.iso_week_date();
-            Ok((iso.year(), iso.week()))
+        rate_ctx,
+        iso_week_monday,
+        |monday| {
+            let iso = monday.iso_week_date();
+            let next_monday = monday
+                .checked_add(7.days())
+                .map_err(|err| ReportError::new(format!("invalid week end for {monday}: {err}")))?;
+            Ok((format_iso_week(iso.year(), iso.week()), monday, next_monday))
         },
-        |(year, week)| format_iso_week(year, week),
     )
 }
 
@@ -1333,14 +1435,16 @@ fn collect_monthly_rows(
     configured: &[String],
     reset_day: u8,
     by_service: bool,
-) -> Result<Vec<HistoryRow>, ReportError> {
+    rate_ctx: &HistoryRateContext<'_>,
+) -> Result<Vec<(HistoryRow, Option<u64>)>, ReportError> {
     collect_grouped_rows(
         days,
         ifaces,
         configured,
         by_service,
+        rate_ctx,
         |date| cycle_period_for_date(date, reset_day),
-        |period| period.label(reset_day),
+        |period| Ok((period.label(reset_day), period.start, period.next_start)),
     )
 }
 
@@ -1349,14 +1453,26 @@ fn collect_yearly_rows(
     ifaces: &[&str],
     configured: &[String],
     by_service: bool,
-) -> Result<Vec<HistoryRow>, ReportError> {
+    rate_ctx: &HistoryRateContext<'_>,
+) -> Result<Vec<(HistoryRow, Option<u64>)>, ReportError> {
     collect_grouped_rows(
         days,
         ifaces,
         configured,
         by_service,
+        rate_ctx,
         |date| Ok(date.year()),
-        |year| format!("{year:04}"),
+        |year| {
+            let start = Date::new(year, 1, 1)
+                .map_err(|err| ReportError::new(format!("invalid year start {year}: {err}")))?;
+            let next_year = year
+                .checked_add(1)
+                .ok_or_else(|| ReportError::new(format!("year overflow after {year}")))?;
+            let next_start = Date::new(next_year, 1, 1).map_err(|err| {
+                ReportError::new(format!("invalid next year start {next_year}: {err}"))
+            })?;
+            Ok((format!("{year:04}"), start, next_start))
+        },
     )
 }
 
@@ -1424,6 +1540,7 @@ fn history_breakdown(
     configured: &[String],
     primary: TrafficBytes,
     services: &BTreeMap<String, TrafficBytes>,
+    elapsed_secs: Option<u64>,
 ) -> Result<Option<HistoryBreakdown>, ReportError> {
     let Some(unattributed) = reconcile(primary, services)? else {
         return Ok(None);
@@ -1432,11 +1549,13 @@ fn history_breakdown(
         .into_iter()
         .map(|unit| {
             let bytes = services.get(&unit).copied().unwrap_or_default();
+            let total_bytes = bytes.total();
             HistoryServiceRow {
                 unit,
                 rx_bytes: bytes.rx_bytes,
                 tx_bytes: bytes.tx_bytes,
-                total_bytes: bytes.total(),
+                total_bytes,
+                avg_rate_bps: avg_rate_bps(total_bytes, elapsed_secs),
             }
         })
         .collect();
@@ -1446,17 +1565,20 @@ fn history_breakdown(
 fn history_row(
     period: String,
     bytes: TrafficBytes,
+    elapsed_secs: Option<u64>,
     breakdown: Option<HistoryBreakdown>,
 ) -> HistoryRow {
     let (services, unattributed) = match breakdown {
         Some(breakdown) => (Some(breakdown.rows), Some(breakdown.unattributed)),
         None => (None, None),
     };
+    let total_bytes = bytes.total();
     HistoryRow {
         period,
         rx_bytes: bytes.rx_bytes,
         tx_bytes: bytes.tx_bytes,
-        total_bytes: bytes.total(),
+        total_bytes,
+        avg_rate_bps: avg_rate_bps(total_bytes, elapsed_secs),
         services,
         unattributed,
     }
@@ -1599,6 +1721,51 @@ fn period_count(
     None
 }
 
+fn avg_rate_bps(total_bytes: u64, elapsed_secs: Option<u64>) -> Option<f64> {
+    let elapsed = elapsed_secs.filter(|&secs| secs > 0)?;
+    Some((total_bytes as f64) / (elapsed as f64))
+}
+
+fn date_range_timestamps(
+    start_date: Date,
+    next_start_date: Date,
+    tz: &TimeZone,
+) -> Result<(Timestamp, Timestamp), ReportError> {
+    let start = start_date
+        .to_zoned_datetime(tz.clone())
+        .map_err(|err| ReportError::new(format!("failed to resolve start of {start_date}: {err}")))?
+        .timestamp();
+    let end = next_start_date
+        .to_zoned_datetime(tz.clone())
+        .map_err(|err| {
+            ReportError::new(format!(
+                "failed to resolve start of {next_start_date}: {err}"
+            ))
+        })?
+        .timestamp();
+    Ok((start, end))
+}
+
+fn date_range_elapsed_secs(
+    start_date: Date,
+    next_start_date: Date,
+    today: Date,
+    obs_ts: Option<Timestamp>,
+    tz: &TimeZone,
+) -> Result<Option<u64>, ReportError> {
+    let (start, end) = date_range_timestamps(start_date, next_start_date, tz)?;
+    if today < start_date {
+        return Ok(None);
+    }
+    if today < next_start_date {
+        return Ok(period_elapsed_secs(start, end, obs_ts)
+            .map(|(elapsed, _)| elapsed)
+            .filter(|&secs| secs > 0));
+    }
+    let total = u64::try_from((end.as_second() - start.as_second()).max(1)).unwrap_or(1);
+    Ok(Some(total))
+}
+
 fn period_elapsed_secs(
     start: Timestamp,
     end: Timestamp,
@@ -1618,17 +1785,10 @@ fn day_elapsed_secs(
     obs_ts: Option<Timestamp>,
     tz: &TimeZone,
 ) -> Result<Option<(u64, u64)>, ReportError> {
-    let start = today
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| ReportError::new(format!("failed to resolve start of {today}: {err}")))?
-        .timestamp();
     let tomorrow = today
         .tomorrow()
         .map_err(|err| ReportError::new(format!("date overflow after {today}: {err}")))?;
-    let end = tomorrow
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| ReportError::new(format!("failed to resolve start of {tomorrow}: {err}")))?
-        .timestamp();
+    let (start, end) = date_range_timestamps(today, tomorrow, tz)?;
     Ok(period_elapsed_secs(start, end, obs_ts))
 }
 
@@ -1763,27 +1923,7 @@ fn month_elapsed_secs(
     obs_ts: Option<Timestamp>,
     tz: &TimeZone,
 ) -> Result<Option<(u64, u64)>, ReportError> {
-    let start = period
-        .start
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| {
-            ReportError::new(format!(
-                "failed to resolve start of {}: {err}",
-                period.start
-            ))
-        })?
-        .timestamp();
-    let end = period
-        .next_start
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| {
-            ReportError::new(format!(
-                "failed to resolve start of {}: {err}",
-                period.next_start
-            ))
-        })?
-        .timestamp();
-
+    let (start, end) = date_range_timestamps(period.start, period.next_start, tz)?;
     Ok(period_elapsed_secs(start, end, obs_ts))
 }
 
@@ -1876,6 +2016,63 @@ mod tests {
         let report = build_status(&cfg, None, spring_obs, &store).unwrap();
         // 1h into a 23h day, not a 24h day: 1000 * 23 = 23000.
         assert_eq!(report.today.estimated_bytes, Some(23_000));
+        assert!(
+            (report.today.avg_rate_bps.unwrap() - (1_000.0 / 3_600.0)).abs() < 1e-9,
+            "{:?}",
+            report.today.avg_rate_bps
+        );
+
+        // Completed DST days (23h spring-forward and 25h fall-back) use exact timezone seconds.
+        let dst_hist_dir = temp_dir("dst-history-rate");
+        let dst_cfg = test_config(&dst_hist_dir, "America/New_York");
+        let dst_store = LedgerStore::new(&dst_hist_dir);
+        let lock = dst_store.lock_exclusive().unwrap();
+        let mut b_spring = DayBucket::new(spring);
+        b_spring.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(82_800 * 10, 0),
+        );
+        let mut b_fall = DayBucket::new(fall);
+        b_fall.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(90_000 * 20, 0),
+        );
+        let mut dst_state = CurrentState::empty();
+        dst_state.seq = 1;
+        dst_state.updated_at = Some("2026-11-02T12:00:00Z".to_string());
+        dst_store
+            .commit(
+                &lock,
+                &BTreeMap::from([(spring, b_spring), (fall, b_fall)]),
+                &dst_state,
+            )
+            .unwrap();
+        drop(lock);
+        let after_fall: Timestamp = "2026-11-02T12:00:00Z".parse().unwrap();
+        let dst_hist = build_history_with_query(
+            &dst_cfg,
+            None,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: 365,
+                begin: Some(spring),
+                end: Some(fall),
+                top: None,
+                by_service: false,
+            },
+            after_fall,
+            &dst_store,
+        )
+        .unwrap();
+        assert_eq!(dst_hist.rows.len(), 2);
+        // Spring-forward day has 23h = 82,800s -> 10 B/s
+        assert!((dst_hist.rows[0].avg_rate_bps.unwrap() - 10.0).abs() < 1e-9);
+        // Fall-back day has 25h = 90,000s -> 20 B/s
+        assert!((dst_hist.rows[1].avg_rate_bps.unwrap() - 20.0).abs() < 1e-9);
+        // Total spans 82,800 + 90,000 = 172,800s
+        let expected_total_rate = (82_800.0 * 10.0 + 90_000.0 * 20.0) / 172_800.0;
+        assert!((dst_hist.avg_rate_bps.unwrap() - expected_total_rate).abs() < 1e-9);
+        let _ = fs::remove_dir_all(&dst_hist_dir);
 
         let clamp_dir = temp_dir("estimate-clamp");
         let clamp_cfg = test_config(&clamp_dir, "UTC");
