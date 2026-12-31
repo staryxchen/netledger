@@ -169,7 +169,7 @@ eth0 today=18.42 GiB (rx=6.10 GiB tx=12.32 GiB) month=74.15 GiB avg=20.28 GiB/d 
 1;interface;today_date;today_rx_bytes;today_tx_bytes;today_total_bytes;today_estimated_bytes;month_period;month_rx_bytes;month_tx_bytes;month_total_bytes;month_daily_avg_bytes;month_estimated_bytes;missing;stale
 ```
 
-`--csv` 输出带固定 16 列表头的 RFC-4180 CSV（每块网卡一行，`--all --csv` 仅输出一次表头），字段均为原始字节，缺失的 `updated_at` 或估算值输出空单元格：
+`--csv` 输出带固定 16 列表头的 RFC-4180 CSV（每块网卡一行，`--all --csv` 仅输出一次表头），字段均为原始字节，缺失的 `updated_at` 或估算值输出空单元格，`missing` 和 `stale` 输出 `0` 或 `1`：
 
 ```text
 interface,timezone,updated_at,missing,stale,today_date,today_rx_bytes,today_tx_bytes,today_total_bytes,today_estimated_bytes,month_period,month_rx_bytes,month_tx_bytes,month_total_bytes,month_daily_avg_bytes,month_estimated_bytes

@@ -163,8 +163,23 @@ or
 .TP
 .B \-\-oneline
 Render a headerless semicolon-delimited 15-column raw-byte summary (one line
-per interface, schema version 1):
-.BR 1;interface;today_date;today_rx_bytes;today_tx_bytes;today_total_bytes;today_estimated_bytes;month_period;month_rx_bytes;month_tx_bytes;month_total_bytes;month_daily_avg_bytes;month_estimated_bytes;missing;stale .
+per interface, schema version 1) with fields:
+.BR 1 ,
+.BR interface ,
+.BR today_date ,
+.BR today_rx_bytes ,
+.BR today_tx_bytes ,
+.BR today_total_bytes ,
+.BR today_estimated_bytes ,
+.BR month_period ,
+.BR month_rx_bytes ,
+.BR month_tx_bytes ,
+.BR month_total_bytes ,
+.BR month_daily_avg_bytes ,
+.BR month_estimated_bytes ,
+.BR missing ,
+and
+.BR stale .
 Unavailable estimates are empty fields,
 .B missing
 and
@@ -187,7 +202,14 @@ Emit RFC-4180 CSV output with a single 16-column header and raw-byte rows
 (one row per interface).
 Unavailable
 .B updated_at
-or estimate fields are empty cells.
+or estimate fields are empty cells, and
+.B missing
+and
+.B stale
+are
+.B 0
+or
+.BR 1 .
 Cannot be combined with
 .BR \-\-compact ,
 .BR \-\-oneline ,
