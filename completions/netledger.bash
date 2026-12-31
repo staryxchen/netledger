@@ -30,6 +30,9 @@ _netledger_complete_opt_value() {
     -i|--interface)
       mapfile -t COMPREPLY < <(compgen -W "$(_netledger_interfaces)" -- "$val")
       ;;
+    --mode)
+      mapfile -t COMPREPLY < <(compgen -W "rate transfer" -- "$val")
+      ;;
     --timezone|--days|--weeks|--months|--years|--begin|--end|--top|--interval|--duration)
       COMPREPLY=()
       return 0
@@ -170,7 +173,7 @@ _netledger() {
   while ((i < COMP_CWORD)); do
     word="${COMP_WORDS[i]}"
     case "$word" in
-      -c|--config|-i|--interface|--timezone|--data-dir|--days|--weeks|--months|--years|--begin|--end|--top|--interval|--duration|--output)
+      -c|--config|-i|--interface|--timezone|--data-dir|--days|--weeks|--months|--years|--begin|--end|--top|--interval|--duration|--mode|--output)
         seen_opts+="${word} "
         if [[ "$word" == --* ]] && ((i + 1 < COMP_CWORD)) && [[ "${COMP_WORDS[i + 1]}" == "=" ]]; then
           ((i += 3))
@@ -264,7 +267,7 @@ _netledger() {
       mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
       ;;
     live)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --interval --duration --stream --json -h --help
+      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --interval --duration --mode --stream --json -h --help
       mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
       ;;
     metrics)

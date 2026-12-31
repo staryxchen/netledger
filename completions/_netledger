@@ -104,6 +104,7 @@ _netledger() {
             '(-i --interface)'{-i,--interface=}'[Target interface or iface1+iface2 merge]:interface:_netledger_interfaces' \
             '--interval=[Polling interval in seconds (1..=60)]:seconds:' \
             '--duration=[Stop live monitoring after N seconds (1..=86400)]:seconds:' \
+            '--mode=[Display mode (rate or transfer)]:mode:(rate transfer)' \
             '(--json)--stream[Emit timestamped line-by-line text]' \
             '(--stream)--json[Emit newline-delimited JSON output]' \
             '(-h --help)'{-h,--help}'[Print help message]'

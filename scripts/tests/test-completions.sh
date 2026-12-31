@@ -377,17 +377,36 @@ done
 assert_reply_contains "history --top --" "--begin"
 assert_reply_contains "history --top --" "--end"
 
-# 6e. live: --stream <-> --json
+# 6e. live: --stream <-> --json and --mode completion
 run_complete 3 netledger live --stream "--"
 assert_reply_not_contains "live --stream --" "--stream"
 assert_reply_not_contains "live --stream --" "--json"
 assert_reply_contains "live --stream --" "--interval"
 assert_reply_contains "live --stream --" "--duration"
+assert_reply_contains "live --stream --" "--mode"
 
 run_complete 3 netledger live --json "--"
 assert_reply_not_contains "live --json --" "--json"
 assert_reply_not_contains "live --json --" "--stream"
 assert_reply_contains "live --json --" "--interval"
+assert_reply_contains "live --json --" "--mode"
+
+run_complete 3 netledger live --mode ""
+assert_reply_contains "live --mode <TAB>" "rate"
+assert_reply_contains "live --mode <TAB>" "transfer"
+assert_compopt_filenames "live --mode <TAB>" 0
+
+run_complete 3 netledger live --mode "="
+assert_reply_contains "live --mode= <TAB>" "rate"
+assert_reply_contains "live --mode= <TAB>" "transfer"
+
+run_complete 4 netledger live --mode "=" "tr"
+assert_reply_contains "live --mode=tr" "transfer"
+assert_reply_not_contains "live --mode=tr" "rate"
+
+run_complete 2 netledger live "--mode=ra"
+assert_reply_contains "single-word --mode=ra" "--mode=rate"
+assert_reply_not_contains "single-word --mode=ra" "--mode=transfer"
 
 # 6f. Edge cases: option-like values after value-taking options must not trigger exclusions
 run_complete 4 netledger status --config --compact "--"

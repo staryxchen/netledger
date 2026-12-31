@@ -372,6 +372,8 @@ fn spec_flush(prev: &[UnitSlot], observed: &[UnitSlot]) -> (Vec<RawCounterSample
                     entity: EntityKey::Service(obs.unit.clone()),
                     rx_bytes: obs.rx_bytes,
                     tx_bytes: obs.tx_bytes,
+                    rx_packets: 0,
+                    tx_packets: 0,
                     generation_id: obs.generation_id,
                 });
                 slots.push(obs.clone());
@@ -381,6 +383,8 @@ fn spec_flush(prev: &[UnitSlot], observed: &[UnitSlot]) -> (Vec<RawCounterSample
                     entity: EntityKey::Service(obs.unit.clone()),
                     rx_bytes: obs.rx_bytes,
                     tx_bytes: obs.tx_bytes,
+                    rx_packets: 0,
+                    tx_packets: 0,
                     generation_id: obs.generation_id,
                 });
                 slots.push(obs.clone());
@@ -390,6 +394,8 @@ fn spec_flush(prev: &[UnitSlot], observed: &[UnitSlot]) -> (Vec<RawCounterSample
                     entity: EntityKey::Service(obs.unit.clone()),
                     rx_bytes: obs.rx_bytes,
                     tx_bytes: obs.tx_bytes,
+                    rx_packets: 0,
+                    tx_packets: 0,
                     generation_id: prev.generation_id,
                 });
                 slots.push(UnitSlot {
@@ -407,6 +413,8 @@ fn spec_flush(prev: &[UnitSlot], observed: &[UnitSlot]) -> (Vec<RawCounterSample
                 entity: EntityKey::Service(prev.unit.clone()),
                 rx_bytes: prev.rx_bytes,
                 tx_bytes: prev.tx_bytes,
+                rx_packets: 0,
+                tx_packets: 0,
                 generation_id: prev.generation_id,
             });
         }
@@ -840,6 +848,8 @@ impl World {
                     entity: iface(nic.name),
                     rx_bytes: nic.rx,
                     tx_bytes: nic.tx,
+                    rx_packets: 0,
+                    tx_packets: 0,
                     generation_id: nic.ifindex,
                 });
             }
@@ -1540,6 +1550,8 @@ fn subsecond_boot_gap_records_one_wrap_and_keeps_the_bytes() {
         entity: iface("eth0"),
         rx_bytes: prev,
         tx_bytes: 1,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
@@ -1553,6 +1565,8 @@ fn subsecond_boot_gap_records_one_wrap_and_keeps_the_bytes() {
         entity: iface("eth0"),
         rx_bytes: 0,
         tx_bytes: 1,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     let outcome = sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
@@ -1735,12 +1749,16 @@ fn partial_files_keep_the_last_commit_without_double_applying() {
             entity: iface("eth0"),
             rx_bytes: 1_000,
             tx_bytes: 2_000,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id: 2,
         },
         RawCounterSample {
             entity: service("app.service"),
             rx_bytes: 100,
             tx_bytes: 100,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id: 7,
         },
     ]);
@@ -1756,12 +1774,16 @@ fn partial_files_keep_the_last_commit_without_double_applying() {
             entity: iface("eth0"),
             rx_bytes: 1_600,
             tx_bytes: 2_800,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id: 2,
         },
         RawCounterSample {
             entity: service("app.service"),
             rx_bytes: 180,
             tx_bytes: 240,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id: 7,
         },
     ]);
@@ -1777,12 +1799,16 @@ fn partial_files_keep_the_last_commit_without_double_applying() {
             entity: iface("eth0"),
             rx_bytes: 2_200,
             tx_bytes: 3_400,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id: 2,
         },
         RawCounterSample {
             entity: service("app.service"),
             rx_bytes: 200,
             tx_bytes: 260,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id: 7,
         },
     ]);
@@ -1849,12 +1875,16 @@ fn partial_files_keep_the_last_commit_without_double_applying() {
             entity: iface("eth0"),
             rx_bytes: 2_200,
             tx_bytes: 3_400,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id: 2,
         },
         RawCounterSample {
             entity: service("app.service"),
             rx_bytes: 200,
             tx_bytes: 260,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id: 7,
         },
     ]);
@@ -1890,6 +1920,8 @@ fn interrupted_forward_commit_applies_once_and_then_samples_only_the_new_delta()
         entity: iface("eth0"),
         rx_bytes: 500,
         tx_bytes: 800,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
@@ -1902,6 +1934,8 @@ fn interrupted_forward_commit_applies_once_and_then_samples_only_the_new_delta()
         entity: iface("eth0"),
         rx_bytes: 900,
         tx_bytes: 1_000,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
@@ -1961,6 +1995,8 @@ fn interrupted_forward_commit_applies_once_and_then_samples_only_the_new_delta()
         entity: iface("eth0"),
         rx_bytes: 910,
         tx_bytes: 1_010,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     let outcome = sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
@@ -2042,6 +2078,8 @@ fn reboot_boot_wall_inside_the_gap_splits_across_midnight() {
         entity: iface("eth0"),
         rx_bytes: 1_000,
         tx_bytes: 1,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
@@ -2057,6 +2095,8 @@ fn reboot_boot_wall_inside_the_gap_splits_across_midnight() {
         entity: iface("eth0"),
         rx_bytes: 4_000,
         tx_bytes: 3,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     let outcome = sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
@@ -2089,6 +2129,8 @@ fn equal_wall_time_on_reboot_is_not_a_clock_jump() {
         entity: iface("eth0"),
         rx_bytes: 100,
         tx_bytes: 100,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
@@ -2102,6 +2144,8 @@ fn equal_wall_time_on_reboot_is_not_a_clock_jump() {
         entity: iface("eth0"),
         rx_bytes: 500,
         tx_bytes: 700,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     let outcome = sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
@@ -2133,6 +2177,8 @@ fn stationary_wall_with_boottime_progress_is_not_a_clock_jump() {
         entity: iface("eth0"),
         rx_bytes: 1_000,
         tx_bytes: 2_000,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
@@ -2146,6 +2192,8 @@ fn stationary_wall_with_boottime_progress_is_not_a_clock_jump() {
         entity: iface("eth0"),
         rx_bytes: 1_100,
         tx_bytes: 2_050,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     let outcome = sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();
@@ -2171,6 +2219,8 @@ fn backward_day_with_no_entity_delta_still_counts_one_clock_jump() {
         entity: iface("eth0"),
         rx_bytes: 1_000,
         tx_bytes: 2_000,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: 2,
     }]);
     let baseline = sample_once_with(&cfg, &source, &clock, &store, SamplePurpose::Collect).unwrap();

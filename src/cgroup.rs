@@ -925,6 +925,8 @@ pub fn flush_then_reset(
                     entity: EntityKey::Service(obs.unit.clone()),
                     rx_bytes: obs.rx_bytes,
                     tx_bytes: obs.tx_bytes,
+                    rx_packets: 0,
+                    tx_packets: 0,
                     generation_id: prev.generation_id,
                 });
                 slots.push(UnitSlot {
@@ -970,6 +972,8 @@ fn sample_from_slot(slot: &UnitSlot) -> RawCounterSample {
         entity: EntityKey::Service(slot.unit.clone()),
         rx_bytes: slot.rx_bytes,
         tx_bytes: slot.tx_bytes,
+        rx_packets: 0,
+        tx_packets: 0,
         generation_id: slot.generation_id,
     }
 }

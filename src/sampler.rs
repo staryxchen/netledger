@@ -16,6 +16,10 @@ use crate::source::{CounterSource, EntityKey, RawCounterSample, SourceError, Tra
 /// from counter resets (e.g. driver reloads or manual stats resets).
 pub const MAX_WRAP_RATE_BYTES_PER_SEC: u64 = 12_500_000_000;
 
+/// Maximum plausible packet rate (150 Mpps, matching 100 Gbps minimum Ethernet frame wire rate)
+/// used to distinguish genuine u64 packet counter wraps from resets.
+pub const MAX_WRAP_RATE_PACKETS_PER_SEC: u64 = 150_000_000;
+
 /// Wall-clock forward jump tolerance relative to CLOCK_BOOTTIME elapsed seconds before treating
 /// the jump as an NTP step instead of genuine elapsed downtime.
 pub const MAX_CLOCK_DRIFT_SECS: i64 = 300;
@@ -68,26 +72,41 @@ pub enum CounterDelta {
 
 impl CounterDelta {
     pub fn bytes(self) -> u64 {
+        self.count()
+    }
+
+    pub fn count(self) -> u64 {
         match self {
             Self::Normal(v) | Self::Wrap(v) | Self::Reset(v) => v,
         }
     }
 }
 
-/// Computes the byte delta for a single 64-bit monotonic counter direction.
-pub fn compute_u64_delta(prev: u64, curr: u64, boot_dt_ns: u64) -> CounterDelta {
+/// Computes the delta for a single 64-bit monotonic counter direction using a caller-supplied
+/// maximum plausible per-second rate to distinguish genuine u64 wraps from counter resets.
+pub fn compute_u64_delta_with_max_rate(
+    prev: u64,
+    curr: u64,
+    boot_dt_ns: u64,
+    max_wrap_rate_per_sec: u64,
+) -> CounterDelta {
     if curr >= prev {
         return CounterDelta::Normal(curr - prev);
     }
 
     let wrap = prev.wrapping_neg().wrapping_add(curr);
     let dt_ns = (boot_dt_ns as u128).max(1_000_000_000);
-    let max_plausible = (dt_ns * (MAX_WRAP_RATE_BYTES_PER_SEC as u128)) / 1_000_000_000;
+    let max_plausible = (dt_ns * (max_wrap_rate_per_sec as u128)) / 1_000_000_000;
     if (wrap as u128) <= max_plausible {
         CounterDelta::Wrap(wrap)
     } else {
         CounterDelta::Reset(curr)
     }
+}
+
+/// Computes the byte delta for a single 64-bit monotonic counter direction.
+pub fn compute_u64_delta(prev: u64, curr: u64, boot_dt_ns: u64) -> CounterDelta {
+    compute_u64_delta_with_max_rate(prev, curr, boot_dt_ns, MAX_WRAP_RATE_BYTES_PER_SEC)
 }
 
 /// Proportionally splits `delta` across calendar days in `tz` over `[start, end]`,
@@ -552,6 +571,8 @@ mod tests {
             entity: EntityKey::Interface(name.to_string()),
             rx_bytes: rx,
             tx_bytes: tx,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id: ifindex,
         }
     }
@@ -604,6 +625,25 @@ mod tests {
         assert_eq!(
             compute_u64_delta(ten_tib, ten_tib - 1, 1_000_000_000),
             CounterDelta::Reset(ten_tib - 1)
+        );
+        // Packet-rate ceiling distinguishes genuine u64 packet wraps from resets.
+        assert_eq!(
+            compute_u64_delta_with_max_rate(
+                u64::MAX - 99_999,
+                50_000,
+                1_000_000_000,
+                MAX_WRAP_RATE_PACKETS_PER_SEC,
+            ),
+            CounterDelta::Wrap(150_000)
+        );
+        assert_eq!(
+            compute_u64_delta_with_max_rate(
+                u64::MAX - MAX_WRAP_RATE_PACKETS_PER_SEC,
+                1,
+                1_000_000_000,
+                MAX_WRAP_RATE_PACKETS_PER_SEC,
+            ),
+            CounterDelta::Reset(1)
         );
     }
 
@@ -784,6 +824,8 @@ mod tests {
                 entity: EntityKey::Service("xray.service".to_string()),
                 rx_bytes: 500,
                 tx_bytes: 1_000,
+                rx_packets: 0,
+                tx_packets: 0,
                 generation_id: 42,
             },
         ]);
@@ -796,6 +838,8 @@ mod tests {
                 entity: EntityKey::Service("xray.service".to_string()),
                 rx_bytes: 1_100,
                 tx_bytes: 2_200,
+                rx_packets: 0,
+                tx_packets: 0,
                 generation_id: 42,
             },
         ]);
@@ -967,6 +1011,8 @@ mod tests {
             entity: EntityKey::Service(unit.to_string()),
             rx_bytes: rx,
             tx_bytes: tx,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id,
         }
     }

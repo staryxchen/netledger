@@ -2367,6 +2367,8 @@ mod tests {
             entity: EntityKey::Service(unit.to_string()),
             rx_bytes: rx,
             tx_bytes: tx,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id: generation,
         }
     }

@@ -13,7 +13,9 @@ use serde::Serialize;
 
 use crate::clock::{Clock, ClockSnapshot};
 use crate::config::{split_merged_interfaces, validate_interface_name};
-use crate::sampler::{CounterDelta, compute_u64_delta};
+use crate::sampler::{
+    CounterDelta, MAX_WRAP_RATE_PACKETS_PER_SEC, compute_u64_delta, compute_u64_delta_with_max_rate,
+};
 use crate::signal_fd::{
     POLLERR, POLLHUP, POLLIN, POLLNVAL, PollFd, SIGINT, SIGTERM, SignalFdHandle, poll_fds,
 };
@@ -27,8 +29,16 @@ pub const MAX_LIVE_DURATION_SECS: u32 = 86_400;
 pub const DEFAULT_TTY_WIDTH: usize = 80;
 
 const MIN_RATE_COL_WIDTH: usize = 12;
+const MIN_SECONDARY_COL_WIDTH: usize = 10;
 
 const SHUTDOWN_SIGNALS: [i32; 2] = [SIGTERM, SIGINT];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LiveMode {
+    #[default]
+    Rate,
+    Transfer,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveOptions {
@@ -36,6 +46,7 @@ pub struct LiveOptions {
     pub interfaces: Vec<String>,
     pub interval_secs: u32,
     pub duration_secs: Option<u32>,
+    pub mode: LiveMode,
     pub json: bool,
     pub interactive_tty: bool,
     /// Fixed or fallback terminal width in columns used for interactive TTY truncation.
@@ -167,6 +178,8 @@ struct LiveCursor {
     generation_id: u64,
     rx_bytes: u64,
     tx_bytes: u64,
+    rx_packets: u64,
+    tx_packets: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -192,6 +205,18 @@ pub struct LiveSampleRecord {
     pub rx_bytes_per_sec: f64,
     pub tx_bytes_per_sec: f64,
     pub total_bytes_per_sec: f64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub total_packets: u64,
+    pub rx_packets_per_sec: f64,
+    pub tx_packets_per_sec: f64,
+    pub total_packets_per_sec: f64,
+    pub session_rx_bytes: u64,
+    pub session_tx_bytes: u64,
+    pub session_total_bytes: u64,
+    pub session_rx_packets: u64,
+    pub session_tx_packets: u64,
+    pub session_total_packets: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -202,6 +227,10 @@ pub struct DirectionSummary {
     pub avg_bytes_per_sec: f64,
     pub max_bytes_per_sec: f64,
     pub total_bytes: u64,
+    pub min_packets_per_sec: f64,
+    pub avg_packets_per_sec: f64,
+    pub max_packets_per_sec: f64,
+    pub total_packets: u64,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -229,10 +258,13 @@ struct RateAccumulator {
     min_rate: Option<f64>,
     max_rate: Option<f64>,
     total_bytes: u64,
+    min_packet_rate: Option<f64>,
+    max_packet_rate: Option<f64>,
+    total_packets: u64,
 }
 
 impl RateAccumulator {
-    fn record(&mut self, bytes: u64, rate: f64) {
+    fn record(&mut self, bytes: u64, rate: f64, packets: u64, packet_rate: f64) {
         self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.min_rate = Some(match self.min_rate {
             Some(prev) => prev.min(rate),
@@ -242,19 +274,35 @@ impl RateAccumulator {
             Some(prev) => prev.max(rate),
             None => rate,
         });
+        self.total_packets = self.total_packets.saturating_add(packets);
+        self.min_packet_rate = Some(match self.min_packet_rate {
+            Some(prev) => prev.min(packet_rate),
+            None => packet_rate,
+        });
+        self.max_packet_rate = Some(match self.max_packet_rate {
+            Some(prev) => prev.max(packet_rate),
+            None => packet_rate,
+        });
     }
 
     fn finish(&self, elapsed_secs: f64) -> DirectionSummary {
-        let avg = if elapsed_secs > 0.0 {
-            self.total_bytes as f64 / elapsed_secs
+        let (avg_bytes, avg_packets) = if elapsed_secs > 0.0 {
+            (
+                self.total_bytes as f64 / elapsed_secs,
+                self.total_packets as f64 / elapsed_secs,
+            )
         } else {
-            0.0
+            (0.0, 0.0)
         };
         DirectionSummary {
             min_bytes_per_sec: self.min_rate.unwrap_or(0.0),
-            avg_bytes_per_sec: avg,
+            avg_bytes_per_sec: avg_bytes,
             max_bytes_per_sec: self.max_rate.unwrap_or(0.0),
             total_bytes: self.total_bytes,
+            min_packets_per_sec: self.min_packet_rate.unwrap_or(0.0),
+            avg_packets_per_sec: avg_packets,
+            max_packets_per_sec: self.max_packet_rate.unwrap_or(0.0),
+            total_packets: self.total_packets,
         }
     }
 }
@@ -269,6 +317,8 @@ enum MemberTickOutcome {
     Ok {
         rx_bytes: u64,
         tx_bytes: u64,
+        rx_packets: u64,
+        tx_packets: u64,
         interval_secs: f64,
     },
     Waiting,
@@ -332,6 +382,8 @@ impl LiveTracker {
                 generation_id: sample.generation_id,
                 rx_bytes: sample.rx_bytes,
                 tx_bytes: sample.tx_bytes,
+                rx_packets: sample.rx_packets,
+                tx_packets: sample.tx_packets,
             });
         }
     }
@@ -379,6 +431,8 @@ impl LiveTracker {
         let mut ok_count = 0usize;
         let mut rx_bytes_sum = 0u64;
         let mut tx_bytes_sum = 0u64;
+        let mut rx_packets_sum = 0u64;
+        let mut tx_packets_sum = 0u64;
         let mut sample_interval_secs: Option<f64> = None;
         let mut missing_names: Vec<String> = Vec::new();
         let mut reset_notes: Vec<String> = Vec::new();
@@ -388,11 +442,15 @@ impl LiveTracker {
                 MemberTickOutcome::Ok {
                     rx_bytes,
                     tx_bytes,
+                    rx_packets,
+                    tx_packets,
                     interval_secs,
                 } => {
                     ok_count += 1;
                     rx_bytes_sum = rx_bytes_sum.saturating_add(rx_bytes);
                     tx_bytes_sum = tx_bytes_sum.saturating_add(tx_bytes);
+                    rx_packets_sum = rx_packets_sum.saturating_add(rx_packets);
+                    tx_packets_sum = tx_packets_sum.saturating_add(tx_packets);
                     if sample_interval_secs.is_none() {
                         sample_interval_secs = Some(interval_secs);
                     }
@@ -416,12 +474,19 @@ impl LiveTracker {
             let rx_rate = rx_bytes_sum as f64 / interval_secs;
             let tx_rate = tx_bytes_sum as f64 / interval_secs;
             let total_rate = total_bytes as f64 / interval_secs;
+            let total_packets = rx_packets_sum.saturating_add(tx_packets_sum);
+            let rx_pkt_rate = rx_packets_sum as f64 / interval_secs;
+            let tx_pkt_rate = tx_packets_sum as f64 / interval_secs;
+            let total_pkt_rate = total_packets as f64 / interval_secs;
 
             self.samples = self.samples.saturating_add(1);
             self.elapsed_secs += interval_secs;
-            self.rx.record(rx_bytes_sum, rx_rate);
-            self.tx.record(tx_bytes_sum, tx_rate);
-            self.total.record(total_bytes, total_rate);
+            self.rx
+                .record(rx_bytes_sum, rx_rate, rx_packets_sum, rx_pkt_rate);
+            self.tx
+                .record(tx_bytes_sum, tx_rate, tx_packets_sum, tx_pkt_rate);
+            self.total
+                .record(total_bytes, total_rate, total_packets, total_pkt_rate);
 
             let note = combine_partial_notes(&missing_names, &reset_notes);
             if note.is_some() {
@@ -440,6 +505,18 @@ impl LiveTracker {
                 rx_bytes_per_sec: rx_rate,
                 tx_bytes_per_sec: tx_rate,
                 total_bytes_per_sec: total_rate,
+                rx_packets: rx_packets_sum,
+                tx_packets: tx_packets_sum,
+                total_packets,
+                rx_packets_per_sec: rx_pkt_rate,
+                tx_packets_per_sec: tx_pkt_rate,
+                total_packets_per_sec: total_pkt_rate,
+                session_rx_bytes: self.rx.total_bytes,
+                session_tx_bytes: self.tx.total_bytes,
+                session_total_bytes: self.total.total_bytes,
+                session_rx_packets: self.rx.total_packets,
+                session_tx_packets: self.tx.total_packets,
+                session_total_packets: self.total.total_packets,
                 note,
             };
         }
@@ -499,6 +576,18 @@ impl LiveTracker {
             rx_bytes_per_sec: 0.0,
             tx_bytes_per_sec: 0.0,
             total_bytes_per_sec: 0.0,
+            rx_packets: 0,
+            tx_packets: 0,
+            total_packets: 0,
+            rx_packets_per_sec: 0.0,
+            tx_packets_per_sec: 0.0,
+            total_packets_per_sec: 0.0,
+            session_rx_bytes: self.rx.total_bytes,
+            session_tx_bytes: self.tx.total_bytes,
+            session_total_bytes: self.total.total_bytes,
+            session_rx_packets: self.rx.total_packets,
+            session_tx_packets: self.tx.total_packets,
+            session_total_packets: self.total.total_packets,
             note: Some(note.into()),
         }
     }
@@ -520,6 +609,8 @@ fn observe_member(
         generation_id: sample.generation_id,
         rx_bytes: sample.rx_bytes,
         tx_bytes: sample.tx_bytes,
+        rx_packets: sample.rx_packets,
+        tx_packets: sample.tx_packets,
     };
 
     let Some(prev) = member.baseline.take() else {
@@ -547,9 +638,25 @@ fn observe_member(
 
     let rx_delta = compute_u64_delta(prev.rx_bytes, sample.rx_bytes, boot_dt_ns);
     let tx_delta = compute_u64_delta(prev.tx_bytes, sample.tx_bytes, boot_dt_ns);
+    let rx_pkt_delta = compute_u64_delta_with_max_rate(
+        prev.rx_packets,
+        sample.rx_packets,
+        boot_dt_ns,
+        MAX_WRAP_RATE_PACKETS_PER_SEC,
+    );
+    let tx_pkt_delta = compute_u64_delta_with_max_rate(
+        prev.tx_packets,
+        sample.tx_packets,
+        boot_dt_ns,
+        MAX_WRAP_RATE_PACKETS_PER_SEC,
+    );
     member.baseline = Some(next_cursor);
 
-    if matches!(rx_delta, CounterDelta::Reset(_)) || matches!(tx_delta, CounterDelta::Reset(_)) {
+    if matches!(rx_delta, CounterDelta::Reset(_))
+        || matches!(tx_delta, CounterDelta::Reset(_))
+        || matches!(rx_pkt_delta, CounterDelta::Reset(_))
+        || matches!(tx_pkt_delta, CounterDelta::Reset(_))
+    {
         return MemberTickOutcome::Reset(
             "counter reset detected; baseline re-established".to_string(),
         );
@@ -558,6 +665,8 @@ fn observe_member(
     MemberTickOutcome::Ok {
         rx_bytes: rx_delta.bytes(),
         tx_bytes: tx_delta.bytes(),
+        rx_packets: rx_pkt_delta.count(),
+        tx_packets: tx_pkt_delta.count(),
         interval_secs,
     }
 }
@@ -626,13 +735,32 @@ fn format_local_second(rfc3339: &str, tz: &TimeZone) -> String {
     }
 }
 
-fn format_rate_line(record: &LiveSampleRecord) -> String {
+fn format_packets_per_sec(packets_per_sec: f64) -> String {
+    if !packets_per_sec.is_finite() || packets_per_sec <= 0.0 {
+        return "0 p/s".to_string();
+    }
+    format!("{packets_per_sec:.0} p/s")
+}
+
+fn format_rate_line(record: &LiveSampleRecord, mode: LiveMode) -> String {
+    let (rx_secondary, tx_secondary) = match mode {
+        LiveMode::Rate => (
+            format_packets_per_sec(record.rx_packets_per_sec),
+            format_packets_per_sec(record.tx_packets_per_sec),
+        ),
+        LiveMode::Transfer => (
+            format_bytes(record.session_rx_bytes),
+            format_bytes(record.session_tx_bytes),
+        ),
+    };
     format!(
-        "  rx: {:>width$}  |  tx: {:>width$}  |  total: {:>width$}",
+        "  rx: {:>rate_w$} ({:>sec_w$})  |  tx: {:>rate_w$} ({:>sec_w$})",
         format_rate_per_sec(record.rx_bytes_per_sec),
+        rx_secondary,
         format_rate_per_sec(record.tx_bytes_per_sec),
-        format_rate_per_sec(record.total_bytes_per_sec),
-        width = MIN_RATE_COL_WIDTH,
+        tx_secondary,
+        rate_w = MIN_RATE_COL_WIDTH,
+        sec_w = MIN_SECONDARY_COL_WIDTH,
     )
 }
 
@@ -653,10 +781,14 @@ fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
     out
 }
 
-fn render_sample_line_for_tty(record: &LiveSampleRecord, max_width: usize) -> String {
+fn render_sample_line_for_tty(
+    record: &LiveSampleRecord,
+    mode: LiveMode,
+    max_width: usize,
+) -> String {
     match record.status {
         LiveSampleStatus::Ok => {
-            let base = format_rate_line(record);
+            let base = format_rate_line(record, mode);
             let Some(note) = record.note.as_deref().filter(|s| !s.is_empty()) else {
                 return truncate_with_ellipsis(&base, max_width);
             };
@@ -688,16 +820,20 @@ fn render_sample_line_for_tty(record: &LiveSampleRecord, max_width: usize) -> St
             }
         }
         LiveSampleStatus::Waiting | LiveSampleStatus::Reset => {
-            let full = render_sample_line(record);
+            let full = render_sample_line_for_mode(record, mode);
             truncate_with_ellipsis(&full, max_width)
         }
     }
 }
 
 pub fn render_sample_line(record: &LiveSampleRecord) -> String {
+    render_sample_line_for_mode(record, LiveMode::Rate)
+}
+
+pub fn render_sample_line_for_mode(record: &LiveSampleRecord, mode: LiveMode) -> String {
     match record.status {
         LiveSampleStatus::Ok => {
-            let mut line = format_rate_line(record);
+            let mut line = format_rate_line(record, mode);
             if let Some(note) = record.note.as_deref().filter(|s| !s.is_empty()) {
                 let _ = write!(line, "  [partial: {note}]");
             }
@@ -723,12 +859,22 @@ pub fn render_sample_output(
     tty_width: Option<usize>,
     tz: &TimeZone,
 ) -> String {
+    render_sample_output_for_mode(record, LiveMode::Rate, interactive_tty, tty_width, tz)
+}
+
+pub fn render_sample_output_for_mode(
+    record: &LiveSampleRecord,
+    mode: LiveMode,
+    interactive_tty: bool,
+    tty_width: Option<usize>,
+    tz: &TimeZone,
+) -> String {
     if interactive_tty {
         let max_width = effective_tty_line_width(tty_width);
-        let body = render_sample_line_for_tty(record, max_width);
+        let body = render_sample_line_for_tty(record, mode, max_width);
         format!("\r\x1b[2K{body}")
     } else {
-        let body = render_sample_line(record);
+        let body = render_sample_line_for_mode(record, mode);
         format!("{}{body}\n", format_local_second(&record.timestamp, tz))
     }
 }
@@ -765,6 +911,30 @@ pub fn render_summary_text(summary: &LiveSummaryRecord) -> String {
             format_bytes(summary.rx.total_bytes),
             format_bytes(summary.tx.total_bytes),
             format_bytes(summary.total.total_bytes),
+        ),
+        (
+            "pkt min:",
+            format_packets_per_sec(summary.rx.min_packets_per_sec),
+            format_packets_per_sec(summary.tx.min_packets_per_sec),
+            format_packets_per_sec(summary.total.min_packets_per_sec),
+        ),
+        (
+            "pkt avg:",
+            format_packets_per_sec(summary.rx.avg_packets_per_sec),
+            format_packets_per_sec(summary.tx.avg_packets_per_sec),
+            format_packets_per_sec(summary.total.avg_packets_per_sec),
+        ),
+        (
+            "pkt max:",
+            format_packets_per_sec(summary.rx.max_packets_per_sec),
+            format_packets_per_sec(summary.tx.max_packets_per_sec),
+            format_packets_per_sec(summary.total.max_packets_per_sec),
+        ),
+        (
+            "packets:",
+            summary.rx.total_packets.to_string(),
+            summary.tx.total_packets.to_string(),
+            summary.total.total_packets.to_string(),
         ),
     ];
 
@@ -837,7 +1007,13 @@ where
         let tty_width = interactive_tty
             .then(|| query_tty_width().or(options.tty_width))
             .flatten();
-        render_sample_output(record, interactive_tty, tty_width, &options.timezone)
+        render_sample_output_for_mode(
+            record,
+            options.mode,
+            interactive_tty,
+            tty_width,
+            &options.timezone,
+        )
     };
     if !write_and_flush(out, &line)? {
         return Ok(false);
@@ -1050,10 +1226,23 @@ mod tests {
     }
 
     fn sample(name: &str, rx: u64, tx: u64, ifindex: u64) -> RawCounterSample {
+        sample_with_packets(name, rx, tx, 0, 0, ifindex)
+    }
+
+    fn sample_with_packets(
+        name: &str,
+        rx_bytes: u64,
+        tx_bytes: u64,
+        rx_packets: u64,
+        tx_packets: u64,
+        ifindex: u64,
+    ) -> RawCounterSample {
         RawCounterSample {
             entity: EntityKey::Interface(name.to_string()),
-            rx_bytes: rx,
-            tx_bytes: tx,
+            rx_bytes,
+            tx_bytes,
+            rx_packets,
+            tx_packets,
             generation_id: ifindex,
         }
     }
@@ -1167,6 +1356,7 @@ mod tests {
             interfaces: vec!["eth0".to_string()],
             interval_secs: 2,
             duration_secs: Some(6),
+            mode: LiveMode::Rate,
             json: true,
             interactive_tty: false,
             tty_width: None,
@@ -1233,6 +1423,7 @@ mod tests {
             interfaces: vec!["eth0".to_string()],
             interval_secs: 1,
             duration_secs: None,
+            mode: LiveMode::Rate,
             json: false,
             interactive_tty: false,
             tty_width: None,
@@ -1293,6 +1484,7 @@ mod tests {
                 interfaces: vec!["eth0".to_string()],
                 interval_secs,
                 duration_secs,
+                mode: LiveMode::Rate,
                 json: false,
                 interactive_tty: false,
                 tty_width: None,
@@ -1336,6 +1528,7 @@ mod tests {
             interfaces: vec!["eth0".to_string()],
             interval_secs: 1,
             duration_secs: Some(5),
+            mode: LiveMode::Rate,
             json: false,
             interactive_tty: true,
             tty_width: None,
@@ -1398,6 +1591,7 @@ mod tests {
             interfaces: vec!["wg0".to_string()],
             interval_secs: 1,
             duration_secs: Some(3),
+            mode: LiveMode::Rate,
             json: false,
             interactive_tty: false,
             tty_width: None,
@@ -1459,6 +1653,7 @@ mod tests {
             interfaces: vec!["wg0".to_string()],
             interval_secs: 60,
             duration_secs: None,
+            mode: LiveMode::Rate,
             json: false,
             interactive_tty: false,
             tty_width: None,
@@ -1675,6 +1870,7 @@ mod tests {
             interfaces: vec!["eth0".to_string()],
             interval_secs: 1,
             duration_secs: None,
+            mode: LiveMode::Rate,
             json: false,
             interactive_tty: true,
             tty_width: None,
@@ -1740,6 +1936,7 @@ mod tests {
             interfaces: vec!["eth0".to_string(), "wg99".to_string()],
             interval_secs: 60,
             duration_secs: None,
+            mode: LiveMode::Rate,
             json: false,
             interactive_tty: false,
             tty_width: None,
@@ -1824,6 +2021,7 @@ mod tests {
             interfaces: vec!["eth0".to_string(), "wg0".to_string()],
             interval_secs: 1,
             duration_secs: Some(4),
+            mode: LiveMode::Rate,
             json: false,
             interactive_tty: true,
             tty_width: Some(140),
@@ -1876,6 +2074,18 @@ mod tests {
             rx_bytes_per_sec: 1_024.0,
             tx_bytes_per_sec: 512.0,
             total_bytes_per_sec: 1_536.0,
+            rx_packets: 10,
+            tx_packets: 5,
+            total_packets: 15,
+            rx_packets_per_sec: 10.0,
+            tx_packets_per_sec: 5.0,
+            total_packets_per_sec: 15.0,
+            session_rx_bytes: 1_024,
+            session_tx_bytes: 512,
+            session_total_bytes: 1_536,
+            session_rx_packets: 10,
+            session_tx_packets: 5,
+            session_total_packets: 15,
             note: Some("wg0: interface reappeared; baseline re-established".to_string()),
         };
         let waiting_record = LiveSampleRecord {
@@ -1886,6 +2096,12 @@ mod tests {
             rx_bytes_per_sec: 0.0,
             tx_bytes_per_sec: 0.0,
             total_bytes_per_sec: 0.0,
+            rx_packets: 0,
+            tx_packets: 0,
+            total_packets: 0,
+            rx_packets_per_sec: 0.0,
+            tx_packets_per_sec: 0.0,
+            total_packets_per_sec: 0.0,
             note: Some(
                 "interfaces 'enp1s0f0, wireguard0, tailscale0, docker_br0' are not present"
                     .to_string(),
@@ -2043,6 +2259,7 @@ mod tests {
             interfaces: vec!["eth0".to_string(), "wg0".to_string()],
             interval_secs: 1,
             duration_secs: Some(3),
+            mode: LiveMode::Rate,
             json: false,
             interactive_tty: false,
             tty_width: None,
@@ -2115,6 +2332,7 @@ mod tests {
             interfaces: vec!["eth0".to_string(), "wg0".to_string()],
             interval_secs: 1,
             duration_secs: Some(2),
+            mode: LiveMode::Rate,
             json: true,
             interactive_tty: false,
             tty_width: None,
@@ -2239,6 +2457,7 @@ mod tests {
             interfaces: vec!["eth0".to_string(), "wg0".to_string()],
             interval_secs: 1,
             duration_secs: Some(4),
+            mode: LiveMode::Rate,
             json: false,
             interactive_tty: true,
             tty_width: None,
@@ -2318,6 +2537,7 @@ mod tests {
                 interfaces: vec!["eth0".to_string()],
                 interval_secs: 1,
                 duration_secs: Some(1),
+                mode: LiveMode::Rate,
                 json,
                 interactive_tty,
                 tty_width: Some(40),
@@ -2380,6 +2600,7 @@ mod tests {
             interfaces: vec!["eth0".to_string(), "wg0".to_string()],
             interval_secs: 1,
             duration_secs: Some(2),
+            mode: LiveMode::Rate,
             json: false,
             interactive_tty: true,
             tty_width: Some(40),
@@ -2416,6 +2637,269 @@ mod tests {
 
         assert!(frames[2].ends_with("..."));
         assert_eq!(frames[2].chars().count(), 39);
+    }
+
+    #[test]
+    fn tracker_handles_packet_wrap_and_packet_only_reset() {
+        // 1. Genuine u64 packet counter wrap produces accurate packet delta and p/s.
+        let mut wrap_tracker = LiveTracker::new("eth0".to_string());
+        wrap_tracker.seed(
+            &snap("2026-12-04T04:00:00Z", 100),
+            &[sample_with_packets(
+                "eth0",
+                1_000,
+                2_000,
+                u64::MAX - 99,
+                500,
+                2,
+            )],
+        );
+        let rw = wrap_tracker.observe(
+            &snap("2026-12-04T04:00:01Z", 101),
+            &[sample_with_packets("eth0", 3_048, 6_096, 50, 750, 2)],
+            1.0,
+        );
+        assert_eq!(rw.status, LiveSampleStatus::Ok);
+        assert_eq!(rw.rx_bytes, 2_048);
+        assert_eq!(rw.tx_bytes, 4_096);
+        assert_eq!(rw.rx_packets, 150);
+        assert_eq!(rw.tx_packets, 250);
+        assert_eq!(rw.total_packets, 400);
+        assert_eq!(rw.rx_packets_per_sec, 150.0);
+        assert_eq!(rw.tx_packets_per_sec, 250.0);
+        assert_eq!(rw.total_packets_per_sec, 400.0);
+        assert_eq!(rw.session_rx_bytes, 2_048);
+        assert_eq!(rw.session_tx_bytes, 4_096);
+        assert_eq!(rw.session_total_bytes, 6_144);
+        assert_eq!(rw.session_rx_packets, 150);
+        assert_eq!(rw.session_tx_packets, 250);
+        assert_eq!(rw.session_total_packets, 400);
+
+        // 2. Packet-only implausible drop (while byte counters keep advancing) triggers Reset
+        // and re-establishes baseline for both bytes and packets without spikes.
+        let mut reset_tracker = LiveTracker::new("eth0".to_string());
+        reset_tracker.seed(
+            &snap("2026-12-04T04:00:00Z", 100),
+            &[sample_with_packets(
+                "eth0", 10_000, 20_000, 50_000, 60_000, 2,
+            )],
+        );
+        let r_ok = reset_tracker.observe(
+            &snap("2026-12-04T04:00:01Z", 101),
+            &[sample_with_packets(
+                "eth0", 11_024, 22_048, 50_010, 60_020, 2,
+            )],
+            1.0,
+        );
+        assert_eq!(r_ok.status, LiveSampleStatus::Ok);
+        assert_eq!(r_ok.rx_packets, 10);
+        assert_eq!(r_ok.tx_packets, 20);
+
+        let r_reset = reset_tracker.observe(
+            &snap("2026-12-04T04:00:02Z", 102),
+            &[sample_with_packets("eth0", 12_048, 24_096, 5, 60_030, 2)],
+            1.0,
+        );
+        assert_eq!(r_reset.status, LiveSampleStatus::Reset);
+        assert_eq!(r_reset.rx_bytes, 0);
+        assert_eq!(r_reset.rx_packets, 0);
+        assert_eq!(r_reset.rx_packets_per_sec, 0.0);
+        // Session cumulative counters are preserved across a reset tick.
+        assert_eq!(r_reset.session_rx_bytes, 1_024);
+        assert_eq!(r_reset.session_tx_bytes, 2_048);
+        assert_eq!(r_reset.session_rx_packets, 10);
+        assert_eq!(r_reset.session_tx_packets, 20);
+        assert!(r_reset.note.as_deref().unwrap().contains("counter reset"));
+
+        let r_after = reset_tracker.observe(
+            &snap("2026-12-04T04:00:03Z", 103),
+            &[sample_with_packets("eth0", 13_072, 26_144, 25, 60_060, 2)],
+            1.0,
+        );
+        assert_eq!(r_after.status, LiveSampleStatus::Ok);
+        assert_eq!(r_after.rx_bytes, 1_024);
+        assert_eq!(r_after.tx_bytes, 2_048);
+        assert_eq!(r_after.rx_packets, 20);
+        assert_eq!(r_after.tx_packets, 30);
+        assert_eq!(r_after.session_rx_packets, 30);
+        assert_eq!(r_after.session_tx_packets, 50);
+    }
+
+    #[test]
+    fn tracker_multi_interface_aggregates_packets_and_session_totals() {
+        let mut tracker = LiveTracker::new_multi(
+            "eth0+wg0".to_string(),
+            vec!["eth0".to_string(), "wg0".to_string()],
+        );
+        tracker.seed(
+            &snap("2026-12-04T04:00:00Z", 100),
+            &[
+                sample_with_packets("eth0", 1_000, 2_000, 100, 200, 2),
+                sample_with_packets("wg0", 500, 600, 50, 60, 5),
+            ],
+        );
+
+        let r1 = tracker.observe(
+            &snap("2026-12-04T04:00:02Z", 102),
+            &[
+                sample_with_packets("eth0", 3_048, 6_096, 120, 240, 2),
+                sample_with_packets("wg0", 2_548, 2_648, 90, 80, 5),
+            ],
+            2.0,
+        );
+        assert_eq!(r1.status, LiveSampleStatus::Ok);
+        assert_eq!(r1.rx_bytes, 4_096);
+        assert_eq!(r1.tx_bytes, 6_144);
+        assert_eq!(r1.rx_packets, 60);
+        assert_eq!(r1.tx_packets, 60);
+        assert_eq!(r1.total_packets, 120);
+        assert_eq!(r1.rx_packets_per_sec, 30.0);
+        assert_eq!(r1.tx_packets_per_sec, 30.0);
+        assert_eq!(r1.total_packets_per_sec, 60.0);
+        assert_eq!(r1.session_rx_bytes, 4_096);
+        assert_eq!(r1.session_tx_bytes, 6_144);
+        assert_eq!(r1.session_total_bytes, 10_240);
+        assert_eq!(r1.session_rx_packets, 60);
+        assert_eq!(r1.session_tx_packets, 60);
+        assert_eq!(r1.session_total_packets, 120);
+
+        let sum = tracker.summary(snap("2026-12-04T04:00:02Z", 102).wall_time);
+        assert_eq!(sum.rx.total_packets, 60);
+        assert_eq!(sum.tx.total_packets, 60);
+        assert_eq!(sum.total.total_packets, 120);
+        assert_eq!(sum.rx.avg_packets_per_sec, 30.0);
+        assert_eq!(sum.total.avg_packets_per_sec, 60.0);
+    }
+
+    #[test]
+    fn run_live_renders_rate_transfer_and_ndjson_with_packet_and_session_stats() {
+        let make_run =
+            |mode: LiveMode, json: bool, interactive_tty: bool, tty_width: Option<usize>| {
+                let clock_snap = Rc::new(RefCell::new(snap("2026-12-04T04:00:00Z", 100)));
+                let samples = Rc::new(RefCell::new(vec![sample_with_packets(
+                    "eth0", 10_000, 20_000, 100, 200, 2,
+                )]));
+                let clock = ScriptedClock {
+                    snap: Rc::clone(&clock_snap),
+                };
+                let source = ScriptedSource {
+                    samples: Rc::clone(&samples),
+                };
+                let mut sleeper = ScriptedSleeper {
+                    clock_snap,
+                    samples,
+                    steps: VecDeque::from([
+                        ScriptedStep {
+                            snap: snap("2026-12-04T04:00:01Z", 101),
+                            samples: vec![sample_with_packets("eth0", 11_024, 22_048, 110, 220, 2)],
+                            signal: false,
+                        },
+                        ScriptedStep {
+                            snap: snap("2026-12-04T04:00:02Z", 102),
+                            samples: vec![sample_with_packets("eth0", 14_096, 26_144, 140, 260, 2)],
+                            signal: false,
+                        },
+                    ]),
+                    slept_durations: Vec::new(),
+                };
+                let opts = LiveOptions {
+                    interface: "eth0".to_string(),
+                    interfaces: vec!["eth0".to_string()],
+                    interval_secs: 1,
+                    duration_secs: Some(2),
+                    mode,
+                    json,
+                    interactive_tty,
+                    tty_width,
+                    timezone: TimeZone::UTC,
+                };
+                let mut out = Vec::new();
+                let summary = run_live(&opts, &source, &clock, &mut sleeper, &mut out).unwrap();
+                (summary, String::from_utf8(out).unwrap())
+            };
+
+        // 1. Rate mode (stream): shows byte rates and p/s per sample, plus packet stats in summary.
+        let (rate_summary, rate_text) = make_run(LiveMode::Rate, false, false, None);
+        assert_eq!(rate_summary.rx.min_packets_per_sec, 10.0);
+        assert_eq!(rate_summary.rx.avg_packets_per_sec, 20.0);
+        assert_eq!(rate_summary.rx.max_packets_per_sec, 30.0);
+        assert_eq!(rate_summary.rx.total_packets, 40);
+        assert_eq!(rate_summary.tx.min_packets_per_sec, 20.0);
+        assert_eq!(rate_summary.tx.avg_packets_per_sec, 30.0);
+        assert_eq!(rate_summary.tx.max_packets_per_sec, 40.0);
+        assert_eq!(rate_summary.tx.total_packets, 60);
+        assert_eq!(rate_summary.total.total_packets, 100);
+        assert!(rate_text.contains("1.00 KiB/s (    10 p/s)"));
+        assert!(rate_text.contains("2.00 KiB/s (    20 p/s)"));
+        assert!(rate_text.contains("3.00 KiB/s (    30 p/s)"));
+        assert!(rate_text.contains("4.00 KiB/s (    40 p/s)"));
+        assert!(rate_text.contains("pkt min:"));
+        assert!(rate_text.contains("pkt avg:"));
+        assert!(rate_text.contains("pkt max:"));
+        assert!(rate_text.contains("packets:"));
+        assert!(rate_text.contains("10 p/s"));
+        assert!(rate_text.contains("100"));
+
+        // 2. Transfer mode (stream): shows byte rates and cumulative IEC 1024 session totals.
+        let (_, transfer_text) = make_run(LiveMode::Transfer, false, false, None);
+        assert!(transfer_text.contains("1.00 KiB/s (  1.00 KiB)"));
+        assert!(transfer_text.contains("2.00 KiB/s (  2.00 KiB)"));
+        assert!(transfer_text.contains("3.00 KiB/s (  4.00 KiB)"));
+        assert!(transfer_text.contains("4.00 KiB/s (  6.00 KiB)"));
+        assert!(transfer_text.contains("pkt min:"));
+        assert!(transfer_text.contains("packets:"));
+
+        // 3. Transfer mode (80-col TTY): fits strictly within 79 chars without wrapping.
+        let (_, tty_transfer_text) = make_run(LiveMode::Transfer, false, true, Some(80));
+        let (before_summary, _) = tty_transfer_text
+            .split_once("\n\neth0 summary")
+            .expect("TTY transfer output must contain summary");
+        let frames: Vec<&str> = before_summary.split("\r\x1b[2K").skip(1).collect();
+        assert_eq!(frames.len(), 2);
+        for frame in &frames {
+            assert!(
+                frame.chars().count() <= 79,
+                "80-col transfer frame exceeded 79 chars: {frame:?}"
+            );
+        }
+        assert!(frames[1].contains("4.00 KiB"));
+        assert!(frames[1].contains("6.00 KiB"));
+
+        // 4. NDJSON output includes packet rates, packet deltas, session totals, and summary packet stats.
+        let (_, json_text) = make_run(LiveMode::Transfer, true, false, None);
+        let lines: Vec<&str> = json_text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let s1: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(s1["schema_version"], 1);
+        assert_eq!(s1["rx_packets"], 10);
+        assert_eq!(s1["tx_packets"], 20);
+        assert_eq!(s1["total_packets"], 30);
+        assert_eq!(s1["rx_packets_per_sec"], 10.0);
+        assert_eq!(s1["tx_packets_per_sec"], 20.0);
+        assert_eq!(s1["total_packets_per_sec"], 30.0);
+        assert_eq!(s1["session_rx_bytes"], 1024);
+        assert_eq!(s1["session_tx_bytes"], 2048);
+        assert_eq!(s1["session_total_bytes"], 3072);
+        assert_eq!(s1["session_rx_packets"], 10);
+        assert_eq!(s1["session_tx_packets"], 20);
+        assert_eq!(s1["session_total_packets"], 30);
+
+        let s2: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(s2["session_rx_bytes"], 4096);
+        assert_eq!(s2["session_tx_bytes"], 6144);
+        assert_eq!(s2["session_total_bytes"], 10240);
+        assert_eq!(s2["session_rx_packets"], 40);
+        assert_eq!(s2["session_tx_packets"], 60);
+        assert_eq!(s2["session_total_packets"], 100);
+
+        let sum: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(sum["schema_version"], 1);
+        assert_eq!(sum["rx"]["min_packets_per_sec"], 10.0);
+        assert_eq!(sum["rx"]["avg_packets_per_sec"], 20.0);
+        assert_eq!(sum["rx"]["max_packets_per_sec"], 30.0);
+        assert_eq!(sum["rx"]["total_packets"], 40);
+        assert_eq!(sum["tx"]["total_packets"], 60);
+        assert_eq!(sum["total"]["total_packets"], 100);
     }
 
     #[test]
