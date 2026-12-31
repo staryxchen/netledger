@@ -1,28 +1,15 @@
 #!/usr/bin/env bash
 # Offline repository checks. No root and no network.
 # Syntax, shellcheck, actionlint, scripts/tests, verifier path resolution, and metadata.
-set -euo pipefail
-
 usage() {
   echo "usage: $0" >&2
 }
 
-if (($# != 0)); then
-  usage
-  exit 1
-fi
-
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-cd "$repo_root"
-
-tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/netledger-verify-repo.XXXXXX")"
 cleanup() {
-  rm -rf "$tmp_dir"
+  if [[ -n "${tmp_dir:-}" ]]; then
+    rm -rf "$tmp_dir"
+  fi
 }
-trap cleanup EXIT
-
-stdout_file="${tmp_dir}/stdout"
-stderr_file="${tmp_dir}/stderr"
 
 die() {
   echo "error: $*" >&2
@@ -394,29 +381,66 @@ check_man_page() {
 }
 
 check_optional_shell_completions() {
-  if [[ -f "$repo_root/completions/_netledger" ]] && command -v zsh >/dev/null 2>&1; then
-    zsh -n "$repo_root/completions/_netledger"
+  local zsh_completion="$repo_root/completions/_netledger"
+  local fish_completion="$repo_root/completions/netledger.fish"
+  if [[ ! -s "$zsh_completion" ]]; then
+    die "missing or empty completions/_netledger"
   fi
-  if [[ -f "$repo_root/completions/netledger.fish" ]] && command -v fish >/dev/null 2>&1; then
-    fish -n "$repo_root/completions/netledger.fish"
+  if [[ ! -s "$fish_completion" ]]; then
+    die "missing or empty completions/netledger.fish"
+  fi
+  if command -v zsh >/dev/null 2>&1; then
+    if ! zsh -n "$zsh_completion"; then
+      die "zsh syntax check failed for completions/_netledger"
+    fi
+  elif [[ "${NETLEDGER_REQUIRE_LINTERS:-0}" == "1" ]]; then
+    die "zsh is not installed (required by NETLEDGER_REQUIRE_LINTERS=1)"
+  fi
+  if command -v fish >/dev/null 2>&1; then
+    if ! fish -n "$fish_completion"; then
+      die "fish syntax check failed for completions/netledger.fish"
+    fi
+  elif [[ "${NETLEDGER_REQUIRE_LINTERS:-0}" == "1" ]]; then
+    die "fish is not installed (required by NETLEDGER_REQUIRE_LINTERS=1)"
   fi
 }
 
-check_bash_syntax
-check_optional_shell_completions
-check_shellcheck
-check_actionlint
-check_man_page
+main() {
+  if (($# != 0)); then
+    usage
+    exit 1
+  fi
 
-check_workspace_version
-run_script_tests
+  repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+  cd "$repo_root"
 
-assert_script_resolves_relative_binary verify-e2e.sh
-assert_script_resolves_relative_binary verify-ebpf.sh
-assert_script_keeps_absolute_binary_path verify-e2e.sh
-assert_script_keeps_absolute_binary_path verify-ebpf.sh
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/netledger-verify-repo.XXXXXX")"
+  trap cleanup EXIT
 
-check_license
-check_service_unit
+  stdout_file="${tmp_dir}/stdout"
+  stderr_file="${tmp_dir}/stderr"
 
-echo "verify-repo: OK"
+  check_bash_syntax
+  check_optional_shell_completions
+  check_shellcheck
+  check_actionlint
+  check_man_page
+
+  check_workspace_version
+  run_script_tests
+
+  assert_script_resolves_relative_binary verify-e2e.sh
+  assert_script_resolves_relative_binary verify-ebpf.sh
+  assert_script_keeps_absolute_binary_path verify-e2e.sh
+  assert_script_keeps_absolute_binary_path verify-ebpf.sh
+
+  check_license
+  check_service_unit
+
+  echo "verify-repo: OK"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -euo pipefail
+  main "$@"
+fi
