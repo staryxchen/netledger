@@ -6,13 +6,17 @@ use jiff::tz::TimeZone;
 use super::aggregate::{
     AlertMode, AlertReport, AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport,
     AllTimeStatus, ByteCount, DayStatus, HealthSurface, HistoryGranularity, HistoryReport,
-    HistoryRow, MonthStatus, PreviousDayStatus, PreviousMonthStatus, QuotaStatus, ServiceStatusRow,
-    SignedByteCount, StatusReport, UnattributedStatus,
+    HistoryRow, MonthStatus, PreviousDayStatus, PreviousMonthStatus, QuotaStatus,
+    REPORT_SCHEMA_VERSION, ServiceStatusRow, SignedByteCount, StatusReport, UnattributedStatus,
 };
 use crate::ledger::AnomalyCounts;
 use crate::units::{format_bytes, format_rate_per_day, format_signed_bytes};
 
 const MIN_NUMERIC_COL_WIDTH: usize = 12;
+const STATUS_CSV_HEADER: &str = "interface,timezone,updated_at,missing,stale,today_date,today_rx_bytes,today_tx_bytes,today_total_bytes,today_estimated_bytes,month_period,month_rx_bytes,month_tx_bytes,month_total_bytes,month_daily_avg_bytes,month_estimated_bytes\n";
+const HISTORY_CSV_HEADER: &str = "interface,granularity,period,rx_bytes,tx_bytes,total_bytes\n";
+const HISTORY_BY_SERVICE_CSV_HEADER: &str =
+    "interface,granularity,period,unit,rx_bytes,tx_bytes,total_bytes\n";
 
 struct StatusSection<'a> {
     interface: &'a str,
@@ -223,6 +227,66 @@ impl StatusSection<'_> {
         line
     }
 
+    fn append_oneline(&self, out: &mut String) {
+        let today_est = format_optional_raw_bytes(self.today.estimated_bytes);
+        let month_avg = round_non_negative_u64(self.month.daily_avg_bytes);
+        let month_est = format_optional_raw_bytes(self.month.estimated_bytes);
+        let _ = writeln!(
+            out,
+            "{};{};{};{};{};{};{};{};{};{};{};{};{};{};{}",
+            REPORT_SCHEMA_VERSION,
+            self.interface,
+            self.today.date,
+            self.today.rx_bytes,
+            self.today.tx_bytes,
+            self.today.total_bytes,
+            today_est,
+            self.month.month,
+            self.month.rx_bytes,
+            self.month.tx_bytes,
+            self.month.total_bytes,
+            month_avg,
+            month_est,
+            u8::from(self.missing),
+            u8::from(self.stale),
+        );
+    }
+
+    fn append_csv_row(&self, out: &mut String) {
+        let missing = if self.missing { "1" } else { "0" };
+        let stale = if self.stale { "1" } else { "0" };
+        let today_rx = self.today.rx_bytes.to_string();
+        let today_tx = self.today.tx_bytes.to_string();
+        let today_total = self.today.total_bytes.to_string();
+        let today_est = format_optional_raw_bytes(self.today.estimated_bytes);
+        let month_rx = self.month.rx_bytes.to_string();
+        let month_tx = self.month.tx_bytes.to_string();
+        let month_total = self.month.total_bytes.to_string();
+        let month_avg = round_non_negative_u64(self.month.daily_avg_bytes).to_string();
+        let month_est = format_optional_raw_bytes(self.month.estimated_bytes);
+        append_csv_row(
+            out,
+            &[
+                self.interface,
+                self.timezone,
+                self.updated_at.unwrap_or(""),
+                missing,
+                stale,
+                &self.today.date,
+                &today_rx,
+                &today_tx,
+                &today_total,
+                &today_est,
+                &self.month.month,
+                &month_rx,
+                &month_tx,
+                &month_total,
+                &month_avg,
+                &month_est,
+            ],
+        );
+    }
+
     fn append_services(&self, out: &mut String) {
         let has_rows = self.services.is_some_and(|rows| !rows.is_empty());
         if !has_rows && self.collect_health.is_none() {
@@ -331,6 +395,18 @@ impl StatusReport {
         self.as_section().render_compact()
     }
 
+    pub fn render_oneline(&self) -> String {
+        let mut out = String::new();
+        self.as_section().append_oneline(&mut out);
+        out
+    }
+
+    pub fn render_csv(&self) -> String {
+        let mut out = String::from(STATUS_CSV_HEADER);
+        self.as_section().append_csv_row(&mut out);
+        out
+    }
+
     pub fn render_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("StatusReport serialization never fails")
     }
@@ -406,6 +482,22 @@ impl AllStatusReport {
         let mut out = String::new();
         for entry in &self.interfaces {
             out.push_str(&self.entry_section(entry).render_compact());
+        }
+        out
+    }
+
+    pub fn render_oneline(&self) -> String {
+        let mut out = String::new();
+        for entry in &self.interfaces {
+            self.entry_section(entry).append_oneline(&mut out);
+        }
+        out
+    }
+
+    pub fn render_csv(&self) -> String {
+        let mut out = String::from(STATUS_CSV_HEADER);
+        for entry in &self.interfaces {
+            self.entry_section(entry).append_csv_row(&mut out);
         }
         out
     }
@@ -750,6 +842,70 @@ impl HistorySection<'_> {
         }
     }
 
+    fn append_csv_rows(&self, out: &mut String, include_unit: bool) {
+        let granularity = self.granularity.to_string();
+        for row in self.rows {
+            let rx = row.rx_bytes.to_string();
+            let tx = row.tx_bytes.to_string();
+            let total = row.total_bytes.to_string();
+            if include_unit {
+                append_csv_row(
+                    out,
+                    &[
+                        self.interface,
+                        &granularity,
+                        &row.period,
+                        "",
+                        &rx,
+                        &tx,
+                        &total,
+                    ],
+                );
+                if let Some(services) = &row.services {
+                    for svc in services {
+                        let svc_rx = svc.rx_bytes.to_string();
+                        let svc_tx = svc.tx_bytes.to_string();
+                        let svc_total = svc.total_bytes.to_string();
+                        append_csv_row(
+                            out,
+                            &[
+                                self.interface,
+                                &granularity,
+                                &row.period,
+                                &svc.unit,
+                                &svc_rx,
+                                &svc_tx,
+                                &svc_total,
+                            ],
+                        );
+                    }
+                }
+                if let Some(unattributed) = &row.unattributed {
+                    let unattr_rx = unattributed.rx_bytes.to_string();
+                    let unattr_tx = unattributed.tx_bytes.to_string();
+                    let unattr_total = unattributed.total_bytes.to_string();
+                    append_csv_row(
+                        out,
+                        &[
+                            self.interface,
+                            &granularity,
+                            &row.period,
+                            "unattributed",
+                            &unattr_rx,
+                            &unattr_tx,
+                            &unattr_total,
+                        ],
+                    );
+                }
+            } else {
+                append_csv_row(
+                    out,
+                    &[self.interface, &granularity, &row.period, &rx, &tx, &total],
+                );
+            }
+        }
+    }
+
     fn label_width(&self, header_col: &str) -> usize {
         let mut width = header_col.len().max(10);
         for row in self.rows {
@@ -792,6 +948,21 @@ impl HistoryReport {
         out
     }
 
+    pub fn render_csv(&self, by_service: bool) -> String {
+        let include_unit = by_service
+            || self
+                .rows
+                .iter()
+                .any(|row| row.services.is_some() || row.unattributed.is_some());
+        let mut out = String::from(if include_unit {
+            HISTORY_BY_SERVICE_CSV_HEADER
+        } else {
+            HISTORY_CSV_HEADER
+        });
+        self.as_section().append_csv_rows(&mut out, include_unit);
+        out
+    }
+
     pub fn render_json(&self) -> String {
         serde_json::to_string_pretty(self).expect("HistoryReport serialization never fails")
     }
@@ -824,6 +995,14 @@ impl AllHistoryReport {
             }
             self.entry_section(entry)
                 .append_table(&mut out, entry.primary);
+        }
+        out
+    }
+
+    pub fn render_csv(&self) -> String {
+        let mut out = String::from(HISTORY_CSV_HEADER);
+        for entry in &self.interfaces {
+            self.entry_section(entry).append_csv_rows(&mut out, false);
         }
         out
     }
@@ -886,6 +1065,51 @@ fn format_optional_bytes(bytes: Option<u64>) -> String {
         Some(v) => format_bytes(v),
         None => "--".to_string(),
     }
+}
+
+fn format_optional_raw_bytes(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(v) => v.to_string(),
+        None => String::new(),
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn round_non_negative_u64(value: f64) -> u64 {
+    if !value.is_finite() || value <= 0.0 {
+        return 0;
+    }
+    let rounded = value.round();
+    if rounded >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        rounded as u64
+    }
+}
+
+fn write_csv_field(out: &mut String, value: &str) {
+    if value.contains([',', '"', '\n', '\r']) {
+        out.push('"');
+        for ch in value.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+    } else {
+        out.push_str(value);
+    }
+}
+
+fn append_csv_row(out: &mut String, fields: &[&str]) {
+    for (idx, field) in fields.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_csv_field(out, field);
+    }
+    out.push('\n');
 }
 
 fn format_anomalies(anomalies: &AnomalyCounts) -> Option<String> {

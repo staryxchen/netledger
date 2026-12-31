@@ -258,13 +258,33 @@ assert_reply_contains "status --check-quota --" "--json"
 
 run_complete 3 netledger status --compact "--"
 assert_reply_not_contains "status --compact --" "--compact"
+assert_reply_not_contains "status --compact --" "--oneline"
+assert_reply_not_contains "status --compact --" "--csv"
 assert_reply_not_contains "status --compact --" "--json"
 assert_reply_contains "status --compact --" "--all"
 assert_reply_contains "status --compact --" "--check-quota"
 
+run_complete 3 netledger status --oneline "--"
+assert_reply_not_contains "status --oneline --" "--oneline"
+assert_reply_not_contains "status --oneline --" "--compact"
+assert_reply_not_contains "status --oneline --" "--csv"
+assert_reply_not_contains "status --oneline --" "--json"
+assert_reply_contains "status --oneline --" "--all"
+assert_reply_contains "status --oneline --" "--check-quota"
+
+run_complete 3 netledger status --csv "--"
+assert_reply_not_contains "status --csv --" "--csv"
+assert_reply_not_contains "status --csv --" "--compact"
+assert_reply_not_contains "status --csv --" "--oneline"
+assert_reply_not_contains "status --csv --" "--json"
+assert_reply_contains "status --csv --" "--all"
+assert_reply_contains "status --csv --" "--check-quota"
+
 run_complete 3 netledger status --json "--"
 assert_reply_not_contains "status --json --" "--json"
 assert_reply_not_contains "status --json --" "--compact"
+assert_reply_not_contains "status --json --" "--oneline"
+assert_reply_not_contains "status --json --" "--csv"
 assert_reply_contains "status --json --" "--all"
 
 # 6b. alert: --quiet <-> --json
@@ -301,6 +321,19 @@ assert_reply_not_contains "history --by-service --" "--by-service"
 assert_reply_not_contains "history --by-service --" "--all"
 assert_reply_contains "history --by-service --" "--interface"
 assert_reply_contains "history --by-service --" "--days"
+assert_reply_contains "history --by-service --" "--csv"
+
+run_complete 3 netledger history --csv "--"
+assert_reply_not_contains "history --csv --" "--csv"
+assert_reply_not_contains "history --csv --" "--json"
+assert_reply_contains "history --csv --" "--all"
+assert_reply_contains "history --csv --" "--by-service"
+
+run_complete 3 netledger history --json "--"
+assert_reply_not_contains "history --json --" "--json"
+assert_reply_not_contains "history --json --" "--csv"
+assert_reply_contains "history --json --" "--all"
+assert_reply_contains "history --json --" "--by-service"
 
 # 6d. history: --days/--weeks/--months/--years mutually exclusive with each other and with --begin/--end/--top
 run_complete 4 netledger history --weeks 4 "--"

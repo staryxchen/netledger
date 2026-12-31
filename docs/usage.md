@@ -130,8 +130,12 @@ netledger status -i wg0
 netledger status -i eth0+wg0
 netledger status --all
 netledger status --all --compact
+netledger status --all --oneline
+netledger status --all --csv
 netledger status --all --json
 netledger status --compact
+netledger status --oneline
+netledger status --csv
 netledger status --json
 netledger status --check-quota
 ```
@@ -158,6 +162,20 @@ eth0 (Asia/Shanghai, updated 2026-12-04 15:45)
 ```text
 eth0 today=18.42 GiB (rx=6.10 GiB tx=12.32 GiB) month=74.15 GiB avg=20.28 GiB/d est=628.69 GiB
 ```
+
+`--oneline` 输出无表头、分号分隔的固定 15 列原始字节单行（每块网卡一行），便于在无 `jq` 环境下用 `cut` 或 `awk` 直接提取字段；版本号固定为 `1`，无估算值时输出空字段，`missing` 和 `stale` 输出 `0` 或 `1`，`month_daily_avg_bytes` 取整为非负整数：
+
+```text
+1;interface;today_date;today_rx_bytes;today_tx_bytes;today_total_bytes;today_estimated_bytes;month_period;month_rx_bytes;month_tx_bytes;month_total_bytes;month_daily_avg_bytes;month_estimated_bytes;missing;stale
+```
+
+`--csv` 输出带固定 16 列表头的 RFC-4180 CSV（每块网卡一行，`--all --csv` 仅输出一次表头），字段均为原始字节，缺失的 `updated_at` 或估算值输出空单元格，`missing` 和 `stale` 输出 `0` 或 `1`：
+
+```text
+interface,timezone,updated_at,missing,stale,today_date,today_rx_bytes,today_tx_bytes,today_total_bytes,today_estimated_bytes,month_period,month_rx_bytes,month_tx_bytes,month_total_bytes,month_daily_avg_bytes,month_estimated_bytes
+```
+
+`--compact`、`--oneline`、`--csv` 和 `--json` 四者两两互斥（混用返回退出码 `2`），均可搭配 `--check-quota` 保持原有配额退出码（`0`/`3`/`4`）。
 
 服务统计打开，并且查看的是主网卡时，表后面还有一段核对。配置里的每个 unit 占一行。数据文件里有、但当前配置没写的 unit 也会列出来。最后一行是 `unattributed`。它等于主网卡字节减去各服务字节，接收和发送分开算，今天和本月也分开。负数保留负号。单位仍是 `B`、`KiB`、`MiB`、`GiB`、`TiB`。下面这段只用来看排版和负的差额，和上面的网卡数字不是同一次采样。
 
@@ -194,12 +212,14 @@ netledger history --all --months 6 --json
 netledger history --days 30
 netledger history --weeks 8
 netledger history --months 6
+netledger history --months 6 --csv
 netledger history --months 6 --json
 netledger history --years 3
 netledger history --begin 2026-01-01 --end 2026-01-31
 netledger history --begin 2026-01-01 --top 5
 netledger history --top 10 --by-service --json
 netledger history --by-service
+netledger history --days 30 --by-service --csv
 netledger history --days 30 --by-service --json
 ```
 
@@ -211,6 +231,7 @@ netledger history --days 30 --by-service --json
 
 - `--begin` 和 `--end` 接受严格的 `YYYY-MM-DD` 日期，按闭区间筛选数据。省略 `--end` 时默认截止到配置时区的当天；如果此时 `--begin` 晚于当天，命令会以退出码 1 失败。省略 `--begin` 时，从最早已有统计数据的年份开始查询。日期格式不合法或 `--begin` 晚于 `--end` 时，退出码为 2。
 - `--top <N>`（`1..=3650`）按 `total_bytes` 降序返回流量最高的前 `N` 天（总字节相同时按日期降序排列），可单独使用，也可与 `--begin`、`--end`、`--by-service`、`--json` 组合。使用 `--top <N>` 时，表格末尾的 `total` 行与 JSON 的 `total` 字段只汇总实际返回的前 `N` 天（而非整个扫描区间）。
+- `--csv` 输出带固定表头的 RFC-4180 CSV（原始字节，不输出 `total` 汇总行，便于电子表格直接求和；不能与 `--json` 混用，混用返回退出码 `2`）。默认表头为 `interface,granularity,period,rx_bytes,tx_bytes,total_bytes`；启用 `--by-service` 时表头为 `interface,granularity,period,unit,rx_bytes,tx_bytes,total_bytes`（网卡汇总行 `unit` 为空，服务行填 unit 名，未归因行填 `unattributed` 并保留有符号字节值）。查询窗口无数据时仍输出单行表头，`--all --csv` 按配置顺序输出各网卡记录且仅输出一次表头。
 - `--json` 输出的 `schema_version` 仍为 1，包含 `updated_at`（尚无任何采样样本时为 `null`）、`missing`（目标网卡当前缺失时为 `true`；使用 `+` 合并查询时，任一所选网卡缺失即为 `true`）与 `total` 字段，并在查询存在明确起止边界时附带 `window_start`、`window_end`（例如 `--days`、`--weeks`、`--months`、`--years`、`--begin`/`--end`，以及省略 `--end` 时默认截止到当天的 `--begin`）；对于未指定起始或结束边界的开放式查询（如单独使用 `--top <N>`，或只指定 `--end` 而不指定 `--begin`），未界定的一侧省略对应的 `window_start`/`window_end`。仅在指定对应选项时附带可选字段 `begin`、`end`、`top`。使用 `--begin` 或 `--end` 且未指定 `--top` 时，`limit` 反映实际返回的行数（范围内无数据时为 `0`），以保持 `schema_version` 1 的字段结构兼容。
 
 默认只显示网卡。配置了 `[billing]` 且 `reset_day > 1` 时，`--months` 会按 `reset_day` 对应的账单周期窗口分组并输出 `YYYY-MM-DD..YYYY-MM-DD` 标签，表格首列表头显示为 `cycle`；`reset_day = 1` 时保持 `YYYY-MM` 标签与 `month` 表头。标题行会标出查询窗口范围（例如 `eth0 daily 2026-12-16..2026-12-22 (UTC)`、`eth0 weekly 2026-W49..2026-W52 (UTC)`、`eth0 monthly 2026-07..2026-12 (UTC)`、`eth0 yearly 2024..2026 (UTC)`、`eth0 daily 2026-01-01..2026-01-31 (UTC, top 5)` 或仅指定 `--end` 时的 `eth0 daily through 2026-01-31 (UTC)`；未指定日期范围的 `--top <N>` 则显示为 `eth0 daily (UTC, top 5)`）。当数据文件尚无任何采样样本时，表格正文输出 `(no samples yet)`；已有样本但所查窗口内没有记录时，输出 `(no data)`，两者都会保留标题。当目标网卡（或 `+` 合并查询中的任一网卡）当前处于缺失状态时，无论查询窗口内是否有历史行，都会在该网卡区块末尾输出 `note: interface '<label>' is currently missing`（与 `status` 保持一致）。至少有一行数据时，表格末尾会输出分隔线和 `total` 汇总行，汇总实际返回行中网卡级别的 `rx`、`tx` 和 `total`（搭配 `--begin`/`--end` 时汇总区间内返回的所有天，搭配 `--top <N>` 时汇总返回的前 `N` 天）。`--by-service` 可以和 `--days`、`--weeks`、`--months`、`--years`、`--begin`、`--end`、`--top` 一起用。每个周期先给主网卡，再给各服务和 `unattributed`，末尾的 `total` 仍只累加各周期的主网卡流量，不重复计算服务行。某一期没有服务数据时，这一期只保留网卡行。数据文件过期时，标题下面会输出过期警告行，`--json` 也会带出 `stale` 和 `stale_age_seconds`。加上 `--by-service` 时，如果 `collect-health.json` 存在非空的 `ok` 警告，或者 `bpf` 是 `degraded`、`off`，状态行也会打在标题下面、列名上面，内容和 `status` 相同。

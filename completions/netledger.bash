@@ -95,10 +95,16 @@ _netledger_opt_excluded() {
       _netledger_seen_any "$seen_opts" --all && return 0
       ;;
     status:--compact)
-      _netledger_seen_any "$seen_opts" --json && return 0
+      _netledger_seen_any "$seen_opts" --oneline --csv --json && return 0
+      ;;
+    status:--oneline)
+      _netledger_seen_any "$seen_opts" --compact --csv --json && return 0
+      ;;
+    status:--csv)
+      _netledger_seen_any "$seen_opts" --compact --oneline --json && return 0
       ;;
     status:--json)
-      _netledger_seen_any "$seen_opts" --compact && return 0
+      _netledger_seen_any "$seen_opts" --compact --oneline --csv && return 0
       ;;
     alert:--quiet)
       _netledger_seen_any "$seen_opts" --json && return 0
@@ -114,6 +120,12 @@ _netledger_opt_excluded() {
       ;;
     history:--by-service)
       _netledger_seen_any "$seen_opts" --all && return 0
+      ;;
+    history:--csv)
+      _netledger_seen_any "$seen_opts" --json && return 0
+      ;;
+    history:--json)
+      _netledger_seen_any "$seen_opts" --csv && return 0
       ;;
     history:--days|history:--weeks|history:--months|history:--years)
       _netledger_seen_any "$seen_opts" --days --weeks --months --years --begin --end --top && return 0
@@ -255,7 +267,7 @@ _netledger() {
       mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
       ;;
     status)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --all --compact --json --check-quota -h --help
+      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --all --compact --oneline --csv --json --check-quota -h --help
       mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
       ;;
     alert)
@@ -263,7 +275,7 @@ _netledger() {
       mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
       ;;
     history)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --all --days --weeks --months --years --begin --end --top --by-service --json -h --help
+      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --all --days --weeks --months --years --begin --end --top --by-service --csv --json -h --help
       mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
       ;;
     live)
