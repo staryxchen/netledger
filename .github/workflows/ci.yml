@@ -42,6 +42,16 @@ jobs:
           fallback: none
       - name: Install actionlint
         uses: ./.github/actions/install-actionlint
+      - name: Install completion syntax checkers
+        run: |
+          set -euo pipefail
+          missing_pkgs=()
+          command -v zsh >/dev/null 2>&1 || missing_pkgs+=(zsh)
+          command -v fish >/dev/null 2>&1 || missing_pkgs+=(fish)
+          if ((${#missing_pkgs[@]} > 0)); then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends --no-upgrade "${missing_pkgs[@]}"
+          fi
       - name: Verify repository
         env:
           NETLEDGER_REQUIRE_LINTERS: '1'
