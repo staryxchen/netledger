@@ -38,6 +38,11 @@ pub struct LiveOptions {
     pub duration_secs: Option<u32>,
     pub json: bool,
     pub interactive_tty: bool,
+    /// Fixed or fallback terminal width in columns used for interactive TTY truncation.
+    ///
+    /// Used directly by [`run_live`], and used as a fallback by [`run_live_with_tty_width`]
+    /// when its `query_tty_width` callback returns `None` (before falling back to
+    /// [`DEFAULT_TTY_WIDTH`]).
     pub tty_width: Option<usize>,
     pub timezone: TimeZone,
 }
@@ -811,25 +816,28 @@ fn write_and_flush<W: Write>(out: &mut W, text: &str) -> Result<bool, LiveError>
     Ok(true)
 }
 
-fn emit_live_record<W: Write>(
+fn emit_live_record<W, F>(
     out: &mut W,
     record: &LiveSampleRecord,
     options: &LiveOptions,
     interactive_tty: bool,
+    query_tty_width: &mut F,
     wrote_tty_line: &mut bool,
-) -> Result<bool, LiveError> {
+) -> Result<bool, LiveError>
+where
+    W: Write,
+    F: FnMut() -> Option<usize>,
+{
     let line = if options.json {
         let mut json =
             serde_json::to_string(record).expect("LiveSampleRecord serialization never fails");
         json.push('\n');
         json
     } else {
-        render_sample_output(
-            record,
-            interactive_tty,
-            options.tty_width,
-            &options.timezone,
-        )
+        let tty_width = interactive_tty
+            .then(|| query_tty_width().or(options.tty_width))
+            .flatten();
+        render_sample_output(record, interactive_tty, tty_width, &options.timezone)
     };
     if !write_and_flush(out, &line)? {
         return Ok(false);
@@ -848,6 +856,27 @@ pub fn run_live<W: Write>(
     sleeper: &mut dyn LiveSleeper,
     out: &mut W,
 ) -> Result<LiveSummaryRecord, LiveError> {
+    run_live_with_tty_width(options, source, clock, sleeper, || options.tty_width, out)
+}
+
+/// Runs the live throughput monitor while querying the current terminal width before each
+/// interactive TTY frame (including the initial waiting line and each periodic sample).
+///
+/// When `query_tty_width` returns `None`, this falls back to `options.tty_width` (and then
+/// [`DEFAULT_TTY_WIDTH`] if that is also `None`). When `options.json` is enabled or
+/// `options.interactive_tty` is `false`, `query_tty_width` is not invoked.
+pub fn run_live_with_tty_width<W, F>(
+    options: &LiveOptions,
+    source: &dyn CounterSource,
+    clock: &dyn Clock,
+    sleeper: &mut dyn LiveSleeper,
+    mut query_tty_width: F,
+    out: &mut W,
+) -> Result<LiveSummaryRecord, LiveError>
+where
+    W: Write,
+    F: FnMut() -> Option<usize>,
+{
     if !(1..=MAX_LIVE_INTERVAL_SECS).contains(&options.interval_secs) {
         return Err(LiveError::new(format!(
             "--interval must be between 1 and {MAX_LIVE_INTERVAL_SECS}"
@@ -880,7 +909,14 @@ pub fn run_live<W: Write>(
     }
 
     if let Some(waiting) = tracker.initial_waiting_record(&initial_snap) {
-        if !emit_live_record(out, &waiting, options, interactive_tty, &mut wrote_tty_line)? {
+        if !emit_live_record(
+            out,
+            &waiting,
+            options,
+            interactive_tty,
+            &mut query_tty_width,
+            &mut wrote_tty_line,
+        )? {
             return Ok(tracker.summary(last_wall_time));
         }
     }
@@ -919,7 +955,14 @@ pub fn run_live<W: Write>(
 
         let fallback_secs = step_ns as f64 / 1_000_000_000.0;
         let record = tracker.observe(&snap, &raw, fallback_secs);
-        if !emit_live_record(out, &record, options, interactive_tty, &mut wrote_tty_line)? {
+        if !emit_live_record(
+            out,
+            &record,
+            options,
+            interactive_tty,
+            &mut query_tty_width,
+            &mut wrote_tty_line,
+        )? {
             return Ok(tracker.summary(last_wall_time));
         }
 
@@ -1643,6 +1686,7 @@ mod tests {
             &waiting,
             &opts,
             true,
+            &mut || opts.tty_width,
             &mut wrote_tty_line,
         )
         .unwrap();
@@ -2149,6 +2193,229 @@ mod tests {
         assert_eq!(partial_sum_v["type"], "summary");
         assert_eq!(partial_sum_v["samples"], 2);
         assert_eq!(partial_sum_v["partial_samples"], 2);
+    }
+
+    #[test]
+    fn run_live_with_tty_width_adapts_to_dynamic_resize_narrow_and_widen() {
+        let clock_snap = Rc::new(RefCell::new(snap("2026-12-04T04:00:00Z", 100)));
+        // Start with wg0 missing to exercise initial waiting line + 4 periodic samples.
+        let samples = Rc::new(RefCell::new(vec![sample("eth0", 1_000, 2_000, 2)]));
+        let clock = ScriptedClock {
+            snap: Rc::clone(&clock_snap),
+        };
+        let source = ScriptedSource {
+            samples: Rc::clone(&samples),
+        };
+        let mut sleeper = ScriptedSleeper {
+            clock_snap,
+            samples,
+            steps: VecDeque::from([
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:01Z", 101),
+                    samples: vec![sample("eth0", 2_024, 4_048, 2)],
+                    signal: false,
+                },
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:02Z", 102),
+                    samples: vec![sample("eth0", 4_072, 6_096, 2)],
+                    signal: false,
+                },
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:03Z", 103),
+                    samples: vec![sample("eth0", 6_120, 8_144, 2)],
+                    signal: false,
+                },
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:04Z", 104),
+                    samples: vec![sample("eth0", 8_168, 10_192, 2)],
+                    signal: false,
+                },
+            ]),
+            slept_durations: Vec::new(),
+        };
+
+        let opts = LiveOptions {
+            interface: "eth0+wg0".to_string(),
+            interfaces: vec!["eth0".to_string(), "wg0".to_string()],
+            interval_secs: 1,
+            duration_secs: Some(4),
+            json: false,
+            interactive_tty: true,
+            tty_width: None,
+            timezone: TimeZone::UTC,
+        };
+        // Widths per rendered frame: initial waiting (40) -> 120 -> 40 -> 120 -> None (fallback 80).
+        let mut widths = VecDeque::from([Some(40), Some(120), Some(40), Some(120), None]);
+        let mut queries = 0usize;
+        let mut out = Vec::new();
+        let summary = run_live_with_tty_width(
+            &opts,
+            &source,
+            &clock,
+            &mut sleeper,
+            || {
+                queries += 1;
+                widths.pop_front().flatten()
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(summary.samples, 4);
+        assert_eq!(queries, 5);
+
+        let text = String::from_utf8(out).unwrap();
+        let (before_summary, _) = text
+            .split_once("\n\neth0+wg0 summary")
+            .expect("TTY output must contain summary");
+        let frames: Vec<&str> = before_summary.split("\r\x1b[2K").skip(1).collect();
+        assert_eq!(frames.len(), 5);
+
+        // Frame 0: initial waiting line at 40 cols -> <= 39 chars with ellipsis.
+        assert!(frames[0].starts_with("  waiting: "));
+        assert!(frames[0].ends_with("..."));
+        assert_eq!(frames[0].chars().count(), 39);
+
+        // Frame 1: 120 cols -> full rate + partial note.
+        assert!(frames[1].ends_with("  [partial: interface 'wg0' is not present]"));
+        assert!(frames[1].chars().count() <= 119);
+
+        // Frame 2: narrowed to 40 cols -> truncated to 39 chars with ellipsis.
+        assert!(frames[2].ends_with("..."));
+        assert_eq!(frames[2].chars().count(), 39);
+
+        // Frame 3: widened back to 120 cols -> full rate + partial note restored.
+        assert!(frames[3].ends_with("  [partial: interface 'wg0' is not present]"));
+        assert!(frames[3].chars().count() <= 119);
+
+        // Frame 4: width query returned None -> falls back to DEFAULT_TTY_WIDTH (80 -> max 79 chars).
+        assert!(frames[4].ends_with("  [partial]"));
+        assert!(frames[4].chars().count() < DEFAULT_TTY_WIDTH);
+    }
+
+    #[test]
+    fn run_live_with_tty_width_skips_width_query_when_non_interactive_or_json() {
+        for (interactive_tty, json) in [(false, false), (true, true)] {
+            let clock_snap = Rc::new(RefCell::new(snap("2026-12-04T04:00:00Z", 100)));
+            let samples = Rc::new(RefCell::new(vec![sample("eth0", 1_000, 2_000, 2)]));
+            let clock = ScriptedClock {
+                snap: Rc::clone(&clock_snap),
+            };
+            let source = ScriptedSource {
+                samples: Rc::clone(&samples),
+            };
+            let mut sleeper = ScriptedSleeper {
+                clock_snap,
+                samples,
+                steps: VecDeque::from([ScriptedStep {
+                    snap: snap("2026-12-04T04:00:01Z", 101),
+                    samples: vec![sample("eth0", 2_024, 4_048, 2)],
+                    signal: false,
+                }]),
+                slept_durations: Vec::new(),
+            };
+            let opts = LiveOptions {
+                interface: "eth0".to_string(),
+                interfaces: vec!["eth0".to_string()],
+                interval_secs: 1,
+                duration_secs: Some(1),
+                json,
+                interactive_tty,
+                tty_width: Some(40),
+                timezone: TimeZone::UTC,
+            };
+            let mut queries = 0usize;
+            let mut out = Vec::new();
+            let summary = run_live_with_tty_width(
+                &opts,
+                &source,
+                &clock,
+                &mut sleeper,
+                || {
+                    queries += 1;
+                    Some(40)
+                },
+                &mut out,
+            )
+            .unwrap();
+            assert_eq!(summary.samples, 1);
+            assert_eq!(
+                queries, 0,
+                "width callback must not run for interactive_tty={interactive_tty}, json={json}"
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert!(!text.contains('\x1b'));
+        }
+    }
+
+    #[test]
+    fn run_live_with_tty_width_falls_back_to_options_tty_width_when_query_returns_none() {
+        let clock_snap = Rc::new(RefCell::new(snap("2026-12-04T04:00:00Z", 100)));
+        let samples = Rc::new(RefCell::new(vec![sample("eth0", 1_000, 2_000, 2)]));
+        let clock = ScriptedClock {
+            snap: Rc::clone(&clock_snap),
+        };
+        let source = ScriptedSource {
+            samples: Rc::clone(&samples),
+        };
+        let mut sleeper = ScriptedSleeper {
+            clock_snap,
+            samples,
+            steps: VecDeque::from([
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:01Z", 101),
+                    samples: vec![sample("eth0", 2_024, 4_048, 2)],
+                    signal: false,
+                },
+                ScriptedStep {
+                    snap: snap("2026-12-04T04:00:02Z", 102),
+                    samples: vec![sample("eth0", 4_072, 6_096, 2)],
+                    signal: false,
+                },
+            ]),
+            slept_durations: Vec::new(),
+        };
+
+        let opts = LiveOptions {
+            interface: "eth0+wg0".to_string(),
+            interfaces: vec!["eth0".to_string(), "wg0".to_string()],
+            interval_secs: 1,
+            duration_secs: Some(2),
+            json: false,
+            interactive_tty: true,
+            tty_width: Some(40),
+            timezone: TimeZone::UTC,
+        };
+        // Initial waiting line: None -> fallback to options.tty_width (40).
+        // Sample 1: Some(120) -> overrides options.tty_width.
+        // Sample 2: None -> fallback to options.tty_width (40).
+        let mut widths = VecDeque::from([None, Some(120), None]);
+        let mut out = Vec::new();
+        let summary = run_live_with_tty_width(
+            &opts,
+            &source,
+            &clock,
+            &mut sleeper,
+            || widths.pop_front().flatten(),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(summary.samples, 2);
+
+        let text = String::from_utf8(out).unwrap();
+        let (before_summary, _) = text
+            .split_once("\n\neth0+wg0 summary")
+            .expect("TTY output must contain summary");
+        let frames: Vec<&str> = before_summary.split("\r\x1b[2K").skip(1).collect();
+        assert_eq!(frames.len(), 3);
+
+        assert!(frames[0].ends_with("..."));
+        assert_eq!(frames[0].chars().count(), 39);
+
+        assert!(frames[1].ends_with("  [partial: interface 'wg0' is not present]"));
+        assert!(frames[1].chars().count() <= 119);
+
+        assert!(frames[2].ends_with("..."));
+        assert_eq!(frames[2].chars().count(), 39);
     }
 
     #[test]

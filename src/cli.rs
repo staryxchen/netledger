@@ -12,7 +12,7 @@ use crate::init::{InitOptions, missing_config_hint, run_init};
 use crate::ledger::{LedgerStore, atomic_write_bytes};
 use crate::live::{
     DEFAULT_LIVE_INTERVAL_SECS, LinuxLiveSleeper, LiveOptions, LiveSleeper, MAX_LIVE_DURATION_SECS,
-    MAX_LIVE_INTERVAL_SECS, parse_live_interfaces, run_live,
+    MAX_LIVE_INTERVAL_SECS, parse_live_interfaces, run_live_with_tty_width,
 };
 use crate::report::{
     AlertMode, AllHistoryReport, AllStatusReport, DEFAULT_HISTORY_DAYS, HistoryGranularity,
@@ -36,6 +36,16 @@ pub trait Runtime {
 
     fn stdout_is_terminal(&self) -> bool {
         false
+    }
+
+    /// Returns the terminal type (typically `$TERM`) for stdout.
+    ///
+    /// The default `None` disables interactive TTY refresh in `netledger live` even when
+    /// `stdout_is_terminal()` returns `true`, causing it to fall back to timestamped streaming
+    /// output. Custom `Runtime` implementations that enable `stdout_is_terminal()` should
+    /// override this to return a capable `TERM` value if interactive refresh is desired.
+    fn stdout_term(&self) -> Option<String> {
+        None
     }
 
     fn stdout_terminal_width(&self) -> Option<usize> {
@@ -67,6 +77,14 @@ unsafe extern "C" {
 
 fn parse_terminal_columns(raw: &str) -> Option<usize> {
     raw.trim().parse::<usize>().ok().filter(|&cols| cols > 0)
+}
+
+fn term_supports_interactive_refresh(term: Option<&str>) -> bool {
+    let Some(raw) = term else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("dumb")
 }
 
 fn detect_stdout_terminal_width() -> Option<usize> {
@@ -112,6 +130,10 @@ impl Runtime for LinuxRuntime {
 
     fn stdout_is_terminal(&self) -> bool {
         std::io::stdout().is_terminal()
+    }
+
+    fn stdout_term(&self) -> Option<String> {
+        std::env::var("TERM").ok()
     }
 
     fn stdout_terminal_width(&self) -> Option<usize> {
@@ -322,8 +344,10 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   --json                   Emit newline-delimited JSON (NDJSON) output (cannot be combined with --stream)\n\
              \x20   -h, --help               Print this help message\n\
              \n\
-             On an interactive TTY, text output refreshes a single line in place; when piped or with --stream,\n\
-             each sample and status line is prefixed with a local timestamp.\n",
+             On an interactive TTY with a non-empty TERM other than dumb, text output refreshes a single line\n\
+             in place and adapts truncation to the latest terminal width on each sample. When piped, with\n\
+             --stream, or when TERM is unset, empty, or dumb, each sample and status line is prefixed with a\n\
+             local timestamp without ANSI escape sequences.\n",
         ),
         "metrics" => Some(
             "netledger metrics - export read-only Prometheus 0.0.4 text metrics\n\
@@ -1583,10 +1607,10 @@ where
                 }
             };
             let source = runtime.counter_source(&interfaces);
-            let interactive_tty = !json && !stream && runtime.stdout_is_terminal();
-            let tty_width = interactive_tty
-                .then(|| runtime.stdout_terminal_width())
-                .flatten();
+            let interactive_tty = !json
+                && !stream
+                && runtime.stdout_is_terminal()
+                && term_supports_interactive_refresh(runtime.stdout_term().as_deref());
             let opts = LiveOptions {
                 interface: label,
                 interfaces,
@@ -1594,14 +1618,15 @@ where
                 duration_secs,
                 json,
                 interactive_tty,
-                tty_width,
+                tty_width: None,
                 timezone,
             };
-            match run_live(
+            match run_live_with_tty_width(
                 &opts,
                 source.as_ref(),
                 runtime.clock(),
                 sleeper.as_mut(),
+                || runtime.stdout_terminal_width(),
                 &mut out,
             ) {
                 Ok(_) => 0,
@@ -1668,7 +1693,7 @@ mod tests {
     use crate::clock::{ClockError, ClockSnapshot};
     use crate::source::{RawCounterSample, SourceError};
     use crate::test_support::temp_dir;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
     use std::fs;
     use std::path::Path;
@@ -1739,7 +1764,10 @@ mod tests {
         samples: Rc<RefCell<Vec<RawCounterSample>>>,
         live_steps: Rc<RefCell<VecDeque<MockLiveStep>>>,
         stdout_tty: bool,
+        stdout_term: Option<String>,
         stdout_width: Option<usize>,
+        stdout_widths: RefCell<VecDeque<Option<usize>>>,
+        stdout_width_calls: Cell<usize>,
     }
 
     impl MockRuntime {
@@ -1756,7 +1784,10 @@ mod tests {
                 samples: Rc::new(RefCell::new(samples)),
                 live_steps: Rc::new(RefCell::new(VecDeque::new())),
                 stdout_tty: false,
+                stdout_term: Some("xterm-256color".to_string()),
                 stdout_width: None,
+                stdout_widths: RefCell::new(VecDeque::new()),
+                stdout_width_calls: Cell::new(0),
             }
         }
 
@@ -1765,9 +1796,26 @@ mod tests {
             self
         }
 
+        fn with_stdout_term(mut self, stdout_term: Option<&str>) -> Self {
+            self.stdout_term = stdout_term.map(str::to_string);
+            self
+        }
+
         fn with_stdout_width(mut self, stdout_width: Option<usize>) -> Self {
             self.stdout_width = stdout_width;
             self
+        }
+
+        fn with_stdout_widths(
+            mut self,
+            stdout_widths: impl IntoIterator<Item = Option<usize>>,
+        ) -> Self {
+            self.stdout_widths = RefCell::new(stdout_widths.into_iter().collect());
+            self
+        }
+
+        fn stdout_width_calls(&self) -> usize {
+            self.stdout_width_calls.get()
         }
 
         fn advance(&self, wall: &str, boot_secs: u64, samples: Vec<RawCounterSample>) {
@@ -1825,8 +1873,18 @@ mod tests {
             self.stdout_tty
         }
 
+        fn stdout_term(&self) -> Option<String> {
+            self.stdout_term.clone()
+        }
+
         fn stdout_terminal_width(&self) -> Option<usize> {
-            self.stdout_width
+            self.stdout_width_calls
+                .set(self.stdout_width_calls.get() + 1);
+            if let Some(next) = self.stdout_widths.borrow_mut().pop_front() {
+                next
+            } else {
+                self.stdout_width
+            }
         }
     }
 
@@ -4150,6 +4208,200 @@ mod tests {
         let first_line = ndjson.lines().next().unwrap();
         let v: serde_json::Value = serde_json::from_str(first_line).unwrap();
         assert_eq!(v["note"], "interface 'wg0' is not present");
+        assert_eq!(rt_stream.stdout_width_calls(), 0);
+        assert_eq!(rt_json.stdout_width_calls(), 0);
+    }
+
+    #[test]
+    fn term_supports_interactive_refresh_handles_dumb_empty_and_interactive_values() {
+        assert!(!term_supports_interactive_refresh(None));
+        assert!(!term_supports_interactive_refresh(Some("")));
+        assert!(!term_supports_interactive_refresh(Some("   \t\n ")));
+        assert!(!term_supports_interactive_refresh(Some("dumb")));
+        assert!(!term_supports_interactive_refresh(Some("DUMB")));
+        assert!(!term_supports_interactive_refresh(Some("  DuMb  ")));
+        assert!(term_supports_interactive_refresh(Some("xterm")));
+        assert!(term_supports_interactive_refresh(Some("xterm-256color")));
+        assert!(term_supports_interactive_refresh(Some("screen-256color")));
+        assert!(term_supports_interactive_refresh(Some("tmux-256color")));
+        assert!(term_supports_interactive_refresh(Some("vt100")));
+    }
+
+    #[test]
+    fn live_falls_back_to_streaming_for_dumb_empty_or_unset_term() {
+        for term in [Some("dumb"), Some("DUMB"), Some(""), Some("   "), None] {
+            let rt = MockRuntime::new(
+                "2026-12-04T04:00:00Z",
+                100,
+                vec![iface_sample("eth0", 1_000, 2_000)],
+            )
+            .with_stdout_tty(true)
+            .with_stdout_term(term)
+            .with_stdout_width(Some(40));
+            rt.push_live_step(
+                "2026-12-04T04:00:01Z",
+                101,
+                vec![iface_sample("eth0", 2_024, 4_048)],
+                false,
+            );
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(
+                run(
+                    ["live", "-i", "eth0", "--duration", "1"],
+                    &rt,
+                    &mut out,
+                    &mut err
+                ),
+                0,
+                "failed for TERM={term:?}"
+            );
+            assert!(err.is_empty(), "unexpected stderr for TERM={term:?}");
+            assert_eq!(
+                rt.stdout_width_calls(),
+                0,
+                "TERM={term:?} must not query terminal width"
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                !text.contains("\r\x1b[2K") && !text.contains('\x1b'),
+                "TERM={term:?} must not emit ANSI escapes: {text:?}"
+            );
+            assert!(
+                text.contains("2026-12-04 04:00:01  rx:"),
+                "TERM={term:?} must emit timestamped sample line: {text:?}"
+            );
+            assert!(
+                text.contains("\neth0 summary (1 sample, 1.00s):\n"),
+                "TERM={term:?} must emit summary: {text:?}"
+            );
+        }
+
+        // Interactive TERM enables in-place refresh and queries terminal width.
+        let rt_xterm = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            100,
+            vec![iface_sample("eth0", 1_000, 2_000)],
+        )
+        .with_stdout_tty(true)
+        .with_stdout_term(Some("xterm-256color"))
+        .with_stdout_width(Some(120));
+        rt_xterm.push_live_step(
+            "2026-12-04T04:00:01Z",
+            101,
+            vec![iface_sample("eth0", 2_024, 4_048)],
+            false,
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "eth0", "--duration", "1"],
+                &rt_xterm,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        assert_eq!(rt_xterm.stdout_width_calls(), 1);
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(text.matches("\r\x1b[2K").count(), 1);
+    }
+
+    #[test]
+    fn live_queries_terminal_width_dynamically_across_resize_cycles() {
+        // Start with wg0 missing to exercise initial waiting line + 3 periodic samples
+        // across terminal widths: 120 (waiting) -> 120 -> 40 -> 120.
+        let rt = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            100,
+            vec![iface_sample("eth0", 1_000, 2_000)],
+        )
+        .with_stdout_tty(true)
+        .with_stdout_term(Some("xterm-256color"))
+        .with_stdout_widths([Some(120), Some(120), Some(40), Some(120)]);
+        rt.push_live_step(
+            "2026-12-04T04:00:01Z",
+            101,
+            vec![iface_sample("eth0", 2_024, 4_048)],
+            false,
+        );
+        rt.push_live_step(
+            "2026-12-04T04:00:02Z",
+            102,
+            vec![iface_sample("eth0", 4_072, 6_096)],
+            false,
+        );
+        rt.push_live_step(
+            "2026-12-04T04:00:03Z",
+            103,
+            vec![iface_sample("eth0", 6_120, 8_144)],
+            false,
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "eth0+wg0", "--duration", "3"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        assert_eq!(rt.stdout_width_calls(), 4);
+
+        let text = String::from_utf8(out).unwrap();
+        let (before_summary, _) = text
+            .split_once("\n\neth0+wg0 summary")
+            .expect("TTY output must contain summary");
+        let frames: Vec<&str> = before_summary.split("\r\x1b[2K").skip(1).collect();
+        assert_eq!(frames.len(), 4);
+
+        // Initial waiting line at 120 cols.
+        assert!(frames[0].contains("waiting:"));
+        assert!(frames[0].chars().count() <= 119);
+        // Sample 1 at 120 cols: full partial note preserved.
+        assert!(
+            frames[1].ends_with("  [partial: interface 'wg0' is not present]"),
+            "frame 1: {:?}",
+            frames[1]
+        );
+        assert!(frames[1].chars().count() <= 119);
+        // Sample 2 narrowed to 40 cols: truncated to <= 39 chars with ellipsis.
+        assert!(frames[2].ends_with("..."), "frame 2: {:?}", frames[2]);
+        assert!(
+            frames[2].chars().count() <= 39,
+            "frame 2 exceeded 39 chars: {} ({:?})",
+            frames[2].chars().count(),
+            frames[2]
+        );
+        // Sample 3 widened back to 120 cols: full partial note restored.
+        assert!(
+            frames[3].ends_with("  [partial: interface 'wg0' is not present]"),
+            "frame 3: {:?}",
+            frames[3]
+        );
+        assert!(frames[3].chars().count() <= 119);
+    }
+
+    #[test]
+    fn live_help_documents_term_fallback_and_dynamic_tty_width() {
+        let rt = MockRuntime::new("2026-12-30T12:00:00Z", 100, Vec::new());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(run(["live", "--help"], &rt, &mut out, &mut err), 0);
+        assert!(err.is_empty());
+
+        let help = String::from_utf8(out).unwrap();
+        assert_eq!(help, subcommand_usage_text("live").unwrap());
+        assert!(help.contains("non-empty TERM other than dumb"));
+        assert!(help.contains("latest terminal width on each sample"));
+        assert!(help.contains("when TERM is unset, empty, or dumb"));
+        assert!(help.contains("without ANSI escape sequences"));
     }
 
     #[test]
