@@ -46,7 +46,7 @@ impl StatusSection<'_> {
                     format_bytes(day.rx_bytes),
                     format_bytes(day.tx_bytes),
                     format_bytes(day.total_bytes),
-                    "--".to_string(),
+                    format_optional_rate_per_sec(day.avg_rate_bps),
                     "--".to_string(),
                 ]
             }),
@@ -62,7 +62,7 @@ impl StatusSection<'_> {
                     format_bytes(month.rx_bytes),
                     format_bytes(month.tx_bytes),
                     format_bytes(month.total_bytes),
-                    "--".to_string(),
+                    format_optional_rate_per_sec(month.avg_rate_bps),
                     "--".to_string(),
                 ]
             }),

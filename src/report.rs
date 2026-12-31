@@ -4161,6 +4161,7 @@ units = ["app.service"]
                 rx_bytes: 3 * gib,
                 tx_bytes: 4 * gib,
                 total_bytes: 7 * gib,
+                avg_rate_bps: Some((7 * gib) as f64 / 86_400.0),
             })
         );
         assert_eq!(
@@ -4170,6 +4171,7 @@ units = ["app.service"]
                 rx_bytes: 13 * gib,
                 tx_bytes: 24 * gib,
                 total_bytes: 37 * gib,
+                avg_rate_bps: Some((37 * gib) as f64 / (31.0 * 86_400.0)),
             })
         );
         assert_eq!(report.today.total_bytes, 3 * gib);
@@ -4227,10 +4229,13 @@ units = ["app.service"]
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["yesterday"]["date"], "2026-12-31");
         assert_eq!(json["yesterday"]["total_bytes"], 7 * gib);
+        assert!(json["yesterday"]["avg_rate_bps"].as_f64().is_some());
         assert_eq!(json["previous_month"]["month"], "2026-12");
         assert_eq!(json["previous_month"]["total_bytes"], 37 * gib);
+        assert!(json["previous_month"]["avg_rate_bps"].as_f64().is_some());
         assert_eq!(json["all_time"]["since"], "2025-06-15");
         assert_eq!(json["all_time"]["total_bytes"], 450 * gib);
+        assert!(json["all_time"].get("avg_rate_bps").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -4325,6 +4330,7 @@ units = ["app.service"]
                 rx_bytes: 5 * gib,
                 tx_bytes: 6 * gib,
                 total_bytes: 11 * gib,
+                avg_rate_bps: Some((11 * gib) as f64 / 86_400.0),
             })
         );
         assert_eq!(
@@ -4334,6 +4340,7 @@ units = ["app.service"]
                 rx_bytes: 25 * gib,
                 tx_bytes: 36 * gib,
                 total_bytes: 61 * gib,
+                avg_rate_bps: Some((61 * gib) as f64 / (31.0 * 86_400.0)),
             })
         );
         assert_eq!(
@@ -4482,6 +4489,7 @@ units = ["app.service"]
                 rx_bytes: 7 * mib,
                 tx_bytes: 8 * mib,
                 total_bytes: 15 * mib,
+                avg_rate_bps: Some((15 * mib) as f64 / 86_400.0),
             })
         );
 
@@ -4494,6 +4502,7 @@ units = ["app.service"]
                 rx_bytes: 12 * mib,
                 tx_bytes: 14 * mib,
                 total_bytes: 26 * mib,
+                avg_rate_bps: Some((26 * mib) as f64 / 86_400.0),
             })
         );
         assert_eq!(
@@ -4503,6 +4512,7 @@ units = ["app.service"]
                 rx_bytes: 22 * mib,
                 tx_bytes: 34 * mib,
                 total_bytes: 56 * mib,
+                avg_rate_bps: Some((56 * mib) as f64 / (31.0 * 86_400.0)),
             })
         );
         assert_eq!(
@@ -5148,10 +5158,48 @@ units = ["app.service"]
         assert!(yearly.rows[0].avg_rate_bps.is_some());
         assert_eq!(yearly.avg_rate_bps, yearly.rows[0].avg_rate_bps);
 
-        // 6. status --all stays <= 80 cols with custom cycle and avg rate column.
+        // 6. status --all stays <= 80 cols with custom cycle and avg rate column, and
+        //    yesterday/previous_month avg_rate_bps match history's completed periods.
         let all_status = build_all_status(&cfg, now, &store).unwrap();
+        assert_eq!(
+            all_status.interfaces[0]
+                .yesterday
+                .as_ref()
+                .and_then(|d| d.avg_rate_bps),
+            daily.rows[0].avg_rate_bps
+        );
+        assert_eq!(
+            all_status.interfaces[0]
+                .previous_month
+                .as_ref()
+                .and_then(|m| m.avg_rate_bps),
+            monthly.rows[0].avg_rate_bps
+        );
+        assert!(
+            (all_status.interfaces[1]
+                .yesterday
+                .as_ref()
+                .and_then(|d| d.avg_rate_bps)
+                .unwrap()
+                - 512.0)
+                .abs()
+                < 1e-6
+        );
         let all_status_table = all_status.render_table(&cfg.timezone());
         assert!(all_status_table.contains("avg rate"), "{all_status_table}");
+        assert!(
+            all_status_table.contains("2.00 KiB/s"),
+            "{all_status_table}"
+        );
+        assert!(all_status_table.contains("100 B/s"), "{all_status_table}");
+        assert!(all_status_table.contains("512 B/s"), "{all_status_table}");
+        let all_time_line = all_status_table
+            .lines()
+            .find(|line| line.trim_start().starts_with("all-time:"))
+            .expect("all-time line present");
+        let all_time_cols: Vec<&str> = all_time_line.split(" / ").collect();
+        assert_eq!(all_time_cols[3].trim(), "--", "{all_time_line}");
+        assert_eq!(all_time_cols[4].trim(), "--", "{all_time_line}");
         for line in all_status_table.lines() {
             assert!(
                 line.len() <= 80,
@@ -5171,6 +5219,53 @@ units = ["app.service"]
                 .as_f64()
                 .is_some()
         );
+        assert!(
+            all_status_json["interfaces"][0]["yesterday"]["avg_rate_bps"]
+                .as_f64()
+                .is_some()
+        );
+        assert!(
+            all_status_json["interfaces"][0]["previous_month"]["avg_rate_bps"]
+                .as_f64()
+                .is_some()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_yesterday_avg_rate_uses_dst_day_duration() {
+        let dir = temp_dir("status-yesterday-dst");
+        let cfg = test_config(&dir, "America/New_York");
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        // 2026-03-08 is a 23-hour spring-forward DST day (82,800s) in America/New_York.
+        let dst_day = Date::constant(2026, 3, 8);
+        let mut dst_bucket = DayBucket::new(dst_day);
+        dst_bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(82_800 * 1_024, 0),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-03-09T12:00:00Z".to_string());
+        store
+            .commit(&lock, &BTreeMap::from([(dst_day, dst_bucket)]), &state)
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-03-09T12:00:00Z".parse().unwrap();
+        let status = build_status(&cfg, None, now, &store).unwrap();
+        let history =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
+
+        let yesterday = status.yesterday.as_ref().expect("yesterday present");
+        assert!((yesterday.avg_rate_bps.unwrap() - 1_024.0).abs() < 1e-6);
+        assert_eq!(yesterday.avg_rate_bps, history.rows[0].avg_rate_bps);
+        let table = status.render_table(&cfg.timezone());
+        assert!(table.contains("1.00 KiB/s"), "{table}");
 
         let _ = fs::remove_dir_all(&dir);
     }

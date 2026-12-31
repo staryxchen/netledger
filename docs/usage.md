@@ -140,7 +140,7 @@ netledger status --json
 netledger status --check-quota
 ```
 
-默认是按列对齐的文本，风格接近 `vnstat`。默认表格在存在对应历史数据时，按日对比、周期对比与累计总量的顺序输出 `yesterday:`、`today:`、上一周期（自然月为 `YYYY-MM:`，自定义账单周期为 `prev cycle:`）、当前周期（自然月为 `YYYY-MM:`，自定义账单周期为 `cycle:`）和 `all-time:`，并在存在累计数据时于表头上方以 `since: YYYY-MM-DD` 标明该目标最早出现数据的日期；无对应历史数据时自动省略相应行，避免输出无意义的零值行。`avg rate` 与 `estimated` 取这块网卡最后一次观测的时刻，按当天或当前周期已经过的秒数分别计算 IEC 1024 平均速率（`B/s`、`KiB/s`、`MiB/s`、`GiB/s`）与期末线性推算流量（尚无观测或已过秒数为 `0` 时显示 `--`，`yesterday:`、上一周期与 `all-time:` 行同样固定显示 `--`）。配置了 `[billing]` 且 `reset_day > 1` 时，默认表格会在网卡标题下方独立输出 `period: YYYY-MM-DD..YYYY-MM-DD` 行，并在主表中使用紧凑的 `prev cycle:` / `cycle:` 行标签，确保 80 列终端内对齐且不折行（`--compact` 与 `--json` 仍保留完整 `YYYY-MM-DD..YYYY-MM-DD` 周期标签）；配置了 `monthly_quota_gib` 时，表格以两行结构化摘要（`quota:` 与缩进对齐的 `status:`）展示配额使用情况、剩余或超出字节及预估状态，紧凑和 JSON 输出也会同步附带配额信息（JSON 中的可选字段 `quota`）。加上 `--check-quota` 时，在正常输出状态的同时返回与 `alert` 一致的配额退出码（`0`、`3` 或 `4`；未配置 `monthly_quota_gib` 时退出码为 `1`，与 `--all` 互斥并返回退出码 `2`）。下面例子的观测时刻是 2026-12-04 15:45:00（`Asia/Shanghai`）。屏幕上的时间只写到分钟。`--compact` 保持单行格式不变，里面的 `avg` 是把本月到目前为止的字节摊到一天。
+默认是按列对齐的文本，风格接近 `vnstat`。默认表格在存在对应历史数据时，按日对比、周期对比与累计总量的顺序输出 `yesterday:`、`today:`、上一周期（自然月为 `YYYY-MM:`，自定义账单周期为 `prev cycle:`）、当前周期（自然月为 `YYYY-MM:`，自定义账单周期为 `cycle:`）和 `all-time:`，并在存在累计数据时于表头上方以 `since: YYYY-MM-DD` 标明该目标最早出现数据的日期；无对应历史数据时自动省略相应行，避免输出无意义的零值行。`avg rate` 按固定 IEC 1024 速率单位（`B/s`、`KiB/s`、`MiB/s`、`GiB/s`）计算平均吞吐：当天与当前周期取这块网卡最后一次观测时刻的已过秒数（尚无观测或已过秒数为 `0` 时显示 `--`），`yesterday:` 与上一周期按配置时区的完整周期秒数计算，`all-time:` 固定显示 `--`；`estimated` 按当天或当前周期的已过秒数把当前累计流量线性推算到期末（`yesterday:`、上一周期与 `all-time:` 行的 `estimated` 列固定显示 `--`）。配置了 `[billing]` 且 `reset_day > 1` 时，默认表格会在网卡标题下方独立输出 `period: YYYY-MM-DD..YYYY-MM-DD` 行，并在主表中使用紧凑的 `prev cycle:` / `cycle:` 行标签，确保 80 列终端内对齐且不折行（`--compact` 与 `--json` 仍保留完整 `YYYY-MM-DD..YYYY-MM-DD` 周期标签）；配置了 `monthly_quota_gib` 时，表格以两行结构化摘要（`quota:` 与缩进对齐的 `status:`）展示配额使用情况、剩余或超出字节及预估状态，紧凑和 JSON 输出也会同步附带配额信息（JSON 中的可选字段 `quota`）。加上 `--check-quota` 时，在正常输出状态的同时返回与 `alert` 一致的配额退出码（`0`、`3` 或 `4`；未配置 `monthly_quota_gib` 时退出码为 `1`，与 `--all` 互斥并返回退出码 `2`）。下面例子的观测时刻是 2026-12-04 15:45:00（`Asia/Shanghai`）。屏幕上的时间只写到分钟。`--compact` 保持单行格式不变，里面的 `avg` 是把本月到目前为止的字节摊到一天。
 
 `-i`/`--interface` 支持用 `+` 合并查询多块已配置网卡（例如 `-i eth0+wg0`），会将所选网卡的今日、昨日、当前/上一周期及累计总流量累加输出（`all_time.since` 取所选网卡中最早出现数据的日期）。解析时会先按精确名称匹配已配置网卡（以兼容名称本身包含 `+` 的网卡），再按 `+` 拆分并拒绝空分段、重复网卡或未配置网卡（退出码 1）。合并查询中，只要任一所选网卡当前缺失就会标记 `missing = true`，线性估算以所选网卡中最新的游标时刻为锚点，且不展示服务核对段（服务归属仍仅限单个主网卡）。
 
@@ -150,9 +150,9 @@ netledger status --check-quota
 eth0 (Asia/Shanghai, updated 2026-12-04 15:45)
   since: 2026-11-01
                     rx /         tx /      total /     avg rate /  estimated
-  yesterday:  5.20 GiB /  10.40 GiB /  15.60 GiB /           -- /         --
+  yesterday:  5.20 GiB /  10.40 GiB /  15.60 GiB / 189.33 KiB/s /         --
   today:      6.10 GiB /  12.32 GiB /  18.42 GiB / 340.66 KiB/s /  28.07 GiB
-  2026-11:  180.00 GiB / 320.00 GiB / 500.00 GiB /           -- /         --
+  2026-11:  180.00 GiB / 320.00 GiB / 500.00 GiB / 202.27 KiB/s /         --
   2026-12:   24.50 GiB /  49.65 GiB /  74.15 GiB / 246.08 KiB/s / 628.69 GiB
   all-time: 204.50 GiB / 369.65 GiB / 574.15 GiB /           -- /         --
 ```
@@ -194,7 +194,7 @@ services (primary eth0):
 
 今天和本月共用同一套列宽。`--compact` 在行尾追加 `svc=<服务数> unattributed=<流量>`。这里的 `unattributed=` 只表示今天的差额。今天还没有服务数据时，不追加 `svc=` 和 `unattributed=`。
 
-`--json` 中 `today` 与 `month` 包含 `avg_rate_bps`（字节/秒，无有效观测时为 `null`），并可以多出 `yesterday`、`previous_month`、`all_time`、`quota`、`services`、`unattributed`、`stale_age_seconds` 和 `collect_health`。这些可选字段在不需要或无对应记录时不出现，`stale` 始终输出布尔值，`schema_version` 仍是 1。其中 `yesterday` 包含 `date` 与收发/总字节，`previous_month` 包含 `month`（自然月为 `YYYY-MM`，自定义账单周期为 `YYYY-MM-DD..YYYY-MM-DD`）与收发/总字节，`all_time` 包含 `since`（该目标在 `<= today` 范围内最早出现数据的 `YYYY-MM-DD` 日期）与累计收发/总字节。在 `--all --json` 中，各网卡条目同样按各自数据包含 `yesterday`、`previous_month`、`all_time`，全局 `quota` 仅出现在主网卡条目里，次要网卡条目省略 `quota`（显式 `-i` 单目标或合并查询仍照常输出 `quota`）。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，`services` 和 `unattributed` 不会出现；其中关闭服务统计时，若 `collect-health.json` 仍为 `ok` 或 `degraded`（尚未重启）或文件不可读，主网卡视图仍会输出 `collect_health`，而正常关闭态（`off` 或无健康文件）不输出。
+`--json` 中 `today` 与 `month` 包含 `avg_rate_bps`（字节/秒，无有效观测时为 `null`），并可以多出 `yesterday`、`previous_month`、`all_time`、`quota`、`services`、`unattributed`、`stale_age_seconds` 和 `collect_health`。这些可选字段在不需要或无对应记录时不出现，`stale` 始终输出布尔值，`schema_version` 仍是 1。其中 `yesterday` 包含 `date`、收发/总字节与 `avg_rate_bps`，`previous_month` 包含 `month`（自然月为 `YYYY-MM`，自定义账单周期为 `YYYY-MM-DD..YYYY-MM-DD`）、收发/总字节与 `avg_rate_bps`，`all_time` 包含 `since`（该目标在 `<= today` 范围内最早出现数据的 `YYYY-MM-DD` 日期）与累计收发/总字节。在 `--all --json` 中，各网卡条目同样按各自数据包含 `yesterday`、`previous_month`、`all_time`，全局 `quota` 仅出现在主网卡条目里，次要网卡条目省略 `quota`（显式 `-i` 单目标或合并查询仍照常输出 `quota`）。服务统计关闭、查看的不是主网卡，或者这一期没有服务数据时，`services` 和 `unattributed` 不会出现；其中关闭服务统计时，若 `collect-health.json` 仍为 `ok` 或 `degraded`（尚未重启）或文件不可读，主网卡视图仍会输出 `collect_health`，而正常关闭态（`off` 或无健康文件）不输出。
 
 如果 `current.json` 的最后更新时间距今超过 3 个采集周期（180 秒），`status` 标题会在更新时间后标出 `stale <时长>`，`--json` 会将 `stale` 设为 `true` 并附带 `stale_age_seconds`；还没有任何样本，或时间戳超前于当前系统时间时，不会误报过期。`--compact`（含 `--all --compact`）会在行尾按固定顺序追加健康度标记：目标网卡缺失时追加 `[missing]`，尚无任何采样时追加 `[no samples]`，数据过期时追加 `[stale <时长>]`（或 `[stale]`），与 `alert` 文本模式保持一致。
 

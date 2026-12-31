@@ -71,20 +71,22 @@ pub struct MonthStatus {
     pub estimated_bytes: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PreviousDayStatus {
     pub date: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub total_bytes: u64,
+    pub avg_rate_bps: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct PreviousMonthStatus {
     pub month: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub total_bytes: u64,
+    pub avg_rate_bps: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -766,18 +768,31 @@ fn build_status_from_snapshot(
     let day_of_month = period.day_of_period(today)?;
     let days_in_month = period.days_in_period()?;
     let quota = build_quota_status(config, &period_label, month_bytes.total(), month_est);
-    let yesterday = has_yesterday.then(|| PreviousDayStatus {
-        date: yesterday_date.to_string(),
-        rx_bytes: yesterday_bytes.rx_bytes,
-        tx_bytes: yesterday_bytes.tx_bytes,
-        total_bytes: yesterday_bytes.total(),
-    });
-    let previous_month = has_previous_month.then(|| PreviousMonthStatus {
-        month: prev_period.label(config.cycle.reset_day),
-        rx_bytes: previous_month_bytes.rx_bytes,
-        tx_bytes: previous_month_bytes.tx_bytes,
-        total_bytes: previous_month_bytes.total(),
-    });
+    let yesterday = if has_yesterday {
+        let elapsed = date_range_elapsed_secs(yesterday_date, today, today, obs_ts, tz)?;
+        Some(PreviousDayStatus {
+            date: yesterday_date.to_string(),
+            rx_bytes: yesterday_bytes.rx_bytes,
+            tx_bytes: yesterday_bytes.tx_bytes,
+            total_bytes: yesterday_bytes.total(),
+            avg_rate_bps: avg_rate_bps(yesterday_bytes.total(), elapsed),
+        })
+    } else {
+        None
+    };
+    let previous_month = if has_previous_month {
+        let elapsed =
+            date_range_elapsed_secs(prev_period.start, prev_period.next_start, today, obs_ts, tz)?;
+        Some(PreviousMonthStatus {
+            month: prev_period.label(config.cycle.reset_day),
+            rx_bytes: previous_month_bytes.rx_bytes,
+            tx_bytes: previous_month_bytes.tx_bytes,
+            total_bytes: previous_month_bytes.total(),
+            avg_rate_bps: avg_rate_bps(previous_month_bytes.total(), elapsed),
+        })
+    } else {
+        None
+    };
     let all_time = all_time_since.map(|since| AllTimeStatus {
         since: since.to_string(),
         rx_bytes: all_time_bytes.rx_bytes,
