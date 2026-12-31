@@ -725,7 +725,7 @@ fn build_status_from_snapshot(
     let updated_at = state.and_then(|s| s.updated_at.clone());
     let missing = any_interface_missing(state, ifaces);
     let anomalies = state.map(|s| s.anomalies.clone()).unwrap_or_default();
-    let obs_ts = latest_cursor_wall_time(state, ifaces)?;
+    let obs_ts = latest_obs_ts(state, ifaces)?;
 
     let day_elapsed = day_elapsed_secs(today, obs_ts, tz)?;
     let month_elapsed = month_elapsed_secs(period, obs_ts, tz)?;
@@ -944,10 +944,7 @@ fn load_history_snapshot(
                         "--weeks must be between 1 and {MAX_HISTORY_WEEKS}"
                     )));
                 }
-                let monday_offset = i64::from(today.weekday().to_monday_zero_offset());
-                let current_week_monday = today
-                    .checked_sub(monday_offset.days())
-                    .map_err(|err| ReportError::new(format!("invalid week window: {err}")))?;
+                let current_week_monday = iso_week_monday(today)?;
                 let span = ((i64::from(query.limit) - 1) * 7).days();
                 let start = current_week_monday
                     .checked_sub(span)
@@ -1086,7 +1083,7 @@ fn any_interface_missing(state: Option<&CurrentState>, ifaces: &[&str]) -> bool 
     }
 }
 
-fn latest_cursor_wall_time(
+fn latest_obs_ts(
     state: Option<&CurrentState>,
     ifaces: &[&str],
 ) -> Result<Option<Timestamp>, ReportError> {
@@ -1135,7 +1132,7 @@ fn compute_history_estimate(
         return Ok(None);
     };
 
-    let obs_ts = latest_cursor_wall_time(state, ifaces)?;
+    let obs_ts = latest_obs_ts(state, ifaces)?;
     let elapsed_pair = match query.granularity {
         HistoryGranularity::Daily => day_elapsed_secs(today, obs_ts, tz)?,
         HistoryGranularity::Weekly => week_elapsed_secs(today, obs_ts, tz)?,
@@ -1337,6 +1334,12 @@ fn collect_daily_rows(
 
 fn format_iso_week(year: i16, week: i8) -> String {
     format!("{year:04}-W{week:02}")
+}
+
+fn iso_week_monday(date: Date) -> Result<Date, ReportError> {
+    let monday_offset = i64::from(date.weekday().to_monday_zero_offset());
+    date.checked_sub(monday_offset.days())
+        .map_err(|err| ReportError::new(format!("invalid week start for {date}: {err}")))
 }
 
 fn collect_grouped_rows<K, KeyFn, LabelFn>(
@@ -1679,6 +1682,26 @@ fn period_count(
     None
 }
 
+fn date_range_timestamps(
+    start_date: Date,
+    next_start_date: Date,
+    tz: &TimeZone,
+) -> Result<(Timestamp, Timestamp), ReportError> {
+    let start = start_date
+        .to_zoned_datetime(tz.clone())
+        .map_err(|err| ReportError::new(format!("failed to resolve start of {start_date}: {err}")))?
+        .timestamp();
+    let end = next_start_date
+        .to_zoned_datetime(tz.clone())
+        .map_err(|err| {
+            ReportError::new(format!(
+                "failed to resolve start of {next_start_date}: {err}"
+            ))
+        })?
+        .timestamp();
+    Ok((start, end))
+}
+
 fn period_elapsed_secs(
     start: Timestamp,
     end: Timestamp,
@@ -1698,17 +1721,10 @@ fn day_elapsed_secs(
     obs_ts: Option<Timestamp>,
     tz: &TimeZone,
 ) -> Result<Option<(u64, u64)>, ReportError> {
-    let start = today
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| ReportError::new(format!("failed to resolve start of {today}: {err}")))?
-        .timestamp();
     let tomorrow = today
         .tomorrow()
         .map_err(|err| ReportError::new(format!("date overflow after {today}: {err}")))?;
-    let end = tomorrow
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| ReportError::new(format!("failed to resolve start of {tomorrow}: {err}")))?
-        .timestamp();
+    let (start, end) = date_range_timestamps(today, tomorrow, tz)?;
     Ok(period_elapsed_secs(start, end, obs_ts))
 }
 
@@ -1717,25 +1733,11 @@ fn week_elapsed_secs(
     obs_ts: Option<Timestamp>,
     tz: &TimeZone,
 ) -> Result<Option<(u64, u64)>, ReportError> {
-    let monday_offset = i64::from(today.weekday().to_monday_zero_offset());
-    let week_start = today
-        .checked_sub(monday_offset.days())
-        .map_err(|err| ReportError::new(format!("invalid week start for {today}: {err}")))?;
+    let week_start = iso_week_monday(today)?;
     let next_week_start = week_start
         .checked_add(7.days())
         .map_err(|err| ReportError::new(format!("date overflow after {week_start}: {err}")))?;
-    let start = week_start
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| ReportError::new(format!("failed to resolve start of {week_start}: {err}")))?
-        .timestamp();
-    let end = next_week_start
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| {
-            ReportError::new(format!(
-                "failed to resolve start of {next_week_start}: {err}"
-            ))
-        })?
-        .timestamp();
+    let (start, end) = date_range_timestamps(week_start, next_week_start, tz)?;
     Ok(period_elapsed_secs(start, end, obs_ts))
 }
 
@@ -1752,18 +1754,7 @@ fn year_elapsed_secs(
         .ok_or_else(|| ReportError::new(format!("year overflow after {year}")))?;
     let next_year_start = Date::new(next_year, 1, 1)
         .map_err(|err| ReportError::new(format!("invalid next year start {next_year}: {err}")))?;
-    let start = year_start
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| ReportError::new(format!("failed to resolve start of {year_start}: {err}")))?
-        .timestamp();
-    let end = next_year_start
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| {
-            ReportError::new(format!(
-                "failed to resolve start of {next_year_start}: {err}"
-            ))
-        })?
-        .timestamp();
+    let (start, end) = date_range_timestamps(year_start, next_year_start, tz)?;
     Ok(period_elapsed_secs(start, end, obs_ts))
 }
 
@@ -1898,27 +1889,7 @@ fn month_elapsed_secs(
     obs_ts: Option<Timestamp>,
     tz: &TimeZone,
 ) -> Result<Option<(u64, u64)>, ReportError> {
-    let start = period
-        .start
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| {
-            ReportError::new(format!(
-                "failed to resolve start of {}: {err}",
-                period.start
-            ))
-        })?
-        .timestamp();
-    let end = period
-        .next_start
-        .to_zoned_datetime(tz.clone())
-        .map_err(|err| {
-            ReportError::new(format!(
-                "failed to resolve start of {}: {err}",
-                period.next_start
-            ))
-        })?
-        .timestamp();
-
+    let (start, end) = date_range_timestamps(period.start, period.next_start, tz)?;
     Ok(period_elapsed_secs(start, end, obs_ts))
 }
 
