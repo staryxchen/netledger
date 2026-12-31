@@ -222,7 +222,7 @@ pub fn usage_text() -> &'static str {
      \x20   init            Detect host interface and timezone and generate config.toml\n\
      \x20   sample          Collect one counter snapshot and persist atomically\n\
      \x20   collect         Run the resident sampler until SIGTERM\n\
-     \x20   status          Show today and current-month traffic summary\n\
+     \x20   status          Show traffic summary (yesterday, today, periods, all-time)\n\
      \x20   history         Show daily, weekly, monthly, or yearly traffic history\n\
      \x20   alert           Evaluate current billing period usage against configured quota\n\
      \x20   live            Stream live interface throughput rates\n\
@@ -279,7 +279,7 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   -h, --help            Print this help message\n",
         ),
         "status" => Some(
-            "netledger status - show today and current-month traffic summary\n\
+            "netledger status - show traffic summary (yesterday, today, periods, all-time)\n\
              \n\
              USAGE:\n\
              \x20   netledger status [OPTIONS]\n\

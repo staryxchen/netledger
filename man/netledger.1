@@ -131,8 +131,8 @@ Print help for
 .B netledger status
 .RI [ OPTIONS ]
 .PP
-Show today and current-month (or billing-cycle) traffic summary from persisted
-ledger data.
+Show traffic summary (yesterday, today, previous and current period, and
+all-time totals) from persisted ledger data.
 .TP
 .BR \-c ", " \-\-config " " \fIPATH\fR
 Path to configuration file (default:
@@ -568,7 +568,7 @@ su \-s /bin/sh netledger \-c 'netledger check\-config'
 .fi
 .RE
 .PP
-Show today and current-month traffic summary:
+Show traffic summary (yesterday, today, periods, and all-time):
 .PP
 .RS 4
 .nf

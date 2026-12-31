@@ -5,8 +5,9 @@ use jiff::tz::TimeZone;
 
 use super::aggregate::{
     AlertMode, AlertReport, AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport,
-    ByteCount, DayStatus, HealthSurface, HistoryGranularity, HistoryReport, HistoryRow,
-    MonthStatus, QuotaStatus, ServiceStatusRow, SignedByteCount, StatusReport, UnattributedStatus,
+    AllTimeStatus, ByteCount, DayStatus, HealthSurface, HistoryGranularity, HistoryReport,
+    HistoryRow, MonthStatus, PreviousDayStatus, PreviousMonthStatus, QuotaStatus, ServiceStatusRow,
+    SignedByteCount, StatusReport, UnattributedStatus,
 };
 use crate::ledger::AnomalyCounts;
 use crate::units::{format_bytes, format_rate_per_day, format_signed_bytes};
@@ -22,6 +23,9 @@ struct StatusSection<'a> {
     stale_age_seconds: Option<u64>,
     today: &'a DayStatus,
     month: &'a MonthStatus,
+    yesterday: Option<&'a PreviousDayStatus>,
+    previous_month: Option<&'a PreviousMonthStatus>,
+    all_time: Option<&'a AllTimeStatus>,
     quota: Option<&'a QuotaStatus>,
     services: Option<&'a [ServiceStatusRow]>,
     unattributed: Option<UnattributedStatus>,
@@ -31,19 +35,68 @@ struct StatusSection<'a> {
 impl StatusSection<'_> {
     fn formatted_summary_cells(&self) -> StatusSummaryCells {
         StatusSummaryCells {
+            yesterday: self.yesterday.map(|day| {
+                [
+                    format_bytes(day.rx_bytes),
+                    format_bytes(day.tx_bytes),
+                    format_bytes(day.total_bytes),
+                    "--".to_string(),
+                ]
+            }),
             today: [
                 format_bytes(self.today.rx_bytes),
                 format_bytes(self.today.tx_bytes),
                 format_bytes(self.today.total_bytes),
                 format_optional_bytes(self.today.estimated_bytes),
             ],
+            previous_month: self.previous_month.map(|month| {
+                [
+                    format_bytes(month.rx_bytes),
+                    format_bytes(month.tx_bytes),
+                    format_bytes(month.total_bytes),
+                    "--".to_string(),
+                ]
+            }),
             month: [
                 format_bytes(self.month.rx_bytes),
                 format_bytes(self.month.tx_bytes),
                 format_bytes(self.month.total_bytes),
                 format_optional_bytes(self.month.estimated_bytes),
             ],
+            all_time: self.all_time.map(|total| {
+                [
+                    format_bytes(total.rx_bytes),
+                    format_bytes(total.tx_bytes),
+                    format_bytes(total.total_bytes),
+                    "--".to_string(),
+                ]
+            }),
         }
+    }
+
+    fn summary_label_width(&self) -> usize {
+        let is_custom_cycle = self.month.month.contains("..");
+        let month_label_len = if is_custom_cycle {
+            "cycle:".len()
+        } else {
+            self.month.month.len() + 1
+        };
+        let mut width = 8.max(month_label_len);
+        if self.yesterday.is_some() {
+            width = width.max("yesterday:".len());
+        }
+        if let Some(prev) = self.previous_month {
+            let prev_len = if is_custom_cycle || prev.month.contains("..") {
+                "prev cycle:".len()
+            } else {
+                prev.month.len() + 1
+            };
+            width = width.max(prev_len);
+        }
+        if self.all_time.is_some() {
+            width = width.max("all-time:".len());
+        }
+        width
     }
 
     fn append_summary_section(
@@ -51,6 +104,7 @@ impl StatusSection<'_> {
         out: &mut String,
         tz: &TimeZone,
         mark_primary: bool,
+        label_width: usize,
         col_width: usize,
         cells: &StatusSummaryCells,
     ) {
@@ -73,28 +127,56 @@ impl StatusSection<'_> {
         if is_custom_cycle {
             let _ = writeln!(out, "  period: {}", self.month.month);
         }
+        if let Some(all_time) = self.all_time {
+            let _ = writeln!(out, "  since: {}", all_time.since);
+        }
         let month_label = if is_custom_cycle {
             "cycle:".to_string()
         } else {
             format!("{}:", self.month.month)
         };
-        let label_width = 8.max(month_label.len());
         let header_pad = label_width + 2;
         let _ = writeln!(
             out,
             "{:<header_pad$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
             "", "rx", "tx", "total", "estimated"
         );
+        if let Some(yesterday) = &cells.yesterday {
+            let _ = writeln!(
+                out,
+                "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
+                "yesterday:", yesterday[0], yesterday[1], yesterday[2], yesterday[3],
+            );
+        }
         let _ = writeln!(
             out,
             "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
             "today:", cells.today[0], cells.today[1], cells.today[2], cells.today[3],
         );
+        if let (Some(prev), Some(prev_cells)) = (self.previous_month, &cells.previous_month) {
+            let prev_label = if is_custom_cycle || prev.month.contains("..") {
+                "prev cycle:".to_string()
+            } else {
+                format!("{}:", prev.month)
+            };
+            let _ = writeln!(
+                out,
+                "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
+                prev_label, prev_cells[0], prev_cells[1], prev_cells[2], prev_cells[3],
+            );
+        }
         let _ = writeln!(
             out,
             "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
             month_label, cells.month[0], cells.month[1], cells.month[2], cells.month[3],
         );
+        if let Some(all_time) = &cells.all_time {
+            let _ = writeln!(
+                out,
+                "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
+                "all-time:", all_time[0], all_time[1], all_time[2], all_time[3],
+            );
+        }
 
         if let Some(quota) = self.quota {
             append_quota_table_lines(out, quota);
@@ -221,6 +303,9 @@ impl StatusReport {
             stale_age_seconds: self.stale_age_seconds,
             today: &self.today,
             month: &self.month,
+            yesterday: self.yesterday.as_ref(),
+            previous_month: self.previous_month.as_ref(),
+            all_time: self.all_time.as_ref(),
             quota: self.quota.as_ref(),
             services: self.services.as_deref(),
             unattributed: self.unattributed,
@@ -231,15 +316,11 @@ impl StatusReport {
     pub fn render_table(&self, tz: &TimeZone) -> String {
         let section = self.as_section();
         let cells = section.formatted_summary_cells();
-        let col_width = cells
-            .today
-            .iter()
-            .chain(cells.month.iter())
-            .map(String::len)
-            .fold(MIN_NUMERIC_COL_WIDTH, usize::max);
+        let label_width = section.summary_label_width();
+        let col_width = cells.max_col_width();
 
         let mut out = String::new();
-        section.append_summary_section(&mut out, tz, false, col_width, &cells);
+        section.append_summary_section(&mut out, tz, false, label_width, col_width, &cells);
         if let Some(summary) = format_anomalies(&self.anomalies) {
             let _ = writeln!(out, "anomalies: {summary}");
         }
@@ -266,6 +347,9 @@ impl AllStatusReport {
             stale_age_seconds: self.stale_age_seconds,
             today: &entry.today,
             month: &entry.month,
+            yesterday: entry.yesterday.as_ref(),
+            previous_month: entry.previous_month.as_ref(),
+            all_time: entry.all_time.as_ref(),
             quota: entry.quota.as_ref(),
             services: entry.services.as_deref(),
             unattributed: entry.unattributed,
@@ -283,10 +367,13 @@ impl AllStatusReport {
             .iter()
             .map(StatusSection::formatted_summary_cells)
             .collect();
+        let label_width = sections
+            .iter()
+            .map(StatusSection::summary_label_width)
+            .fold(8, usize::max);
         let col_width = all_cells
             .iter()
-            .flat_map(|cells| cells.today.iter().chain(cells.month.iter()))
-            .map(String::len)
+            .map(StatusSummaryCells::max_col_width)
             .fold(MIN_NUMERIC_COL_WIDTH, usize::max);
 
         let mut out = String::new();
@@ -300,7 +387,14 @@ impl AllStatusReport {
             if idx > 0 {
                 let _ = writeln!(out);
             }
-            section.append_summary_section(&mut out, tz, entry.primary, col_width, cells);
+            section.append_summary_section(
+                &mut out,
+                tz,
+                entry.primary,
+                label_width,
+                col_width,
+                cells,
+            );
         }
         if let Some(summary) = format_anomalies(&self.anomalies) {
             let _ = writeln!(out, "anomalies: {summary}");
@@ -433,8 +527,25 @@ fn format_quota_compact(quota: &QuotaStatus) -> String {
 }
 
 struct StatusSummaryCells {
+    yesterday: Option<[String; 4]>,
     today: [String; 4],
+    previous_month: Option<[String; 4]>,
     month: [String; 4],
+    all_time: Option<[String; 4]>,
+}
+
+impl StatusSummaryCells {
+    fn max_col_width(&self) -> usize {
+        self.yesterday
+            .iter()
+            .flatten()
+            .chain(self.today.iter())
+            .chain(self.previous_month.iter().flatten())
+            .chain(self.month.iter())
+            .chain(self.all_time.iter().flatten())
+            .map(String::len)
+            .fold(MIN_NUMERIC_COL_WIDTH, usize::max)
+    }
 }
 
 fn format_updated_label(
