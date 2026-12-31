@@ -5,7 +5,7 @@ use std::path::Path;
 use jiff::Timestamp;
 
 use super::aggregate::{
-    AllStatusReport, DayStatus, HealthSurface, MonthStatus, QuotaLevel, QuotaStatus,
+    AllStatusReport, AllTimeStatus, DayStatus, HealthSurface, MonthStatus, QuotaLevel, QuotaStatus,
     ServiceStatusRow, StatusReport, UnattributedStatus,
 };
 use crate::collect;
@@ -25,6 +25,7 @@ struct InterfaceMetrics<'a> {
     missing: bool,
     today: &'a DayStatus,
     month: &'a MonthStatus,
+    all_time: Option<&'a AllTimeStatus>,
     quota: Option<&'a QuotaStatus>,
     services: Option<&'a [ServiceStatusRow]>,
     unattributed: Option<UnattributedStatus>,
@@ -51,6 +52,7 @@ impl StatusReport {
                 missing: self.missing,
                 today: &self.today,
                 month: &self.month,
+                all_time: self.all_time.as_ref(),
                 quota: self.quota.as_ref(),
                 services: self.services.as_deref(),
                 unattributed: self.unattributed,
@@ -72,6 +74,7 @@ impl AllStatusReport {
                 missing: entry.missing,
                 today: &entry.today,
                 month: &entry.month,
+                all_time: entry.all_time.as_ref(),
                 quota: entry.quota.as_ref(),
                 services: entry.services.as_deref(),
                 unattributed: entry.unattributed,
@@ -104,6 +107,11 @@ fn escape_label_value(value: &str) -> String {
 fn write_gauge_header(out: &mut String, name: &str, help: &str) {
     let _ = writeln!(out, "# HELP {name} {help}");
     let _ = writeln!(out, "# TYPE {name} gauge");
+}
+
+fn write_counter_header(out: &mut String, name: &str, help: &str) {
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} counter");
 }
 
 fn bool_metric(flag: bool) -> u8 {
@@ -274,6 +282,45 @@ fn render_metrics_view(view: &MetricsView<'_>, config: &Config) -> String {
                 out,
                 "netledger_interface_cycle_total_bytes{{interface=\"{iface}\"}} {}",
                 entry.month.total_bytes
+            );
+        }
+
+        write_counter_header(
+            &mut out,
+            "netledger_interface_rx_bytes_total",
+            "Cumulative received bytes on the interface since tracking started.",
+        );
+        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
+            let _ = writeln!(
+                out,
+                "netledger_interface_rx_bytes_total{{interface=\"{iface}\"}} {}",
+                entry.all_time.map_or(0, |a| a.rx_bytes)
+            );
+        }
+
+        write_counter_header(
+            &mut out,
+            "netledger_interface_tx_bytes_total",
+            "Cumulative transmitted bytes on the interface since tracking started.",
+        );
+        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
+            let _ = writeln!(
+                out,
+                "netledger_interface_tx_bytes_total{{interface=\"{iface}\"}} {}",
+                entry.all_time.map_or(0, |a| a.tx_bytes)
+            );
+        }
+
+        write_counter_header(
+            &mut out,
+            "netledger_interface_bytes_total",
+            "Cumulative total received and transmitted bytes on the interface since tracking started.",
+        );
+        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
+            let _ = writeln!(
+                out,
+                "netledger_interface_bytes_total{{interface=\"{iface}\"}} {}",
+                entry.all_time.map_or(0, |a| a.total_bytes)
             );
         }
     }
@@ -591,7 +638,16 @@ mod tests {
                 let (name, kind) = rest
                     .split_once(' ')
                     .unwrap_or_else(|| panic!("invalid TYPE line {line_no}: {line}"));
-                assert_eq!(kind, "gauge", "unexpected TYPE '{kind}' at line {line_no}");
+                assert!(
+                    matches!(kind, "gauge" | "counter"),
+                    "unexpected TYPE '{kind}' at line {line_no}"
+                );
+                if kind == "counter" {
+                    assert!(
+                        name.ends_with("_total"),
+                        "counter metric '{name}' must end with '_total' at line {line_no}"
+                    );
+                }
                 assert!(
                     seen_type.insert(name),
                     "duplicate TYPE for metric '{name}' at line {line_no}"
@@ -1245,6 +1301,243 @@ mod tests {
                 "netledger_service_unattributed_today_tx_bytes{interface=\"eth0\"} 400\n"
             )
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_all_time_byte_counters_with_zero_backfill_on_empty_ledger() {
+        let dir = temp_dir("prom-all-time-empty");
+        let cfg = test_config(&dir, "UTC");
+        let store = LedgerStore::new(&dir);
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+
+        let all_text = build_all_status(&cfg, now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&all_text);
+        assert!(all_text.contains("# TYPE netledger_interface_rx_bytes_total counter\n"));
+        assert!(all_text.contains("# TYPE netledger_interface_tx_bytes_total counter\n"));
+        assert!(all_text.contains("# TYPE netledger_interface_bytes_total counter\n"));
+        for iface in ["eth0", "wg0"] {
+            assert!(all_text.contains(&format!(
+                "netledger_interface_rx_bytes_total{{interface=\"{iface}\"}} 0\n"
+            )));
+            assert!(all_text.contains(&format!(
+                "netledger_interface_tx_bytes_total{{interface=\"{iface}\"}} 0\n"
+            )));
+            assert!(all_text.contains(&format!(
+                "netledger_interface_bytes_total{{interface=\"{iface}\"}} 0\n"
+            )));
+        }
+
+        let single_text = build_status(&cfg, Some("eth0"), now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&single_text);
+        assert!(single_text.contains("netledger_interface_rx_bytes_total{interface=\"eth0\"} 0\n"));
+        assert!(single_text.contains("netledger_interface_tx_bytes_total{interface=\"eth0\"} 0\n"));
+        assert!(single_text.contains("netledger_interface_bytes_total{interface=\"eth0\"} 0\n"));
+        assert!(!single_text.contains("interface=\"wg0\""));
+
+        let merged_text = build_status(&cfg, Some("eth0+wg0"), now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&merged_text);
+        assert!(
+            merged_text.contains("netledger_interface_rx_bytes_total{interface=\"eth0+wg0\"} 0\n")
+        );
+        assert!(
+            merged_text.contains("netledger_interface_tx_bytes_total{interface=\"eth0+wg0\"} 0\n")
+        );
+        assert!(
+            merged_text.contains("netledger_interface_bytes_total{interface=\"eth0+wg0\"} 0\n")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_monotonic_all_time_byte_counters_across_day_and_cycle_rollover() {
+        let dir = temp_dir("prom-all-time-rollover");
+        let cfg = test_config(&dir, "UTC");
+        let store = LedgerStore::new(&dir);
+
+        // Previous year/month and previous day archived traffic.
+        let mut prev_year_day = DayBucket::new(Date::constant(2025, 11, 20));
+        prev_year_day.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(10_000, 20_000),
+        );
+        prev_year_day.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(1_000, 2_000),
+        );
+
+        let mut prev_month_day = DayBucket::new(Date::constant(2026, 11, 30));
+        prev_month_day.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(3_000, 4_000),
+        );
+
+        let mut archives = BTreeMap::new();
+        archives.insert(Date::constant(2025, 11, 20), prev_year_day);
+        archives.insert(Date::constant(2026, 11, 30), prev_month_day);
+
+        // Cycle reset on 2026-12-01 with no new traffic yet: today and cycle gauges are 0,
+        // while all-time counters preserve cumulative history.
+        let mut reset_state = CurrentState::empty();
+        reset_state.seq = 2;
+        reset_state.updated_at = Some("2026-12-01T00:05:00Z".to_string());
+        reset_state.active_day = Some(DayBucket::new(Date::constant(2026, 12, 1)));
+
+        let lock = store.lock_exclusive().unwrap();
+        store.commit(&lock, &archives, &reset_state).unwrap();
+        drop(lock);
+
+        let reset_now: Timestamp = "2026-12-01T00:05:00Z".parse().unwrap();
+        let reset_text = build_all_status(&cfg, reset_now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&reset_text);
+        assert!(
+            reset_text.contains("netledger_interface_today_total_bytes{interface=\"eth0\"} 0\n")
+        );
+        assert!(
+            reset_text.contains("netledger_interface_cycle_total_bytes{interface=\"eth0\"} 0\n")
+        );
+        assert!(
+            reset_text.contains("netledger_interface_rx_bytes_total{interface=\"eth0\"} 13000\n")
+        );
+        assert!(
+            reset_text.contains("netledger_interface_tx_bytes_total{interface=\"eth0\"} 24000\n")
+        );
+        assert!(reset_text.contains("netledger_interface_bytes_total{interface=\"eth0\"} 37000\n"));
+        assert!(
+            reset_text.contains("netledger_interface_rx_bytes_total{interface=\"wg0\"} 1000\n")
+        );
+        assert!(
+            reset_text.contains("netledger_interface_tx_bytes_total{interface=\"wg0\"} 2000\n")
+        );
+        assert!(reset_text.contains("netledger_interface_bytes_total{interface=\"wg0\"} 3000\n"));
+
+        // After another day rollover with new traffic on 2026-12-01 (archived) and 2026-12-02 (active).
+        let mut dec1 = DayBucket::new(Date::constant(2026, 12, 1));
+        dec1.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(500, 600),
+        );
+        let mut next_archives = BTreeMap::new();
+        next_archives.insert(Date::constant(2026, 12, 1), dec1);
+
+        let mut dec2 = DayBucket::new(Date::constant(2026, 12, 2));
+        dec2.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(700, 800),
+        );
+        dec2.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(250, 350),
+        );
+
+        let mut next_state = CurrentState::empty();
+        next_state.seq = 3;
+        next_state.updated_at = Some("2026-12-02T01:00:00Z".to_string());
+        next_state.active_day = Some(dec2);
+
+        let lock = store.lock_exclusive().unwrap();
+        store.commit(&lock, &next_archives, &next_state).unwrap();
+        drop(lock);
+
+        let next_now: Timestamp = "2026-12-02T01:00:00Z".parse().unwrap();
+
+        // Single interface view: eth0 all-time = (14200, 25400, 39600).
+        let single_text = build_status(&cfg, Some("eth0"), next_now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&single_text);
+        assert!(
+            single_text
+                .contains("netledger_interface_today_total_bytes{interface=\"eth0\"} 1500\n")
+        );
+        assert!(
+            single_text
+                .contains("netledger_interface_cycle_total_bytes{interface=\"eth0\"} 2600\n")
+        );
+        assert!(
+            single_text.contains("netledger_interface_rx_bytes_total{interface=\"eth0\"} 14200\n")
+        );
+        assert!(
+            single_text.contains("netledger_interface_tx_bytes_total{interface=\"eth0\"} 25400\n")
+        );
+        assert!(
+            single_text.contains("netledger_interface_bytes_total{interface=\"eth0\"} 39600\n")
+        );
+
+        // Merged interface view: eth0+wg0 all-time = (14200+1250, 25400+2350, 39600+3600).
+        let merged_text = build_status(&cfg, Some("eth0+wg0"), next_now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&merged_text);
+        assert!(
+            merged_text
+                .contains("netledger_interface_rx_bytes_total{interface=\"eth0+wg0\"} 15450\n")
+        );
+        assert!(
+            merged_text
+                .contains("netledger_interface_tx_bytes_total{interface=\"eth0+wg0\"} 27750\n")
+        );
+        assert!(
+            merged_text.contains("netledger_interface_bytes_total{interface=\"eth0+wg0\"} 43200\n")
+        );
+
+        // All interfaces view contains both eth0 and wg0.
+        let all_text = build_all_status(&cfg, next_now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&all_text);
+        assert!(all_text.contains("netledger_interface_bytes_total{interface=\"eth0\"} 39600\n"));
+        assert!(all_text.contains("netledger_interface_rx_bytes_total{interface=\"wg0\"} 1250\n"));
+        assert!(all_text.contains("netledger_interface_tx_bytes_total{interface=\"wg0\"} 2350\n"));
+        assert!(all_text.contains("netledger_interface_bytes_total{interface=\"wg0\"} 3600\n"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_all_time_byte_counters_when_interface_is_missing() {
+        let dir = temp_dir("prom-all-time-missing");
+        let cfg = test_config(&dir, "UTC");
+        let store = LedgerStore::new(&dir);
+
+        let mut prev_day = DayBucket::new(Date::constant(2026, 12, 3));
+        prev_day.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(4_096, 8_192),
+        );
+        let mut archives = BTreeMap::new();
+        archives.insert(Date::constant(2026, 12, 3), prev_day);
+
+        let mut state = CurrentState::empty();
+        state.seq = 2;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(DayBucket::new(Date::constant(2026, 12, 4)));
+        state.missing_interfaces.insert("wg0".to_string());
+
+        let lock = store.lock_exclusive().unwrap();
+        store.commit(&lock, &archives, &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let text = build_all_status(&cfg, now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&text);
+        assert!(text.contains("netledger_interface_missing{interface=\"wg0\"} 1\n"));
+        assert!(text.contains("netledger_interface_today_total_bytes{interface=\"wg0\"} 0\n"));
+        assert!(text.contains("netledger_interface_rx_bytes_total{interface=\"wg0\"} 4096\n"));
+        assert!(text.contains("netledger_interface_tx_bytes_total{interface=\"wg0\"} 8192\n"));
+        assert!(text.contains("netledger_interface_bytes_total{interface=\"wg0\"} 12288\n"));
 
         let _ = fs::remove_dir_all(&dir);
     }
