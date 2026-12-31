@@ -1,4 +1,5 @@
 # bash completion for netledger
+# shellcheck shell=bash
 
 _netledger_interfaces() {
   local path name
@@ -171,7 +172,7 @@ _netledger() {
     case "$word" in
       -c|--config|-i|--interface|--timezone|--data-dir|--days|--weeks|--months|--years|--begin|--end|--top|--interval|--duration|--output)
         seen_opts+="${word} "
-        if [[ "$word" == --* && $((i + 1)) -lt COMP_CWORD && "${COMP_WORDS[i + 1]}" == "=" ]]; then
+        if [[ "$word" == --* ]] && ((i + 1 < COMP_CWORD)) && [[ "${COMP_WORDS[i + 1]}" == "=" ]]; then
           ((i += 3))
         else
           ((i += 2))

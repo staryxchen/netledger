@@ -160,6 +160,10 @@ check_shellcheck() {
   if ((${#scripts[@]} == 0)); then
     die "no shell scripts found under scripts/"
   fi
+  if [[ ! -f "$repo_root/completions/netledger.bash" ]]; then
+    die "shellcheck did not include completions/netledger.bash"
+  fi
+  scripts+=("$repo_root/completions/netledger.bash")
   shellcheck -x "${scripts[@]}"
 }
 
