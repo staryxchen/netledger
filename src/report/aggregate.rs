@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::cgroup::{self, SignedTraffic};
 use crate::collect::{self, BpfHealth};
 use crate::config::Config;
-use crate::ledger::{AnomalyCounts, LedgerError, LedgerStore};
+use crate::ledger::{AnomalyCounts, CurrentState, LedgerError, LedgerStore};
 use crate::source::TrafficBytes;
 
 pub const REPORT_SCHEMA_VERSION: u32 = 1;
@@ -364,6 +364,8 @@ pub struct HistoryReport {
     pub schema_version: u32,
     pub interface: String,
     pub timezone: String,
+    pub updated_at: Option<String>,
+    pub missing: bool,
     pub granularity: HistoryGranularity,
     pub limit: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -389,6 +391,7 @@ pub struct HistoryReport {
 pub struct AllHistoryEntry {
     pub interface: String,
     pub primary: bool,
+    pub missing: bool,
     pub limit: u32,
     pub total: ByteCount,
     pub rows: Vec<HistoryRow>,
@@ -398,6 +401,7 @@ pub struct AllHistoryEntry {
 pub struct AllHistoryReport {
     pub schema_version: u32,
     pub timezone: String,
+    pub updated_at: Option<String>,
     pub granularity: HistoryGranularity,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_start: Option<String>,
@@ -731,7 +735,7 @@ fn build_status_from_snapshot(
                         None => ts,
                     });
                 }
-                if state.missing_interfaces.contains(*iface) || cursor.is_some_and(|c| c.missing) {
+                if is_interface_missing(state, iface) {
                     is_missing = true;
                 }
             }
@@ -1080,6 +1084,24 @@ fn build_history_rows(
     Ok((rows, total, report_limit))
 }
 
+fn is_interface_missing(state: &CurrentState, iface: &str) -> bool {
+    state.missing_interfaces.contains(iface)
+        || state
+            .cursors
+            .interfaces
+            .get(iface)
+            .is_some_and(|c| c.missing)
+}
+
+fn any_interface_missing(state: Option<&CurrentState>, ifaces: &[&str]) -> bool {
+    match state {
+        Some(state) => ifaces
+            .iter()
+            .any(|iface| is_interface_missing(state, iface)),
+        None => false,
+    }
+}
+
 pub fn build_history_with_query(
     config: &Config,
     requested_iface: Option<&str>,
@@ -1112,7 +1134,9 @@ pub fn build_history_with_query(
         loaded.has_range_or_top,
     )?;
 
-    let updated_at = loaded.snapshot.state.and_then(|s| s.updated_at);
+    let state = loaded.snapshot.state.as_ref();
+    let updated_at = state.and_then(|s| s.updated_at.clone());
+    let missing = any_interface_missing(state, &selection.interfaces);
     let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
 
     let collect_health = if by_service {
@@ -1125,6 +1149,8 @@ pub fn build_history_with_query(
         schema_version: REPORT_SCHEMA_VERSION,
         interface: selection.label,
         timezone: config.general.timezone.clone(),
+        updated_at,
+        missing,
         granularity: query.granularity,
         limit: report_limit,
         window_start: loaded.window_start,
@@ -1153,7 +1179,8 @@ pub fn build_all_history_with_query(
     }
 
     let loaded = load_history_snapshot(config, query, now_ts, store)?;
-    let updated_at = loaded.snapshot.state.and_then(|s| s.updated_at);
+    let state = loaded.snapshot.state.as_ref();
+    let updated_at = state.and_then(|s| s.updated_at.clone());
     let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
 
     let mut interfaces = Vec::with_capacity(config.interfaces.len());
@@ -1170,6 +1197,7 @@ pub fn build_all_history_with_query(
         interfaces.push(AllHistoryEntry {
             interface: iface.name.clone(),
             primary: iface.primary,
+            missing: any_interface_missing(state, &single),
             limit: report_limit,
             total,
             rows,
@@ -1179,6 +1207,7 @@ pub fn build_all_history_with_query(
     Ok(AllHistoryReport {
         schema_version: REPORT_SCHEMA_VERSION,
         timezone: config.general.timezone.clone(),
+        updated_at,
         granularity: query.granularity,
         window_start: loaded.window_start,
         window_end: loaded.window_end,
@@ -1791,7 +1820,7 @@ fn subtract_months_preserving_day(anchor: Date, months_back: u32) -> Result<Date
 mod tests {
     use super::super::test_config;
     use super::*;
-    use crate::ledger::{CurrentState, DayBucket, EntityCursor};
+    use crate::ledger::{DayBucket, EntityCursor};
     use crate::source::EntityKey;
     use crate::test_support::temp_dir;
     use std::fs;
@@ -1988,6 +2017,149 @@ mod tests {
         fs::remove_file(collect::health_path(&dir)).unwrap();
         assert!(health_surface(&dir, false).is_none());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_populates_updated_at_and_missing_across_single_merged_and_all_views() {
+        let empty_dir = temp_dir("history-health-empty");
+        let empty_cfg = test_config(&empty_dir, "UTC");
+        let empty_store = LedgerStore::new(&empty_dir);
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let default_query = HistoryQuery {
+            granularity: HistoryGranularity::Daily,
+            limit: DEFAULT_HISTORY_DAYS,
+            begin: None,
+            end: None,
+            top: None,
+            by_service: false,
+        };
+
+        let empty_single =
+            build_history_with_query(&empty_cfg, None, default_query, now, &empty_store).unwrap();
+        assert_eq!(empty_single.updated_at, None);
+        assert!(!empty_single.missing);
+        assert!(empty_single.rows.is_empty());
+
+        let empty_all =
+            build_all_history_with_query(&empty_cfg, default_query, now, &empty_store).unwrap();
+        assert_eq!(empty_all.updated_at, None);
+        assert_eq!(empty_all.interfaces.len(), 2);
+        assert!(empty_all.interfaces.iter().all(|entry| !entry.missing));
+
+        let dir = temp_dir("history-health-missing");
+        let cfg = test_config(&dir, "UTC");
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+        let today = Date::constant(2026, 12, 4);
+        let mut active = DayBucket::new(today);
+        active.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_024, 2_048),
+        );
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(active);
+        state.missing_interfaces.insert("wg0".to_string());
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let present_single =
+            build_history_with_query(&cfg, Some("eth0"), default_query, now, &store).unwrap();
+        assert_eq!(
+            present_single.updated_at.as_deref(),
+            Some("2026-12-04T12:00:00Z")
+        );
+        assert!(!present_single.missing);
+        assert_eq!(present_single.rows.len(), 1);
+
+        let empty_window = build_history_with_query(
+            &cfg,
+            Some("eth0"),
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: Some(Date::constant(2025, 1, 1)),
+                end: Some(Date::constant(2025, 1, 7)),
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(
+            empty_window.updated_at.as_deref(),
+            Some("2026-12-04T12:00:00Z")
+        );
+        assert!(!empty_window.missing);
+        assert!(empty_window.rows.is_empty());
+
+        let missing_no_rows =
+            build_history_with_query(&cfg, Some("wg0"), default_query, now, &store).unwrap();
+        assert_eq!(
+            missing_no_rows.updated_at.as_deref(),
+            Some("2026-12-04T12:00:00Z")
+        );
+        assert!(missing_no_rows.missing);
+        assert!(missing_no_rows.rows.is_empty());
+
+        let merged_missing =
+            build_history_with_query(&cfg, Some("eth0+wg0"), default_query, now, &store).unwrap();
+        assert_eq!(
+            merged_missing.updated_at.as_deref(),
+            Some("2026-12-04T12:00:00Z")
+        );
+        assert!(merged_missing.missing);
+        assert_eq!(merged_missing.rows.len(), 1);
+
+        let all_missing = build_all_history_with_query(&cfg, default_query, now, &store).unwrap();
+        assert_eq!(
+            all_missing.updated_at.as_deref(),
+            Some("2026-12-04T12:00:00Z")
+        );
+        assert!(!all_missing.interfaces[0].missing);
+        assert!(all_missing.interfaces[1].missing);
+
+        // Cursor-only missing flag (without missing_interfaces set) is also detected.
+        let lock = store.lock_exclusive().unwrap();
+        let mut cursor_state = state;
+        cursor_state.seq = 2;
+        cursor_state.missing_interfaces.clear();
+        cursor_state.active_day.as_mut().unwrap().add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(512, 256),
+        );
+        cursor_state.cursors.interfaces.insert(
+            "wg0".to_string(),
+            EntityCursor {
+                boot_id: "b".to_string(),
+                generation_id: 1,
+                boot_time_ns: 1,
+                wall_time: "2026-12-04T12:00:00Z".to_string(),
+                rx_bytes: 512,
+                tx_bytes: 256,
+                missing: true,
+            },
+        );
+        store
+            .commit(&lock, &BTreeMap::new(), &cursor_state)
+            .unwrap();
+        drop(lock);
+
+        let missing_with_rows =
+            build_history_with_query(&cfg, Some("wg0"), default_query, now, &store).unwrap();
+        assert!(missing_with_rows.missing);
+        assert_eq!(missing_with_rows.rows.len(), 1);
+
+        let all_cursor_missing =
+            build_all_history_with_query(&cfg, default_query, now, &store).unwrap();
+        assert!(!all_cursor_missing.interfaces[0].missing);
+        assert!(all_cursor_missing.interfaces[1].missing);
+        assert_eq!(all_cursor_missing.interfaces[1].rows.len(), 1);
+
+        let _ = fs::remove_dir_all(&empty_dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }

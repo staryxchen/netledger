@@ -366,6 +366,7 @@ mod tests {
 
         let mut state = CurrentState::empty();
         state.seq = 1;
+        state.updated_at = Some("2026-01-02T12:00:00Z".to_string());
         let mut active = DayBucket::new(d_jan);
         active.add_traffic(
             &EntityKey::Interface("eth0".to_string()),
@@ -1512,6 +1513,8 @@ mod tests {
             schema_version: REPORT_SCHEMA_VERSION,
             interface: "eth0".to_string(),
             timezone: "UTC".to_string(),
+            updated_at: Some("2026-12-04T12:00:00Z".to_string()),
+            missing: false,
             granularity: HistoryGranularity::Daily,
             limit: 7,
             window_start: Some("2026-11-28".to_string()),
@@ -2149,7 +2152,7 @@ mod tests {
         .unwrap_err();
         assert!(err_top0.to_string().contains("--top"));
 
-        // 8. Empty data directory with --top returns empty rows and "(no data)".
+        // 8. Empty data directory with --top returns empty rows and "(no samples yet)".
         let empty_dir = temp_dir("history-top-empty");
         let empty_cfg = test_config(&empty_dir, "UTC");
         let empty_store = LedgerStore::new(&empty_dir);
@@ -2169,14 +2172,19 @@ mod tests {
         )
         .unwrap();
         assert!(empty_top.rows.is_empty());
+        assert_eq!(empty_top.updated_at, None);
+        assert!(!empty_top.missing);
         assert_eq!(empty_top.window_start, None);
         assert_eq!(empty_top.window_end, None);
         assert_eq!(empty_top.total.total_bytes, 0);
         let empty_top_table = empty_top.render_table();
         assert!(empty_top_table.starts_with("eth0 daily (UTC, top 5)\n"));
-        assert!(empty_top_table.contains("(no data)"));
+        assert!(empty_top_table.contains("(no samples yet)"));
+        assert!(!empty_top_table.contains("(no data)"));
         let empty_top_json: serde_json::Value =
             serde_json::from_str(&empty_top.render_json()).unwrap();
+        assert!(empty_top_json["updated_at"].is_null());
+        assert_eq!(empty_top_json["missing"], false);
         assert!(empty_top_json.get("window_start").is_none());
         assert!(empty_top_json.get("window_end").is_none());
 
@@ -3923,7 +3931,7 @@ units = ["app.service"]
             serde_json::from_str(&all_yearly.render_json()).unwrap();
         assert_eq!(all_yearly_json["granularity"], "yearly");
 
-        // 6. Empty window renders "(no data)" without total row
+        // 6. Empty data directory renders "(no samples yet)" without total row
         let empty_dir = temp_dir("history-weekly-yearly-empty");
         let empty_cfg = test_config(&empty_dir, "UTC");
         let empty_store = LedgerStore::new(&empty_dir);
@@ -3938,7 +3946,9 @@ units = ["app.service"]
         )
         .unwrap();
         assert!(empty_weekly.rows.is_empty());
-        assert!(empty_weekly.render_table().contains("(no data)"));
+        assert_eq!(empty_weekly.updated_at, None);
+        assert!(!empty_weekly.missing);
+        assert!(empty_weekly.render_table().contains("(no samples yet)"));
         assert!(!empty_weekly.render_table().contains("\ntotal "));
         let empty_yearly = build_history(
             &empty_cfg,
@@ -3951,7 +3961,9 @@ units = ["app.service"]
         )
         .unwrap();
         assert!(empty_yearly.rows.is_empty());
-        assert!(empty_yearly.render_table().contains("(no data)"));
+        assert_eq!(empty_yearly.updated_at, None);
+        assert!(!empty_yearly.missing);
+        assert!(empty_yearly.render_table().contains("(no samples yet)"));
         assert!(!empty_yearly.render_table().contains("\ntotal "));
 
         // 7. Bounds validation and rejecting --begin/--end/--top on Weekly/Yearly
