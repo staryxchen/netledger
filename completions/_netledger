@@ -91,8 +91,8 @@ _netledger() {
             '(--days --months --years --begin --end --top)--weeks=[Show last N ISO weeks (1..=520)]:weeks:' \
             '(--days --weeks --years --begin --end --top)--months=[Show last N months (1..=120)]:months:' \
             '(--days --weeks --months --begin --end --top)--years=[Show last N years (1..=10)]:years:' \
-            '(--days --weeks --months --years)--begin=[Start date for history (YYYY-MM-DD)]:date:' \
-            '(--days --weeks --months --years)--end=[End date for history (YYYY-MM-DD)]:date:' \
+            '(--days --weeks --months --years)--begin=[Start date for daily history (YYYY-MM-DD)]:date:' \
+            '(--days --weeks --months --years)--end=[End date for daily history (YYYY-MM-DD)]:date:' \
             '(--days --weeks --months --years)--top=[Show top N days by total traffic (1..=3650)]:count:' \
             '(--all)--by-service[Show services and unattributed]' \
             '--json[Emit JSON output]' \
