@@ -53,11 +53,32 @@ impl TrafficBytes {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProcNetDevCounters {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+}
+
+impl ProcNetDevCounters {
+    pub fn new(rx_bytes: u64, tx_bytes: u64, rx_packets: u64, tx_packets: u64) -> Self {
+        Self {
+            rx_bytes,
+            tx_bytes,
+            rx_packets,
+            tx_packets,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawCounterSample {
     pub entity: EntityKey,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
     pub generation_id: u64,
 }
 
@@ -149,7 +170,7 @@ impl CounterSource for ProcNetDevSource {
 
 fn collect_consistent_samples(
     interfaces: &[String],
-    parsed: &BTreeMap<String, TrafficBytes>,
+    parsed: &BTreeMap<String, ProcNetDevCounters>,
     ifindex_before: &[Option<u64>],
     ifindex_after: &[Option<u64>],
 ) -> Vec<RawCounterSample> {
@@ -166,13 +187,15 @@ fn collect_consistent_samples(
         if before_id != after_id {
             continue;
         }
-        let Some(bytes) = parsed.get(iface) else {
+        let Some(counters) = parsed.get(iface) else {
             continue;
         };
         samples.push(RawCounterSample {
             entity: EntityKey::Interface(iface.clone()),
-            rx_bytes: bytes.rx_bytes,
-            tx_bytes: bytes.tx_bytes,
+            rx_bytes: counters.rx_bytes,
+            tx_bytes: counters.tx_bytes,
+            rx_packets: counters.rx_packets,
+            tx_packets: counters.tx_packets,
             generation_id: after_id,
         });
     }
@@ -201,7 +224,9 @@ fn read_optional_ifindex(path: &Path) -> Result<Option<u64>, SourceError> {
     Ok(Some(ifindex))
 }
 
-pub fn parse_proc_net_dev(content: &str) -> Result<BTreeMap<String, TrafficBytes>, SourceError> {
+pub fn parse_proc_net_dev(
+    content: &str,
+) -> Result<BTreeMap<String, ProcNetDevCounters>, SourceError> {
     let mut map = BTreeMap::new();
     for (idx, line) in content.lines().enumerate() {
         if idx < 2 {
@@ -238,13 +263,28 @@ pub fn parse_proc_net_dev(content: &str) -> Result<BTreeMap<String, TrafficBytes
                 fields[0]
             ))
         })?;
+        let rx_packets = fields[1].parse::<u64>().map_err(|err| {
+            SourceError::new(format!(
+                "invalid rx_packets '{}' for '{name}': {err}",
+                fields[1]
+            ))
+        })?;
         let tx_bytes = fields[8].parse::<u64>().map_err(|err| {
             SourceError::new(format!(
                 "invalid tx_bytes '{}' for '{name}': {err}",
                 fields[8]
             ))
         })?;
-        map.insert(name.to_string(), TrafficBytes::new(rx_bytes, tx_bytes));
+        let tx_packets = fields[9].parse::<u64>().map_err(|err| {
+            SourceError::new(format!(
+                "invalid tx_packets '{}' for '{name}': {err}",
+                fields[9]
+            ))
+        })?;
+        map.insert(
+            name.to_string(),
+            ProcNetDevCounters::new(rx_bytes, tx_bytes, rx_packets, tx_packets),
+        );
     }
     Ok(map)
 }
@@ -267,9 +307,17 @@ Inter-|   Receive                                                |  Transmit
         let parsed = parse_proc_net_dev(SAMPLE_PROC_NET_DEV).unwrap();
         assert_eq!(
             parsed.get("eth0"),
-            Some(&TrafficBytes::new(9_876_543_210, 1_234_567_890))
+            Some(&ProcNetDevCounters::new(
+                9_876_543_210,
+                1_234_567_890,
+                50_000,
+                40_000
+            ))
         );
-        assert_eq!(parsed.get("wg0"), Some(&TrafficBytes::new(4096, 8192)));
+        assert_eq!(
+            parsed.get("wg0"),
+            Some(&ProcNetDevCounters::new(4096, 8192, 10, 20))
+        );
     }
 
     #[test]
@@ -280,6 +328,12 @@ Inter-|   Receive                                                |  Transmit
         );
         assert!(parse_proc_net_dev("h1\nh2\neth0: 1 2 3\n").is_err());
         assert!(parse_proc_net_dev("h1\nh2\neth0: abc 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n").is_err());
+        let rx_pkt_err =
+            parse_proc_net_dev("h1\nh2\neth0: 0 bad 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n").unwrap_err();
+        assert!(rx_pkt_err.message.contains("invalid rx_packets"));
+        let tx_pkt_err =
+            parse_proc_net_dev("h1\nh2\neth0: 0 0 0 0 0 0 0 0 0 -1 0 0 0 0 0 0\n").unwrap_err();
+        assert!(tx_pkt_err.message.contains("invalid tx_packets"));
     }
 
     #[test]
@@ -305,6 +359,8 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(samples[0].entity, EntityKey::Interface("eth0".to_string()));
         assert_eq!(samples[0].rx_bytes, 9_876_543_210);
         assert_eq!(samples[0].tx_bytes, 1_234_567_890);
+        assert_eq!(samples[0].rx_packets, 50_000);
+        assert_eq!(samples[0].tx_packets, 40_000);
         assert_eq!(samples[0].generation_id, 2);
     }
 
@@ -316,6 +372,8 @@ Inter-|   Receive                                                |  Transmit
             collect_consistent_samples(&ifaces, &parsed, &[Some(2), Some(5)], &[Some(7), Some(5)]);
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].entity, EntityKey::Interface("wg0".to_string()));
+        assert_eq!(samples[0].rx_packets, 10);
+        assert_eq!(samples[0].tx_packets, 20);
         assert_eq!(samples[0].generation_id, 5);
     }
 

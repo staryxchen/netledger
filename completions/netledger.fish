@@ -16,7 +16,7 @@ function __netledger_subcommand
   while test $i -le $count
     set -l tok $tokens[$i]
     switch $tok
-      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --output
+      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --mode --output
         set i (math $i + 2)
       case '-*'
         set i (math $i + 1)
@@ -45,7 +45,7 @@ function __netledger_has_opt
     set -l tok $tokens[$i]
     set -l matched ""
     switch $tok
-      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --output
+      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --mode --output
         # Ignore a trailing value-taking option whose argument is currently being completed
         # so its own -x/-a rule stays active for space-separated value completion.
         if test $i -lt $count
@@ -78,7 +78,7 @@ function __netledger_help_needs_topic
   while test $i -le $count
     set -l tok $tokens[$i]
     switch $tok
-      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --output
+      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --mode --output
         set i (math $i + 2)
       case '-*'
         set i (math $i + 1)
@@ -176,6 +176,7 @@ complete -c netledger -n '__netledger_using_command live' -s c -l config -r -F -
 complete -c netledger -n '__netledger_using_command live' -s i -l interface -x -a '(__netledger_interfaces)' -d 'Target interface or iface1+iface2 merge'
 complete -c netledger -n '__netledger_using_command live' -l interval -x -d 'Polling interval in seconds (1..=60)'
 complete -c netledger -n '__netledger_using_command live' -l duration -x -d 'Stop live monitoring after N seconds (1..=86400)'
+complete -c netledger -n '__netledger_using_command live' -l mode -x -a 'rate transfer' -d 'Display mode (rate or transfer)'
 complete -c netledger -n '__netledger_using_command live; and not __netledger_has_opt --stream --json' -l stream -d 'Emit timestamped line-by-line text'
 complete -c netledger -n '__netledger_using_command live; and not __netledger_has_opt --json --stream' -l json -d 'Emit newline-delimited JSON output'
 complete -c netledger -n '__netledger_using_command live' -s h -l help -d 'Print help message'

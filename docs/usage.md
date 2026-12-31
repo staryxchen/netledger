@@ -215,11 +215,12 @@ netledger history --days 30 --by-service --json
 
 ### 2.6 `live`
 
-实时查看网卡吞吐速率，风格接近 `vnstat -l` / `vnstat -tr`。
+实时查看网卡吞吐速率、包速率（`p/s`）与会话累计传输量，风格接近 `vnstat -l` / `vnstat -tr`。
 
 ```sh
 netledger live
 netledger live -i eth0
+netledger live -i eth0 --mode transfer
 netledger live -i eth0+wg0 --interval 2 --duration 6
 netledger live --duration 300 --stream > live.log
 netledger live --duration 3 --json
@@ -230,12 +231,13 @@ netledger live --duration 3 --json
 - `-i, --interface <NAME>` 指定监控网卡，支持用 `+` 合并多块网卡（例如 `-i eth0+wg0`）。未指定时加载 `config.toml` 并使用主网卡；显式指定 `-i` 时允许脱离 `config.toml` 即席运行，也不要求网卡预先写入配置（未显式传入 `-c` 且默认配置存在时可选读取其时区，否则回退到系统时区或 UTC）。
 - `--interval <SECS>` 采样间隔秒数，默认 `1`，范围 `1..=60`。
 - `--duration <SECS>` 可选固定测量窗口秒数；到达后自动打印会话汇总并退出。
+- `--mode <MODE>` 文本输出显示模式：`rate`（默认）在每行同时展示字节速率与包速率（`p/s`）；`transfer` 在每行同时展示字节速率与本次会话累计传输量（IEC 1024 单位）。非法值返回退出码 `2`。
 - `--stream` 强制按行输出带本地时间戳的纯文本，关闭交互式 TTY 的单行原地刷新（不能与 `--json` 同时使用，退出码 `2`）。
-- `--json` 输出换行分隔 JSON（NDJSON），每个采样周期输出一条 `type = "sample"` 记录，退出时输出一条 `type = "summary"` 汇总记录，`schema_version` 为 `1`（若合并监控期间出现过局部采样，汇总记录会附带可选字段 `partial_samples`）。
+- `--json` 输出换行分隔 JSON（NDJSON），每个采样周期输出一条 `type = "sample"` 记录（包含字节与包增量/速率及本次会话累计字节/包数），退出时输出一条 `type = "summary"` 汇总记录（包含字节与包速率极值/均值及总计），`schema_version` 为 `1`（若合并监控期间出现过局部采样，汇总记录会附带可选字段 `partial_samples`）。
 
 在交互式终端（TTY 且 `TERM` 已设置、非空且不为 `dumb`）下，文本模式先打印标题行，随后在单行内原地刷新最新速率或状态，退出时换行并保留会话汇总；每个采样周期都会按最新终端列宽动态裁剪过长的局部告警或多网卡状态提示，在终端缩放后继续避免折行残影，如需查看完整状态说明可使用 `--stream` 或 `--json`。重定向到管道/文件、指定 `--stream`，或在 `TERM=dumb`、空 `TERM` / 未设置 `TERM` 的终端中运行时，自动回退为不输出 ANSI 控制符的流式文本，每条样本与状态行首均附带时间戳（`YYYY-MM-DD HH:MM:SS`）。
 
-交互模式下收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 会平稳退出，并输出本次会话 RX、TX 与总流量的最小值、平均值、最大值和累计字节；若在采集到首个有效样本前退出，文本汇总会明确提示未采集到有效样本，而不输出全 `0 B/s` 表格。单位固定为 IEC 1024（`B/s`、`KiB/s`、`MiB/s`、`GiB/s`、`TiB/s`）。如果启动时或监控期间目标网卡缺失、`ifindex` 变化或计数器重置，`live` 会立即显示等待或重置状态并重建基线，避免静默等待或报告虚假尖峰；使用 `+` 合并多块网卡时，若启动阶段或采样期间有部分成员缺失或重置，文本模式同样会在启动等待提示、对应样本行尾部（`[partial: ...]`）以及会话汇总中明确标出局部状态。
+交互模式下收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 会平稳退出，并输出本次会话 RX、TX 与总流量的字节速率（最小值、平均值、最大值）、累计字节以及包速率（`min`/`avg`/`max` `p/s`）与累计包数；若在采集到首个有效样本前退出，文本汇总会明确提示未采集到有效样本，而不输出全 `0 B/s` 表格。字节单位固定为 IEC 1024（`B`、`KiB`、`MiB`、`GiB`、`TiB` 及对应的 `/s`）。如果启动时或监控期间目标网卡缺失、`ifindex` 变化或字节/包任一计数器重置，`live` 会立即显示等待或重置状态并重建基线，避免静默等待或报告虚假尖峰；使用 `+` 合并多块网卡时，若启动阶段或采样期间有部分成员缺失或重置，文本模式同样会在启动等待提示、对应样本行尾部（`[partial: ...]`）以及会话汇总中明确标出局部状态。
 
 ### 2.7 `alert`
 

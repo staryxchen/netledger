@@ -389,6 +389,15 @@ Stop live monitoring after
 .I SECS
 seconds (1..=86400) and print a session summary.
 .TP
+.BI \-\-mode " MODE"
+Display mode for text output:
+.B rate
+(default, shows byte rates and packet rates in
+.BR p/s )
+or
+.B transfer
+(shows byte rates and cumulative session byte totals).
+.TP
 .B \-\-stream
 Emit timestamped line-by-line text instead of TTY in-place refresh.
 Cannot be combined with

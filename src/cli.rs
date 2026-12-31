@@ -11,8 +11,8 @@ use crate::config::{Config, ConfigError, DEFAULT_CONFIG_PATH};
 use crate::init::{InitOptions, missing_config_hint, run_init};
 use crate::ledger::{LedgerStore, atomic_write_bytes};
 use crate::live::{
-    DEFAULT_LIVE_INTERVAL_SECS, LinuxLiveSleeper, LiveOptions, LiveSleeper, MAX_LIVE_DURATION_SECS,
-    MAX_LIVE_INTERVAL_SECS, parse_live_interfaces, run_live_with_tty_width,
+    DEFAULT_LIVE_INTERVAL_SECS, LinuxLiveSleeper, LiveMode, LiveOptions, LiveSleeper,
+    MAX_LIVE_DURATION_SECS, MAX_LIVE_INTERVAL_SECS, parse_live_interfaces, run_live_with_tty_width,
 };
 use crate::report::{
     AlertMode, AllHistoryReport, AllStatusReport, DEFAULT_HISTORY_DAYS, HistoryGranularity,
@@ -198,6 +198,7 @@ pub enum Command {
         interface: Option<String>,
         interval_secs: u32,
         duration_secs: Option<u32>,
+        mode: LiveMode,
         stream: bool,
         json: bool,
     },
@@ -344,6 +345,7 @@ pub fn subcommand_usage_text(subcommand: &str) -> Option<&'static str> {
              \x20   -i, --interface <NAME>   Target interface or iface1+iface2 merge (works without config.toml)\n\
              \x20   --interval <SECS>        Polling interval in seconds (1..=60, default: 1)\n\
              \x20   --duration <SECS>        Stop live monitoring after N seconds (1..=86400)\n\
+             \x20   --mode <MODE>            Display mode: rate (bytes/s + p/s, default) or transfer (bytes/s + session total)\n\
              \x20   --stream                 Emit timestamped line-by-line text instead of TTY in-place refresh\n\
              \x20   --json                   Emit newline-delimited JSON (NDJSON) output (cannot be combined with --stream)\n\
              \x20   -h, --help               Print this help message\n\
@@ -423,6 +425,7 @@ const OPT_FAIL_ON_UNHEALTHY: u32 = 1 << 21;
 const OPT_OUTPUT: u32 = 1 << 22;
 const OPT_WEEKS: u32 = 1 << 23;
 const OPT_YEARS: u32 = 1 << 24;
+const OPT_MODE: u32 = 1 << 25;
 
 const ALLOWED_NONE: u32 = 0;
 const ALLOWED_INIT: u32 =
@@ -446,7 +449,7 @@ const ALLOWED_HISTORY: u32 = OPT_CONFIG
     | OPT_BY_SERVICE
     | OPT_JSON;
 const ALLOWED_LIVE: u32 =
-    OPT_CONFIG | OPT_INTERFACE | OPT_INTERVAL | OPT_DURATION | OPT_STREAM | OPT_JSON;
+    OPT_CONFIG | OPT_INTERFACE | OPT_INTERVAL | OPT_DURATION | OPT_MODE | OPT_STREAM | OPT_JSON;
 const ALLOWED_METRICS: u32 = OPT_CONFIG | OPT_INTERFACE | OPT_OUTPUT;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,6 +506,7 @@ where
     let mut top: Option<u32> = None;
     let mut interval: Option<u32> = None;
     let mut duration: Option<u32> = None;
+    let mut mode: Option<LiveMode> = None;
     let mut compact = false;
     let mut quiet = false;
     let mut stream = false;
@@ -681,6 +685,14 @@ where
                         .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
                 );
                 seen_opts.push((OPT_DURATION, flag));
+            }
+            ("--mode", inline) => {
+                let val = take_opt_value(&items, &mut i, flag, inline)
+                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                mode = Some(
+                    parse_live_mode(val).map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
+                );
+                seen_opts.push((OPT_MODE, flag));
             }
             ("--compact", None) => {
                 compact = true;
@@ -937,6 +949,7 @@ where
                 interface,
                 interval_secs: interval.unwrap_or(DEFAULT_LIVE_INTERVAL_SECS),
                 duration_secs: duration,
+                mode: mode.unwrap_or_default(),
                 stream,
                 json,
             }
@@ -1039,6 +1052,16 @@ fn parse_date(raw: &str, flag: &str) -> Result<Date, String> {
     }
     raw.parse::<Date>()
         .map_err(|_| format!("invalid value '{raw}' for '{flag}' (expected YYYY-MM-DD)"))
+}
+
+fn parse_live_mode(raw: &str) -> Result<LiveMode, String> {
+    match raw {
+        "rate" => Ok(LiveMode::Rate),
+        "transfer" => Ok(LiveMode::Transfer),
+        _ => Err(format!(
+            "invalid value '{raw}' for '--mode' (expected 'rate' or 'transfer')"
+        )),
+    }
 }
 
 trait StatusOutput {
@@ -1557,6 +1580,7 @@ where
             interface,
             interval_secs,
             duration_secs,
+            mode,
             stream,
             json,
         } => {
@@ -1620,6 +1644,7 @@ where
                 interfaces,
                 interval_secs,
                 duration_secs,
+                mode,
                 json,
                 interactive_tty,
                 tty_width: None,
@@ -1897,6 +1922,8 @@ mod tests {
             entity: EntityKey::Interface(name.to_string()),
             rx_bytes: rx,
             tx_bytes: tx,
+            rx_packets: 0,
+            tx_packets: 0,
             generation_id: 2,
         }
     }
@@ -2474,6 +2501,7 @@ mod tests {
                 interface: None,
                 interval_secs: DEFAULT_LIVE_INTERVAL_SECS,
                 duration_secs: None,
+                mode: LiveMode::Rate,
                 stream: false,
                 json: false,
             }
@@ -2496,6 +2524,7 @@ mod tests {
                 interface: Some("wg0".to_string()),
                 interval_secs: 2,
                 duration_secs: Some(6),
+                mode: LiveMode::Rate,
                 stream: false,
                 json: true,
             }
@@ -2507,6 +2536,7 @@ mod tests {
                 interface: Some("eth0+wg0".to_string()),
                 interval_secs: DEFAULT_LIVE_INTERVAL_SECS,
                 duration_secs: None,
+                mode: LiveMode::Rate,
                 stream: true,
                 json: false,
             }
@@ -2871,12 +2901,16 @@ mod tests {
                     entity: EntityKey::Service("app.service".to_string()),
                     rx_bytes: 100,
                     tx_bytes: 200,
+                    rx_packets: 0,
+                    tx_packets: 0,
                     generation_id: 10,
                 },
                 RawCounterSample {
                     entity: EntityKey::Service("edge-proxy.service".to_string()),
                     rx_bytes: 5,
                     tx_bytes: 6,
+                    rx_packets: 0,
+                    tx_packets: 0,
                     generation_id: 12,
                 },
             ],
@@ -5438,6 +5472,7 @@ mod tests {
             (OPT_TOP, None, "--top", true),
             (OPT_INTERVAL, None, "--interval", true),
             (OPT_DURATION, None, "--duration", true),
+            (OPT_MODE, None, "--mode", true),
             (OPT_COMPACT, None, "--compact", false),
             (OPT_BY_SERVICE, None, "--by-service", false),
             (OPT_QUIET, None, "--quiet", false),
@@ -6461,5 +6496,128 @@ warn_percent = 80
         assert_eq!(json["rows"][2]["period"], "2026");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_mode_parsing_and_execution() {
+        assert_eq!(
+            parse_args(["live", "-i", "eth0"]).unwrap(),
+            Command::Live {
+                config_path: None,
+                interface: Some("eth0".to_string()),
+                interval_secs: DEFAULT_LIVE_INTERVAL_SECS,
+                duration_secs: None,
+                mode: LiveMode::Rate,
+                stream: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["live", "-i", "eth0", "--mode", "transfer"]).unwrap(),
+            Command::Live {
+                config_path: None,
+                interface: Some("eth0".to_string()),
+                interval_secs: DEFAULT_LIVE_INTERVAL_SECS,
+                duration_secs: None,
+                mode: LiveMode::Transfer,
+                stream: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["live", "-i", "eth0", "--mode=rate"]).unwrap(),
+            Command::Live {
+                config_path: None,
+                interface: Some("eth0".to_string()),
+                interval_secs: DEFAULT_LIVE_INTERVAL_SECS,
+                duration_secs: None,
+                mode: LiveMode::Rate,
+                stream: false,
+                json: false,
+            }
+        );
+        assert_eq!(
+            parse_args(["live", "-i", "eth0", "--mode=transfer", "--json"]).unwrap(),
+            Command::Live {
+                config_path: None,
+                interface: Some("eth0".to_string()),
+                interval_secs: DEFAULT_LIVE_INTERVAL_SECS,
+                duration_secs: None,
+                mode: LiveMode::Transfer,
+                stream: false,
+                json: true,
+            }
+        );
+
+        // Invalid --mode value exits with code 2.
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, vec![]);
+        for bad_args in [
+            vec!["live", "-i", "eth0", "--mode", "bytes"],
+            vec!["live", "-i", "eth0", "--mode=0"],
+            vec!["live", "-i", "eth0", "--mode"],
+            vec!["status", "--mode", "rate"],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(bad_args.iter().copied(), &rt, &mut out, &mut err);
+            assert_eq!(
+                code,
+                2,
+                "expected exit 2 for {bad_args:?}, stderr: {}",
+                String::from_utf8_lossy(&err)
+            );
+            assert!(out.is_empty());
+        }
+
+        // End-to-end live --mode transfer emits session cumulative bytes.
+        let rt_live = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            100,
+            vec![RawCounterSample {
+                entity: EntityKey::Interface("eth0".to_string()),
+                rx_bytes: 1_000,
+                tx_bytes: 2_000,
+                rx_packets: 10,
+                tx_packets: 20,
+                generation_id: 2,
+            }],
+        );
+        rt_live.push_live_step(
+            "2026-12-04T04:00:01Z",
+            101,
+            vec![RawCounterSample {
+                entity: EntityKey::Interface("eth0".to_string()),
+                rx_bytes: 2_024,
+                tx_bytes: 4_048,
+                rx_packets: 25,
+                tx_packets: 50,
+                generation_id: 2,
+            }],
+            false,
+        );
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            [
+                "live",
+                "-i",
+                "eth0",
+                "--duration",
+                "1",
+                "--mode",
+                "transfer",
+                "--stream",
+            ],
+            &rt_live,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        let stdout = String::from_utf8(out).unwrap();
+        assert!(stdout.contains("1.00 KiB/s (  1.00 KiB)"), "{stdout}");
+        assert!(stdout.contains("2.00 KiB/s (  2.00 KiB)"), "{stdout}");
+        assert!(stdout.contains("pkt avg:"), "{stdout}");
+        assert!(stdout.contains("15 p/s"), "{stdout}");
+        assert!(stdout.contains("30 p/s"), "{stdout}");
     }
 }
