@@ -283,7 +283,7 @@ netledger metrics --output /var/lib/node_exporter/textfile_collector/netledger.p
 所有指标族均带 `# HELP` 与 `# TYPE` 声明，样本行不附带时间戳以兼容 `node_exporter` textfile collector，且仅使用低基数标签（已配置网卡名、已配置 `services.units` 与固定枚举状态）：
 
 - 账本新鲜度：`netledger_ledger_updated_timestamp_seconds`、`netledger_ledger_stale`、`netledger_ledger_stale_age_seconds`。
-- 网卡状态与流量（原始字节）：`netledger_interface_missing`、`netledger_interface_today_{rx,tx,total}_bytes`、`netledger_interface_cycle_{rx,tx,total}_bytes`。
+- 网卡状态与流量（原始字节）：`netledger_interface_missing`（`gauge`）；按自然日或账单周期重置的 `netledger_interface_today_{rx,tx,total}_bytes`、`netledger_interface_cycle_{rx,tx,total}_bytes`（`gauge`）；以及建账以来的单调累计计数器 `netledger_interface_rx_bytes_total`、`netledger_interface_tx_bytes_total`、`netledger_interface_bytes_total`（`counter`，可直接用于 PromQL `rate()` 与 `increase()`，尚无历史样本时输出 `0`）。
 - 可选配额（配置 `[billing] monthly_quota_gib` 时输出）：`netledger_quota_limit_bytes`、`netledger_quota_used_bytes`、`netledger_quota_used_ratio`、`netledger_quota_status{interface="...",status="ok|warning|exceeded"}`。
 - 可选服务归属（启用 `[services] enabled = true` 且包含主网卡时输出）：`netledger_collect_bpf_status{status="ok|degraded|off|unreadable|unknown"}`，仅针对已配置 `services.units` 的 `netledger_service_{today,cycle}_{rx,tx}_bytes`，以及按方向保留负值的 `netledger_service_unattributed_{today,cycle}_{rx,tx}_bytes`。当存在有效采样且 eBPF 健康状态为 `ok` 时，即使当日或当期服务流量为 0（例如日切或周期重置后），仍为已配置 `services.units` 导出 `0` 并按主网卡流量补齐对应 `netledger_service_unattributed_*`；尚无采样或 eBPF 状态非 `ok` 时不伪造零值服务序列（已有历史服务字节仍照常导出），`services.units` 为空时不输出无样本的服务指标族。
 
