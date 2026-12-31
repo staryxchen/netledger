@@ -197,6 +197,16 @@ pub fn run_init(opts: &InitOptions, probe: &dyn EnvProbe) -> Result<InitOutcome,
     })
 }
 
+fn format_write_config_error(base: String, err: &io::Error) -> String {
+    if err.kind() == io::ErrorKind::PermissionDenied {
+        format!(
+            "{base} (hint: re-run with 'sudo', pass '-c <PATH>' to write to a user-writable path, or omit '--write' to preview to stdout)"
+        )
+    } else {
+        base
+    }
+}
+
 fn atomic_write_config(target: &Path, payload: &[u8]) -> Result<(), String> {
     if target.file_name().and_then(|n| n.to_str()).is_none() {
         return Err(format!("invalid config path '{}'", target.display()));
@@ -209,15 +219,22 @@ fn atomic_write_config(target: &Path, payload: &[u8]) -> Result<(), String> {
 
     if !parent.exists() {
         create_dir_all_with_mode(parent, CONFIG_DIR_MODE).map_err(|err| {
-            format!(
-                "failed to create parent directory '{}': {err}",
-                parent.display()
+            format_write_config_error(
+                format!(
+                    "failed to create parent directory '{}': {err}",
+                    parent.display()
+                ),
+                &err,
             )
         })?;
     }
 
-    crate::ledger::atomic_write_bytes(target, payload, Some(CONFIG_FILE_MODE))
-        .map_err(|err| format!("failed to write config '{}': {err}", target.display()))
+    crate::ledger::atomic_write_bytes(target, payload, Some(CONFIG_FILE_MODE)).map_err(|err| {
+        format_write_config_error(
+            format!("failed to write config '{}': {err}", target.display()),
+            &err,
+        )
+    })
 }
 
 fn create_dir_all_with_mode(dir: &Path, mode: u32) -> io::Result<()> {
@@ -669,5 +686,81 @@ mod tests {
 
         let parsed = Config::from_toml_str(&outcome.toml).unwrap();
         assert_eq!(parsed.general.data_dir, PathBuf::from(special_dir));
+    }
+
+    #[test]
+    fn permission_denied_write_errors_include_recovery_hints() {
+        let perm_err = io::Error::from(io::ErrorKind::PermissionDenied);
+        let decorated = format_write_config_error(
+            format!("failed to write config '/etc/netledger/config.toml': {perm_err}"),
+            &perm_err,
+        );
+        assert!(decorated.contains("failed to write config"), "{decorated}");
+        assert!(decorated.contains("sudo"), "{decorated}");
+        assert!(decorated.contains("-c <PATH>"), "{decorated}");
+        assert!(decorated.contains("--write"), "{decorated}");
+        assert!(decorated.contains("stdout"), "{decorated}");
+
+        let other_err = io::Error::other("disk full");
+        let plain = format_write_config_error(
+            format!("failed to write config '/etc/netledger/config.toml': {other_err}"),
+            &other_err,
+        );
+        assert!(plain.contains("disk full"), "{plain}");
+        assert!(!plain.contains("sudo"), "{plain}");
+        assert!(!plain.contains("hint:"), "{plain}");
+
+        // Real filesystem read-only directory checks (skipped only when running as root).
+        if crate::check::LinuxEnvProbe.effective_uid() != Some(0) {
+            let dir = temp_dir("init-perm-denied");
+            fs::create_dir_all(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let probe = StaticProbe {
+                iface: Some("ens3".to_string()),
+                tz: Some("UTC".to_string()),
+                existing_iface: Some("ens3".to_string()),
+                available_ifaces: vec!["ens3".to_string()],
+            };
+
+            // 1. Parent directory does not exist inside read-only ancestor.
+            let nested_opts = InitOptions {
+                config_path: dir.join("nested").join("config.toml"),
+                write: true,
+                force: false,
+                interface: None,
+                timezone: None,
+                data_dir: None,
+            };
+            let nested_err = run_init(&nested_opts, &probe).unwrap_err();
+            assert!(
+                nested_err.contains("failed to create parent directory"),
+                "{nested_err}"
+            );
+            assert!(nested_err.contains("sudo"), "{nested_err}");
+            assert!(nested_err.contains("-c <PATH>"), "{nested_err}");
+            assert!(nested_err.contains("--write"), "{nested_err}");
+
+            // 2. Parent directory exists but is read-only.
+            let direct_opts = InitOptions {
+                config_path: dir.join("config.toml"),
+                write: true,
+                force: false,
+                interface: None,
+                timezone: None,
+                data_dir: None,
+            };
+            let direct_err = run_init(&direct_opts, &probe).unwrap_err();
+            assert!(
+                direct_err.contains("failed to write config"),
+                "{direct_err}"
+            );
+            assert!(direct_err.contains("sudo"), "{direct_err}");
+            assert!(direct_err.contains("-c <PATH>"), "{direct_err}");
+            assert!(direct_err.contains("--write"), "{direct_err}");
+
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

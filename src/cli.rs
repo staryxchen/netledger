@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
-use crate::check::{DataDirStatus, EnvProbe, LinuxEnvProbe, run_check};
+use crate::check::{
+    DataDirStatus, EnvProbe, LinuxEnvProbe, format_check_config_cmd, format_install_data_dir_cmd,
+    run_check,
+};
 use crate::clock::{Clock, LinuxClock};
 use crate::collect;
 use crate::config::{Config, ConfigError, DEFAULT_CONFIG_PATH};
@@ -1198,11 +1201,20 @@ fn write_config_error<E: Write>(err: &mut E, e: &ConfigError) {
     }
 }
 
-fn format_check_config_cmd(config_path: &Path) -> String {
-    if config_path == Path::new(DEFAULT_CONFIG_PATH) {
-        "netledger check-config".to_string()
+fn write_live_config_error<E: Write>(err: &mut E, e: &ConfigError) {
+    if let ConfigError::Io {
+        path,
+        not_found: true,
+        ..
+    } = e
+    {
+        let _ = writeln!(
+            err,
+            "error: {e} (hint: {}; or run 'netledger live -i <iface>' to monitor an interface without a config file)",
+            missing_config_hint(path)
+        );
     } else {
-        format!("netledger check-config -c {}", config_path.display())
+        let _ = writeln!(err, "error: {e}");
     }
 }
 
@@ -1212,7 +1224,8 @@ fn write_init_next_steps<W: Write>(
     data_dir: &str,
     data_dir_status: &DataDirStatus,
 ) {
-    let check_cmd = format_check_config_cmd(config_path);
+    let check_cmd = format_check_config_cmd("netledger", config_path);
+    let install_cmd = format_install_data_dir_cmd(Path::new(data_dir));
     match data_dir_status {
         DataDirStatus::Writable => {
             let _ = writeln!(out, "next: run '{check_cmd}'");
@@ -1221,7 +1234,7 @@ fn write_init_next_steps<W: Write>(
             let _ = writeln!(out, "next:");
             let _ = writeln!(
                 out,
-                "  1. create data_dir '{data_dir}' (e.g. install -d -o netledger -g netledger -m 0755 {data_dir})"
+                "  1. create data_dir '{data_dir}' (e.g. {install_cmd})"
             );
             let _ = writeln!(out, "  2. run '{check_cmd}'");
         }
@@ -1229,7 +1242,7 @@ fn write_init_next_steps<W: Write>(
             let _ = writeln!(out, "next:");
             let _ = writeln!(
                 out,
-                "  1. ensure data_dir '{data_dir}' exists and is writable ({reason}; e.g. install -d -o netledger -g netledger -m 0755 {data_dir})"
+                "  1. ensure data_dir '{data_dir}' exists and is writable ({reason}; e.g. {install_cmd})"
             );
             let _ = writeln!(out, "  2. run '{check_cmd}'");
         }
@@ -1619,7 +1632,7 @@ where
                     let cfg = match Config::load(&path) {
                         Ok(cfg) => cfg,
                         Err(e) => {
-                            write_config_error(&mut err, &e);
+                            write_live_config_error(&mut err, &e);
                             return 1;
                         }
                     };
@@ -2149,7 +2162,38 @@ mod tests {
                 !stderr.contains("netledger check-config"),
                 "subcmd={subcmd}: {stderr}"
             );
+            if subcmd == "live" {
+                assert!(
+                    stderr.contains("netledger live -i <iface>"),
+                    "subcmd={subcmd}: {stderr}"
+                );
+            } else {
+                assert!(
+                    !stderr.contains("netledger live -i <iface>"),
+                    "subcmd={subcmd}: {stderr}"
+                );
+            }
         }
+
+        // live with explicit -i and explicit missing -c keeps standard config error without redundant -i hint.
+        let mut live_iface_out = Vec::new();
+        let mut live_iface_err = Vec::new();
+        let live_iface_code = run(
+            ["live", "-i", "eth0", "-c", &missing_str],
+            &rt,
+            &mut live_iface_out,
+            &mut live_iface_err,
+        );
+        assert_eq!(live_iface_code, 1);
+        let live_iface_stderr = String::from_utf8(live_iface_err).unwrap();
+        assert!(
+            live_iface_stderr.contains("netledger init --write"),
+            "{live_iface_stderr}"
+        );
+        assert!(
+            !live_iface_stderr.contains("netledger live -i <iface>"),
+            "{live_iface_stderr}"
+        );
 
         // Default config path hint omits redundant `-c <DEFAULT_CONFIG_PATH>`.
         let mut default_err = Vec::new();
@@ -2167,6 +2211,42 @@ mod tests {
             "{default_stderr}"
         );
         assert!(default_stderr.contains("-c <PATH>"), "{default_stderr}");
+
+        // live default config path hint includes both init guidance and -i <iface> configless option.
+        let mut live_default_err = Vec::new();
+        write_live_config_error(
+            &mut live_default_err,
+            &ConfigError::Io {
+                path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                message: "No such file or directory (os error 2)".to_string(),
+                not_found: true,
+            },
+        );
+        let live_default_stderr = String::from_utf8(live_default_err).unwrap();
+        assert!(
+            live_default_stderr.contains("run 'netledger init --write'"),
+            "{live_default_stderr}"
+        );
+        assert!(
+            live_default_stderr.contains("netledger live -i <iface>"),
+            "{live_default_stderr}"
+        );
+
+        // live non-NotFound error omits hints.
+        let mut live_non_missing_err = Vec::new();
+        write_live_config_error(
+            &mut live_non_missing_err,
+            &ConfigError::Io {
+                path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                message: "Is a directory (os error 21)".to_string(),
+                not_found: false,
+            },
+        );
+        let live_non_missing_stderr = String::from_utf8(live_non_missing_err).unwrap();
+        assert!(
+            !live_non_missing_stderr.contains("hint:"),
+            "{live_non_missing_stderr}"
+        );
 
         // Non-NotFound I/O errors (e.g. reading a directory) do not emit the missing-file hint.
         let mut out = Vec::new();
@@ -3602,6 +3682,58 @@ mod tests {
             not_dir_str.contains("run 'netledger check-config'\n"),
             "{not_dir_str}"
         );
+
+        // 4. Paths containing spaces are shell-quoted in next-step commands.
+        let mut spaced_next = Vec::new();
+        write_init_next_steps(
+            &mut spaced_next,
+            Path::new("/tmp/my dir/config.toml"),
+            "/var/lib/net ledger",
+            &DataDirStatus::Creatable {
+                parent: PathBuf::from("/var/lib"),
+            },
+        );
+        let spaced_next_str = String::from_utf8(spaced_next).unwrap();
+        assert!(
+            spaced_next_str
+                .contains("install -d -o netledger -g netledger -m 0755 '/var/lib/net ledger'"),
+            "{spaced_next_str}"
+        );
+        assert!(
+            spaced_next_str.contains("run 'netledger check-config -c '/tmp/my dir/config.toml''"),
+            "{spaced_next_str}"
+        );
+
+        // 5. CLI init --write against a read-only directory exits 1 with recovery hints.
+        if LinuxEnvProbe.effective_uid() != Some(0) {
+            use std::os::unix::fs::PermissionsExt;
+            let ro_dir = dir.join("readonly");
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+            for target in [
+                ro_dir.join("nested").join("config.toml"),
+                ro_dir.join("config.toml"),
+            ] {
+                let target_str = target.to_string_lossy().to_string();
+                let mut ro_out = Vec::new();
+                let mut ro_err = Vec::new();
+                let code = run(
+                    ["init", "--write", "-c", &target_str],
+                    &rt_creatable,
+                    &mut ro_out,
+                    &mut ro_err,
+                );
+                assert_eq!(code, 1);
+                assert!(ro_out.is_empty());
+                let stderr = String::from_utf8(ro_err).unwrap();
+                assert!(stderr.contains("sudo"), "{stderr}");
+                assert!(stderr.contains("-c <PATH>"), "{stderr}");
+                assert!(stderr.contains("--write"), "{stderr}");
+            }
+
+            let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
