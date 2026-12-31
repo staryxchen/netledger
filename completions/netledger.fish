@@ -110,7 +110,7 @@ complete -c netledger -n '__netledger_needs_command' -s h -l help -d 'Print help
 complete -c netledger -n '__netledger_needs_command' -a init -d 'Detect host interface and timezone and generate config.toml'
 complete -c netledger -n '__netledger_needs_command' -a sample -d 'Collect one counter snapshot and persist atomically'
 complete -c netledger -n '__netledger_needs_command' -a collect -d 'Run the resident sampler until SIGTERM'
-complete -c netledger -n '__netledger_needs_command' -a status -d 'Show today and current-month traffic summary'
+complete -c netledger -n '__netledger_needs_command' -a status -d 'Show traffic summary (yesterday, today, periods, all-time)'
 complete -c netledger -n '__netledger_needs_command' -a history -d 'Show daily, weekly, monthly, or yearly traffic history'
 complete -c netledger -n '__netledger_needs_command' -a alert -d 'Evaluate current billing period usage against configured quota'
 complete -c netledger -n '__netledger_needs_command' -a live -d 'Stream live interface throughput rates'

@@ -14,7 +14,7 @@ _netledger() {
     'init:Detect host interface and timezone and generate config.toml'
     'sample:Collect one counter snapshot and persist atomically'
     'collect:Run the resident sampler until SIGTERM'
-    'status:Show today and current-month traffic summary'
+    'status:Show traffic summary (yesterday, today, periods, all-time)'
     'history:Show daily, weekly, monthly, or yearly traffic history'
     'alert:Evaluate current billing period usage against configured quota'
     'live:Stream live interface throughput rates'

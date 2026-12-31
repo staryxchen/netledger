@@ -70,6 +70,30 @@ pub struct MonthStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreviousDayStatus {
+    pub date: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PreviousMonthStatus {
+    pub month: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AllTimeStatus {
+    pub since: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ByteCount {
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -230,6 +254,12 @@ pub struct StatusReport {
     pub missing: bool,
     pub today: DayStatus,
     pub month: MonthStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yesterday: Option<PreviousDayStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_month: Option<PreviousMonthStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_time: Option<AllTimeStatus>,
     pub anomalies: AnomalyCounts,
     pub stale: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -251,6 +281,12 @@ pub struct AllStatusEntry {
     pub missing: bool,
     pub today: DayStatus,
     pub month: MonthStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yesterday: Option<PreviousDayStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_month: Option<PreviousMonthStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub all_time: Option<AllTimeStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quota: Option<QuotaStatus>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -440,6 +476,23 @@ fn resolve_interfaces<'a>(
     })
 }
 
+fn load_status_snapshot(
+    period: CyclePeriod,
+    today: Date,
+    store: &LedgerStore,
+) -> Result<crate::ledger::RangeSnapshot, ReportError> {
+    let start = match store.earliest_stored_year()? {
+        Some(earliest_year) if earliest_year <= today.year() => {
+            let year_start = Date::new(earliest_year, 1, 1).map_err(|err| {
+                ReportError::new(format!("invalid earliest year {earliest_year}: {err}"))
+            })?;
+            year_start.min(period.start)
+        }
+        _ => period.start,
+    };
+    Ok(store.read_range_with_state(start, today)?)
+}
+
 pub fn build_status(
     config: &Config,
     requested_iface: Option<&str>,
@@ -451,7 +504,7 @@ pub fn build_status(
     let today = now_ts.to_zoned_datetime(tz.clone()).date();
 
     let period = cycle_period_for_date(today, config.cycle.reset_day)?;
-    let snapshot = store.read_range_with_state(period.start, today)?;
+    let snapshot = load_status_snapshot(period, today, store)?;
     let updated_at = snapshot
         .state
         .as_ref()
@@ -539,7 +592,7 @@ pub fn build_all_status(
     let today = now_ts.to_zoned_datetime(tz.clone()).date();
 
     let period = cycle_period_for_date(today, config.cycle.reset_day)?;
-    let snapshot = store.read_range_with_state(period.start, today)?;
+    let snapshot = load_status_snapshot(period, today, store)?;
     let updated_at = snapshot.state.as_ref().and_then(|s| s.updated_at.clone());
     let anomalies = snapshot
         .state
@@ -568,6 +621,9 @@ pub fn build_all_status(
             missing: status.missing,
             today: status.today,
             month: status.month,
+            yesterday: status.yesterday,
+            previous_month: status.previous_month,
+            all_time: status.all_time,
             quota: if iface.primary { status.quota } else { None },
             services: status.services,
             unattributed: status.unattributed,
@@ -600,23 +656,58 @@ fn build_status_from_snapshot(
 ) -> Result<StatusReport, ReportError> {
     let primary_view = is_primary_view(config, ifaces);
     let show_services = service_view(config, ifaces);
+    let yesterday_date = today
+        .yesterday()
+        .map_err(|err| ReportError::new(format!("date underflow before {today}: {err}")))?;
+    let prev_period_anchor = period.start.yesterday().map_err(|err| {
+        ReportError::new(format!("date underflow before {}: {err}", period.start))
+    })?;
+    let prev_period = cycle_period_for_date(prev_period_anchor, config.cycle.reset_day)?;
 
     let mut today_bytes = TrafficBytes::ZERO;
     let mut month_bytes = TrafficBytes::ZERO;
+    let mut yesterday_bytes = TrafficBytes::ZERO;
+    let mut has_yesterday = false;
+    let mut previous_month_bytes = TrafficBytes::ZERO;
+    let mut has_previous_month = false;
+    let mut all_time_bytes = TrafficBytes::ZERO;
+    let mut all_time_since: Option<Date> = None;
     let mut today_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
     let mut month_services: BTreeMap<String, TrafficBytes> = BTreeMap::new();
     for (date, bucket) in &snapshot.days {
+        if *date > today {
+            continue;
+        }
+        let in_current_period = *date >= period.start;
+        let in_previous_period = *date >= prev_period.start && *date <= prev_period.end;
+        let is_today = *date == today;
+        let is_yesterday = *date == yesterday_date;
+
         for iface in ifaces {
             if let Some(bytes) = bucket.interfaces.get(*iface) {
-                month_bytes.add_assign(*bytes);
-                if *date == today {
+                if all_time_since.is_none() {
+                    all_time_since = Some(*date);
+                }
+                all_time_bytes.add_assign(*bytes);
+                if in_current_period {
+                    month_bytes.add_assign(*bytes);
+                }
+                if in_previous_period {
+                    has_previous_month = true;
+                    previous_month_bytes.add_assign(*bytes);
+                }
+                if is_today {
                     today_bytes.add_assign(*bytes);
+                }
+                if is_yesterday {
+                    has_yesterday = true;
+                    yesterday_bytes.add_assign(*bytes);
                 }
             }
         }
-        if show_services {
+        if show_services && in_current_period {
             add_service_map(&mut month_services, &bucket.services);
-            if *date == today {
+            if is_today {
                 add_service_map(&mut today_services, &bucket.services);
             }
         }
@@ -689,6 +780,24 @@ fn build_status_from_snapshot(
     let day_of_month = period.day_of_period(today)?;
     let days_in_month = period.days_in_period()?;
     let quota = build_quota_status(config, &period_label, month_bytes.total(), month_est);
+    let yesterday = has_yesterday.then(|| PreviousDayStatus {
+        date: yesterday_date.to_string(),
+        rx_bytes: yesterday_bytes.rx_bytes,
+        tx_bytes: yesterday_bytes.tx_bytes,
+        total_bytes: yesterday_bytes.total(),
+    });
+    let previous_month = has_previous_month.then(|| PreviousMonthStatus {
+        month: prev_period.label(config.cycle.reset_day),
+        rx_bytes: previous_month_bytes.rx_bytes,
+        tx_bytes: previous_month_bytes.tx_bytes,
+        total_bytes: previous_month_bytes.total(),
+    });
+    let all_time = all_time_since.map(|since| AllTimeStatus {
+        since: since.to_string(),
+        rx_bytes: all_time_bytes.rx_bytes,
+        tx_bytes: all_time_bytes.tx_bytes,
+        total_bytes: all_time_bytes.total(),
+    });
 
     Ok(StatusReport {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -713,6 +822,9 @@ fn build_status_from_snapshot(
             daily_avg_bytes,
             estimated_bytes: month_est,
         },
+        yesterday,
+        previous_month,
+        all_time,
         anomalies,
         stale,
         stale_age_seconds,
