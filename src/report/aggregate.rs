@@ -374,6 +374,8 @@ pub struct HistoryReport {
     pub window_end: Option<String>,
     pub total: ByteCount,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated: Option<ByteCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub begin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<String>,
@@ -394,6 +396,8 @@ pub struct AllHistoryEntry {
     pub missing: bool,
     pub limit: u32,
     pub total: ByteCount,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated: Option<ByteCount>,
     pub rows: Vec<HistoryRow>,
 }
 
@@ -717,37 +721,11 @@ fn build_status_from_snapshot(
         }
     }
 
-    let (updated_at, missing, anomalies, obs_ts) = match &snapshot.state {
-        Some(state) => {
-            let mut is_missing = false;
-            let mut obs_ts: Option<Timestamp> = None;
-            for iface in ifaces {
-                let cursor = state.cursors.interfaces.get(*iface);
-                if let Some(c) = cursor {
-                    let ts = c.wall_time.parse::<Timestamp>().map_err(|err| {
-                        ReportError::new(format!(
-                            "invalid cursor wall_time '{}': {err}",
-                            c.wall_time
-                        ))
-                    })?;
-                    obs_ts = Some(match obs_ts {
-                        Some(prev) => prev.max(ts),
-                        None => ts,
-                    });
-                }
-                if is_interface_missing(state, iface) {
-                    is_missing = true;
-                }
-            }
-            (
-                state.updated_at.clone(),
-                is_missing,
-                state.anomalies.clone(),
-                obs_ts,
-            )
-        }
-        None => (None, false, AnomalyCounts::default(), None),
-    };
+    let state = snapshot.state.as_ref();
+    let updated_at = state.and_then(|s| s.updated_at.clone());
+    let missing = any_interface_missing(state, ifaces);
+    let anomalies = state.map(|s| s.anomalies.clone()).unwrap_or_default();
+    let obs_ts = latest_cursor_wall_time(state, ifaces)?;
 
     let day_elapsed = day_elapsed_secs(today, obs_ts, tz)?;
     let month_elapsed = month_elapsed_secs(period, obs_ts, tz)?;
@@ -866,6 +844,7 @@ pub fn build_history(
 }
 
 struct HistoryWindowSnapshot {
+    today: Date,
     window_start: Option<String>,
     window_end: Option<String>,
     snapshot: crate::ledger::RangeSnapshot,
@@ -932,6 +911,7 @@ fn load_history_snapshot(
             (None, None) => (None, None),
         };
         Ok(HistoryWindowSnapshot {
+            today,
             window_start,
             window_end,
             snapshot,
@@ -951,6 +931,7 @@ fn load_history_snapshot(
                     .map_err(|err| ReportError::new(format!("invalid day window: {err}")))?;
                 let snapshot = store.read_range_with_state(start, today)?;
                 Ok(HistoryWindowSnapshot {
+                    today,
                     window_start: Some(start.to_string()),
                     window_end: Some(today.to_string()),
                     snapshot,
@@ -975,6 +956,7 @@ fn load_history_snapshot(
                 let start_iso = start.iso_week_date();
                 let today_iso = today.iso_week_date();
                 Ok(HistoryWindowSnapshot {
+                    today,
                     window_start: Some(format_iso_week(start_iso.year(), start_iso.week())),
                     window_end: Some(format_iso_week(today_iso.year(), today_iso.week())),
                     snapshot,
@@ -1003,6 +985,7 @@ fn load_history_snapshot(
                     )
                 };
                 Ok(HistoryWindowSnapshot {
+                    today,
                     window_start,
                     window_end,
                     snapshot,
@@ -1025,6 +1008,7 @@ fn load_history_snapshot(
                     .map_err(|err| ReportError::new(format!("invalid year window: {err}")))?;
                 let snapshot = store.read_range_with_state(start, today)?;
                 Ok(HistoryWindowSnapshot {
+                    today,
                     window_start: Some(format!("{start_year:04}")),
                     window_end: Some(format!("{:04}", today.year())),
                     snapshot,
@@ -1102,6 +1086,80 @@ fn any_interface_missing(state: Option<&CurrentState>, ifaces: &[&str]) -> bool 
     }
 }
 
+fn latest_cursor_wall_time(
+    state: Option<&CurrentState>,
+    ifaces: &[&str],
+) -> Result<Option<Timestamp>, ReportError> {
+    let Some(state) = state else {
+        return Ok(None);
+    };
+    let mut obs_ts: Option<Timestamp> = None;
+    for iface in ifaces {
+        if let Some(c) = state.cursors.interfaces.get(*iface) {
+            let ts = c.wall_time.parse::<Timestamp>().map_err(|err| {
+                ReportError::new(format!("invalid cursor wall_time '{}': {err}", c.wall_time))
+            })?;
+            obs_ts = Some(match obs_ts {
+                Some(prev) => prev.max(ts),
+                None => ts,
+            });
+        }
+    }
+    Ok(obs_ts)
+}
+
+fn compute_history_estimate(
+    rows: &[HistoryRow],
+    state: Option<&CurrentState>,
+    ifaces: &[&str],
+    query: HistoryQuery,
+    today: Date,
+    reset_day: u8,
+    tz: &TimeZone,
+) -> Result<Option<ByteCount>, ReportError> {
+    if query.end.is_some() || query.top.is_some() {
+        return Ok(None);
+    }
+
+    let current_label = match query.granularity {
+        HistoryGranularity::Daily => today.to_string(),
+        HistoryGranularity::Weekly => {
+            let iso = today.iso_week_date();
+            format_iso_week(iso.year(), iso.week())
+        }
+        HistoryGranularity::Monthly => cycle_period_for_date(today, reset_day)?.label(reset_day),
+        HistoryGranularity::Yearly => format!("{:04}", today.year()),
+    };
+
+    let Some(current_row) = rows.iter().find(|row| row.period == current_label) else {
+        return Ok(None);
+    };
+
+    let obs_ts = latest_cursor_wall_time(state, ifaces)?;
+    let elapsed_pair = match query.granularity {
+        HistoryGranularity::Daily => day_elapsed_secs(today, obs_ts, tz)?,
+        HistoryGranularity::Weekly => week_elapsed_secs(today, obs_ts, tz)?,
+        HistoryGranularity::Monthly => {
+            let period = cycle_period_for_date(today, reset_day)?;
+            month_elapsed_secs(period, obs_ts, tz)?
+        }
+        HistoryGranularity::Yearly => year_elapsed_secs(today, obs_ts, tz)?,
+    };
+
+    let Some((elapsed_secs, period_secs)) = elapsed_pair else {
+        return Ok(None);
+    };
+    let Some(est_rx) = linear_estimate(current_row.rx_bytes, elapsed_secs, period_secs) else {
+        return Ok(None);
+    };
+    let Some(est_tx) = linear_estimate(current_row.tx_bytes, elapsed_secs, period_secs) else {
+        return Ok(None);
+    };
+    Ok(Some(ByteCount::from_traffic(TrafficBytes::new(
+        est_rx, est_tx,
+    ))))
+}
+
 pub fn build_history_with_query(
     config: &Config,
     requested_iface: Option<&str>,
@@ -1135,6 +1193,16 @@ pub fn build_history_with_query(
     )?;
 
     let state = loaded.snapshot.state.as_ref();
+    let tz = config.timezone();
+    let estimated = compute_history_estimate(
+        &rows,
+        state,
+        &selection.interfaces,
+        query,
+        loaded.today,
+        config.cycle.reset_day,
+        &tz,
+    )?;
     let updated_at = state.and_then(|s| s.updated_at.clone());
     let missing = any_interface_missing(state, &selection.interfaces);
     let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
@@ -1156,6 +1224,7 @@ pub fn build_history_with_query(
         window_start: loaded.window_start,
         window_end: loaded.window_end,
         total,
+        estimated,
         begin: query.begin.map(|d| d.to_string()),
         end: query.end.map(|d| d.to_string()),
         top: query.top,
@@ -1180,6 +1249,7 @@ pub fn build_all_history_with_query(
 
     let loaded = load_history_snapshot(config, query, now_ts, store)?;
     let state = loaded.snapshot.state.as_ref();
+    let tz = config.timezone();
     let updated_at = state.and_then(|s| s.updated_at.clone());
     let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
 
@@ -1194,12 +1264,22 @@ pub fn build_all_history_with_query(
             config.cycle.reset_day,
             loaded.has_range_or_top,
         )?;
+        let estimated = compute_history_estimate(
+            &rows,
+            state,
+            &single,
+            query,
+            loaded.today,
+            config.cycle.reset_day,
+            &tz,
+        )?;
         interfaces.push(AllHistoryEntry {
             interface: iface.name.clone(),
             primary: iface.primary,
             missing: any_interface_missing(state, &single),
             limit: report_limit,
             total,
+            estimated,
             rows,
         });
     }
@@ -1628,6 +1708,61 @@ fn day_elapsed_secs(
     let end = tomorrow
         .to_zoned_datetime(tz.clone())
         .map_err(|err| ReportError::new(format!("failed to resolve start of {tomorrow}: {err}")))?
+        .timestamp();
+    Ok(period_elapsed_secs(start, end, obs_ts))
+}
+
+fn week_elapsed_secs(
+    today: Date,
+    obs_ts: Option<Timestamp>,
+    tz: &TimeZone,
+) -> Result<Option<(u64, u64)>, ReportError> {
+    let monday_offset = i64::from(today.weekday().to_monday_zero_offset());
+    let week_start = today
+        .checked_sub(monday_offset.days())
+        .map_err(|err| ReportError::new(format!("invalid week start for {today}: {err}")))?;
+    let next_week_start = week_start
+        .checked_add(7.days())
+        .map_err(|err| ReportError::new(format!("date overflow after {week_start}: {err}")))?;
+    let start = week_start
+        .to_zoned_datetime(tz.clone())
+        .map_err(|err| ReportError::new(format!("failed to resolve start of {week_start}: {err}")))?
+        .timestamp();
+    let end = next_week_start
+        .to_zoned_datetime(tz.clone())
+        .map_err(|err| {
+            ReportError::new(format!(
+                "failed to resolve start of {next_week_start}: {err}"
+            ))
+        })?
+        .timestamp();
+    Ok(period_elapsed_secs(start, end, obs_ts))
+}
+
+fn year_elapsed_secs(
+    today: Date,
+    obs_ts: Option<Timestamp>,
+    tz: &TimeZone,
+) -> Result<Option<(u64, u64)>, ReportError> {
+    let year = today.year();
+    let year_start = Date::new(year, 1, 1)
+        .map_err(|err| ReportError::new(format!("invalid year start {year}: {err}")))?;
+    let next_year = year
+        .checked_add(1)
+        .ok_or_else(|| ReportError::new(format!("year overflow after {year}")))?;
+    let next_year_start = Date::new(next_year, 1, 1)
+        .map_err(|err| ReportError::new(format!("invalid next year start {next_year}: {err}")))?;
+    let start = year_start
+        .to_zoned_datetime(tz.clone())
+        .map_err(|err| ReportError::new(format!("failed to resolve start of {year_start}: {err}")))?
+        .timestamp();
+    let end = next_year_start
+        .to_zoned_datetime(tz.clone())
+        .map_err(|err| {
+            ReportError::new(format!(
+                "failed to resolve start of {next_year_start}: {err}"
+            ))
+        })?
         .timestamp();
     Ok(period_elapsed_secs(start, end, obs_ts))
 }
@@ -2161,5 +2296,82 @@ mod tests {
 
         let _ = fs::remove_dir_all(&empty_dir);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn week_and_year_elapsed_secs_handle_dst_leap_years_and_boundaries() {
+        let ny = TimeZone::get("America/New_York").unwrap();
+
+        // Spring-forward week in 2026: Mon 2026-03-02 .. Mon 2026-03-09 (DST starts Sun Mar 8) -> 167h
+        let spring_day = Date::constant(2026, 3, 8);
+        let spring_obs: Timestamp = "2026-03-08T17:00:00Z".parse().unwrap(); // Sun 13:00 EDT (156h elapsed)
+        let (elapsed, total) = week_elapsed_secs(spring_day, Some(spring_obs), &ny)
+            .unwrap()
+            .unwrap();
+        assert_eq!(total, (7 * 24 - 1) * 3_600);
+        assert_eq!(elapsed, (6 * 24 + 12) * 3_600);
+
+        // Fall-back week in 2026: Mon 2026-10-26 .. Mon 2026-11-02 (DST ends Sun Nov 1) -> 169h
+        let fall_day = Date::constant(2026, 11, 1);
+        let fall_obs: Timestamp = "2026-11-01T17:00:00Z".parse().unwrap(); // Sun 12:00 EST (157h elapsed)
+        let (elapsed, total) = week_elapsed_secs(fall_day, Some(fall_obs), &ny)
+            .unwrap()
+            .unwrap();
+        assert_eq!(total, (7 * 24 + 1) * 3_600);
+        assert_eq!(elapsed, (6 * 24 + 13) * 3_600);
+
+        // Exact Monday 00:00 -> elapsed == 0; outside week -> None.
+        let utc = TimeZone::UTC;
+        let monday = Date::constant(2026, 12, 7);
+        let mon_start: Timestamp = "2026-12-07T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            week_elapsed_secs(monday, Some(mon_start), &utc).unwrap(),
+            Some((0, 7 * 86_400))
+        );
+        let before_week: Timestamp = "2026-12-06T23:59:59Z".parse().unwrap();
+        assert_eq!(
+            week_elapsed_secs(monday, Some(before_week), &utc).unwrap(),
+            None
+        );
+        let next_week: Timestamp = "2026-12-14T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            week_elapsed_secs(monday, Some(next_week), &utc).unwrap(),
+            None
+        );
+
+        // Non-leap year (2026 = 365 days) vs leap year (2024 = 366 days).
+        let mid_2026 = Date::constant(2026, 7, 2);
+        let obs_2026: Timestamp = "2026-07-02T12:00:00Z".parse().unwrap();
+        let (elapsed_2026, total_2026) = year_elapsed_secs(mid_2026, Some(obs_2026), &utc)
+            .unwrap()
+            .unwrap();
+        assert_eq!(total_2026, 365 * 86_400);
+        assert_eq!(elapsed_2026, 182 * 86_400 + 12 * 3_600);
+
+        let mid_2024 = Date::constant(2024, 7, 2);
+        let obs_2024: Timestamp = "2024-07-02T00:00:00Z".parse().unwrap();
+        let (elapsed_2024, total_2024) = year_elapsed_secs(mid_2024, Some(obs_2024), &utc)
+            .unwrap()
+            .unwrap();
+        assert_eq!(total_2024, 366 * 86_400);
+        assert_eq!(elapsed_2024, 183 * 86_400);
+
+        // Exact Jan 1 00:00 -> elapsed == 0; previous/next year -> None.
+        let jan1 = Date::constant(2026, 1, 1);
+        let jan1_ts: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            year_elapsed_secs(jan1, Some(jan1_ts), &utc).unwrap(),
+            Some((0, 365 * 86_400))
+        );
+        let prev_year: Timestamp = "2025-12-31T23:59:59Z".parse().unwrap();
+        assert_eq!(
+            year_elapsed_secs(jan1, Some(prev_year), &utc).unwrap(),
+            None
+        );
+        let next_year: Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
+        assert_eq!(
+            year_elapsed_secs(jan1, Some(next_year), &utc).unwrap(),
+            None
+        );
     }
 }

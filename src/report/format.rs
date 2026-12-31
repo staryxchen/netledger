@@ -670,6 +670,7 @@ struct HistorySection<'a> {
     window_end: Option<&'a str>,
     top: Option<u32>,
     total: &'a ByteCount,
+    estimated: Option<&'a ByteCount>,
     rows: &'a [HistoryRow],
     stale: bool,
     stale_age_seconds: Option<u64>,
@@ -799,6 +800,13 @@ impl HistorySection<'_> {
             .max(total_rx.len())
             .max(total_tx.len())
             .max(total_all.len());
+        let estimated_cells = self.estimated.map(|est| {
+            let rx = format_bytes(est.rx_bytes);
+            let tx = format_bytes(est.tx_bytes);
+            let total = format_bytes(est.total_bytes);
+            col_width = col_width.max(rx.len()).max(tx.len()).max(total.len());
+            (rx, tx, total)
+        });
 
         let divider = format!(
             "{}+{}+{}",
@@ -833,6 +841,13 @@ impl HistorySection<'_> {
             "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
             "total", total_rx, total_tx, total_all
         );
+        if let Some((est_rx, est_tx, est_total)) = estimated_cells {
+            let _ = writeln!(
+                out,
+                "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
+                "estimated", est_rx, est_tx, est_total
+            );
+        }
         if self.missing {
             let _ = writeln!(
                 out,
@@ -935,6 +950,7 @@ impl HistoryReport {
             window_end: self.window_end.as_deref(),
             top: self.top,
             total: &self.total,
+            estimated: self.estimated.as_ref(),
             rows: &self.rows,
             stale: self.stale,
             stale_age_seconds: self.stale_age_seconds,
@@ -980,6 +996,7 @@ impl AllHistoryReport {
             window_end: self.window_end.as_deref(),
             top: self.top,
             total: &entry.total,
+            estimated: entry.estimated.as_ref(),
             rows: &entry.rows,
             stale: self.stale,
             stale_age_seconds: self.stale_age_seconds,
@@ -1299,6 +1316,7 @@ mod tests {
             window_start: Some("2026-11-28".to_string()),
             window_end: Some("2026-12-04".to_string()),
             total: zero.clone(),
+            estimated: None,
             begin: None,
             end: None,
             top: None,
@@ -1385,6 +1403,7 @@ mod tests {
                     missing: false,
                     limit: 7,
                     total: zero.clone(),
+                    estimated: None,
                     rows: Vec::new(),
                 },
                 AllHistoryEntry {
@@ -1393,6 +1412,7 @@ mod tests {
                     missing: false,
                     limit: 7,
                     total: zero.clone(),
+                    estimated: None,
                     rows: Vec::new(),
                 },
             ],
@@ -1419,6 +1439,7 @@ mod tests {
                         tx_bytes: 2_048,
                         total_bytes: 3_072,
                     },
+                    estimated: None,
                     rows: vec![sample_row],
                 },
                 AllHistoryEntry {
@@ -1427,6 +1448,7 @@ mod tests {
                     missing: true,
                     limit: 7,
                     total: zero,
+                    estimated: None,
                     rows: Vec::new(),
                 },
             ],
