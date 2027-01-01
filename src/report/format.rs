@@ -706,6 +706,7 @@ struct HistorySection<'a> {
     top: Option<u32>,
     total: &'a ByteCount,
     total_avg_rate_bps: Option<f64>,
+    estimated: Option<&'a ByteCount>,
     rows: &'a [HistoryRow],
     stale: bool,
     stale_age_seconds: Option<u64>,
@@ -849,6 +850,16 @@ impl HistorySection<'_> {
             format_optional_rate_per_sec(self.total_avg_rate_bps),
         ];
         update_widths(&total_cells);
+        let estimated_cells = self.estimated.map(|est| {
+            let cells = [
+                format_bytes(est.rx_bytes),
+                format_bytes(est.tx_bytes),
+                format_bytes(est.total_bytes),
+                "--".to_string(),
+            ];
+            update_widths(&cells);
+            cells
+        });
 
         let [w0, w1, w2, w3] = col_widths;
         let divider = format!(
@@ -889,6 +900,13 @@ impl HistorySection<'_> {
             "{:<width$} {:>w0$} | {:>w1$} | {:>w2$} | {:>w3$}",
             "total", total_cells[0], total_cells[1], total_cells[2], total_cells[3],
         );
+        if let Some(est_cells) = estimated_cells {
+            let _ = writeln!(
+                out,
+                "{:<width$} {:>w0$} | {:>w1$} | {:>w2$} | {:>w3$}",
+                "estimated", est_cells[0], est_cells[1], est_cells[2], est_cells[3],
+            );
+        }
         if self.missing {
             let _ = writeln!(
                 out,
@@ -992,6 +1010,7 @@ impl HistoryReport {
             top: self.top,
             total: &self.total,
             total_avg_rate_bps: self.avg_rate_bps,
+            estimated: self.estimated.as_ref(),
             rows: &self.rows,
             stale: self.stale,
             stale_age_seconds: self.stale_age_seconds,
@@ -1038,6 +1057,7 @@ impl AllHistoryReport {
             top: self.top,
             total: &entry.total,
             total_avg_rate_bps: entry.avg_rate_bps,
+            estimated: entry.estimated.as_ref(),
             rows: &entry.rows,
             stale: self.stale,
             stale_age_seconds: self.stale_age_seconds,
@@ -1366,6 +1386,7 @@ mod tests {
             window_end: Some("2026-12-04".to_string()),
             total: zero.clone(),
             avg_rate_bps: None,
+            estimated: None,
             begin: None,
             end: None,
             top: None,
@@ -1453,6 +1474,7 @@ mod tests {
                     limit: 7,
                     total: zero.clone(),
                     avg_rate_bps: None,
+                    estimated: None,
                     rows: Vec::new(),
                 },
                 AllHistoryEntry {
@@ -1462,6 +1484,7 @@ mod tests {
                     limit: 7,
                     total: zero.clone(),
                     avg_rate_bps: None,
+                    estimated: None,
                     rows: Vec::new(),
                 },
             ],
@@ -1489,6 +1512,7 @@ mod tests {
                         total_bytes: 3_072,
                     },
                     avg_rate_bps: None,
+                    estimated: None,
                     rows: vec![sample_row],
                 },
                 AllHistoryEntry {
@@ -1498,6 +1522,7 @@ mod tests {
                     limit: 7,
                     total: zero,
                     avg_rate_bps: None,
+                    estimated: None,
                     rows: Vec::new(),
                 },
             ],

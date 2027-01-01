@@ -1561,6 +1561,7 @@ mod tests {
                 total_bytes: 1_048_575,
             },
             avg_rate_bps: None,
+            estimated: None,
             begin: None,
             end: None,
             top: None,
@@ -5266,6 +5267,562 @@ units = ["app.service"]
         assert_eq!(yesterday.avg_rate_bps, history.rows[0].avg_rate_bps);
         let table = status.render_table(&cfg.timezone());
         assert!(table.contains("1.00 KiB/s"), "{table}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_estimates_daily_weekly_monthly_custom_cycle_and_yearly_in_table_and_json() {
+        let dir = temp_dir("history-estimate-granularities");
+        let cfg = test_config(&dir, "UTC");
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        // 2026-12-09 is Wednesday of 2026-W50 (Mon Dec 7 .. Sun Dec 13).
+        let d_prev_day = Date::constant(2026, 12, 8);
+        let d_today = Date::constant(2026, 12, 9);
+        let d_earlier_month = Date::constant(2026, 11, 20);
+
+        let mut b_nov = DayBucket::new(d_earlier_month);
+        b_nov.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(500, 1_000),
+        );
+        let mut b_prev = DayBucket::new(d_prev_day);
+        b_prev.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 2_000),
+        );
+        let mut b_today = DayBucket::new(d_today);
+        b_today.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(3_000, 6_000),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        // 2026-12-09 12:00:00Z -> half of today (12h / 24h)
+        state.updated_at = Some("2026-12-09T12:00:00Z".to_string());
+        state.active_day = Some(b_today);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 1,
+                boot_time_ns: 100,
+                wall_time: "2026-12-09T12:00:00Z".to_string(),
+                rx_bytes: 3_000,
+                tx_bytes: 6_000,
+                missing: false,
+            },
+        );
+        store
+            .commit(
+                &lock,
+                &BTreeMap::from([(d_earlier_month, b_nov), (d_prev_day, b_prev)]),
+                &state,
+            )
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-09T12:00:00Z".parse().unwrap();
+
+        // 1. Daily: today is 3000/6000 at 12h/24h -> estimated 6000/12000/18000.
+        let daily =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
+        assert_eq!(
+            daily.estimated,
+            Some(ByteCount {
+                rx_bytes: 6_000,
+                tx_bytes: 12_000,
+                total_bytes: 18_000,
+            })
+        );
+        let daily_table = daily.render_table();
+        let lines: Vec<&str> = daily_table.lines().collect();
+        let header_pipes = char_positions(lines[1], '|');
+        assert!(
+            lines[lines.len() - 2].starts_with("total "),
+            "{daily_table}"
+        );
+        assert!(
+            lines[lines.len() - 1].starts_with("estimated "),
+            "{daily_table}"
+        );
+        assert_eq!(
+            lines[lines.len() - 1].rsplit('|').next().map(str::trim),
+            Some("--"),
+            "{daily_table}"
+        );
+        assert_eq!(
+            char_positions(lines[lines.len() - 1], '|'),
+            header_pipes,
+            "{daily_table}"
+        );
+        let daily_json: serde_json::Value = serde_json::from_str(&daily.render_json()).unwrap();
+        assert_eq!(daily_json["schema_version"], 1);
+        assert_eq!(daily_json["estimated"]["rx_bytes"], 6_000);
+        assert_eq!(daily_json["estimated"]["tx_bytes"], 12_000);
+        assert_eq!(daily_json["estimated"]["total_bytes"], 18_000);
+        // CSV does not include estimated row.
+        assert!(!daily.render_csv(false).contains("estimated"));
+
+        // 2. Weekly: 2026-W50 has Dec 8 + Dec 9 = 4000/8000; elapsed = 2.5 days out of 7 days.
+        let weekly = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Weekly,
+            4,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        let w_elapsed = 2 * 86_400 + 12 * 3_600;
+        let w_total = 7 * 86_400;
+        let w_rx = (4_000_u128 * w_total as u128 / w_elapsed as u128) as u64;
+        let w_tx = (8_000_u128 * w_total as u128 / w_elapsed as u128) as u64;
+        assert_eq!(
+            weekly.estimated,
+            Some(ByteCount {
+                rx_bytes: w_rx,
+                tx_bytes: w_tx,
+                total_bytes: w_rx + w_tx,
+            })
+        );
+        assert!(weekly.render_table().contains("\nestimated "));
+
+        // 3. Monthly (reset_day = 1): 2026-12 has 4000/8000; elapsed = 8.5 days out of 31 days.
+        let monthly = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Monthly,
+            6,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        let m_elapsed = 8 * 86_400 + 12 * 3_600;
+        let m_total = 31 * 86_400;
+        let m_rx = (4_000_u128 * m_total as u128 / m_elapsed as u128) as u64;
+        let m_tx = (8_000_u128 * m_total as u128 / m_elapsed as u128) as u64;
+        assert_eq!(
+            monthly.estimated,
+            Some(ByteCount {
+                rx_bytes: m_rx,
+                tx_bytes: m_tx,
+                total_bytes: m_rx + m_tx,
+            })
+        );
+
+        // 4. Monthly with custom reset_day = 15: cycle 2026-11-15..2026-12-14 (30 days)
+        // includes Nov 20 (500/1000) + Dec 8 (1000/2000) + Dec 9 (3000/6000) = 4500/9000.
+        // Elapsed from Nov 15 00:00 to Dec 9 12:00 = 24.5 days.
+        let custom_cfg = Config::from_toml_str(&format!(
+            r#"
+                [general]
+                data_dir = "{}"
+                timezone = "UTC"
+
+                [billing]
+                reset_day = 15
+
+                [[interfaces]]
+                name = "eth0"
+                primary = true
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let custom_monthly = build_history(
+            &custom_cfg,
+            None,
+            HistoryGranularity::Monthly,
+            3,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        let c_elapsed = 24 * 86_400 + 12 * 3_600;
+        let c_total = 30 * 86_400;
+        let c_rx = (4_500_u128 * c_total as u128 / c_elapsed as u128) as u64;
+        let c_tx = (9_000_u128 * c_total as u128 / c_elapsed as u128) as u64;
+        assert_eq!(
+            custom_monthly.estimated,
+            Some(ByteCount {
+                rx_bytes: c_rx,
+                tx_bytes: c_tx,
+                total_bytes: c_rx + c_tx,
+            })
+        );
+
+        // 5. Yearly: 2026 has 4500/9000; elapsed from 2026-01-01 00:00 to 2026-12-09 12:00 = 342.5 days of 365.
+        let yearly = build_history(
+            &cfg,
+            None,
+            HistoryGranularity::Yearly,
+            3,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        let y_elapsed = 342 * 86_400 + 12 * 3_600;
+        let y_total = 365 * 86_400;
+        let y_rx = (4_500_u128 * y_total as u128 / y_elapsed as u128) as u64;
+        let y_tx = (9_000_u128 * y_total as u128 / y_elapsed as u128) as u64;
+        assert_eq!(
+            yearly.estimated,
+            Some(ByteCount {
+                rx_bytes: y_rx,
+                tx_bytes: y_tx,
+                total_bytes: y_rx + y_tx,
+            })
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_estimate_handles_merged_all_by_service_and_query_suppression() {
+        let dir = temp_dir("history-estimate-modes");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+                [general]
+                data_dir = "{}"
+                timezone = "UTC"
+
+                [[interfaces]]
+                name = "eth0"
+                primary = true
+
+                [[interfaces]]
+                name = "wg0"
+                primary = false
+
+                [services]
+                enabled = true
+                units = ["edge-proxy.service"]
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        let d_today = Date::constant(2026, 12, 4);
+        let mut b_today = DayBucket::new(d_today);
+        b_today.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 2_000),
+        );
+        b_today.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(3_000, 6_000),
+        );
+        b_today.add_traffic(
+            &EntityKey::Service("edge-proxy.service".to_string()),
+            TrafficBytes::new(800, 1_600),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(b_today);
+        // eth0 cursor at 06:00Z (1/4 day), wg0 cursor at 12:00Z (1/2 day)
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 1,
+                boot_time_ns: 100,
+                wall_time: "2026-12-04T06:00:00Z".to_string(),
+                rx_bytes: 1_000,
+                tx_bytes: 2_000,
+                missing: false,
+            },
+        );
+        state.cursors.interfaces.insert(
+            "wg0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 1,
+                boot_time_ns: 200,
+                wall_time: "2026-12-04T12:00:00Z".to_string(),
+                rx_bytes: 3_000,
+                tx_bytes: 6_000,
+                missing: false,
+            },
+        );
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+
+        // 1. Merged eth0+wg0 uses max cursor wall_time (12:00Z -> 2x) on combined 4000/8000 -> 8000/16000/24000.
+        let merged = build_history(
+            &cfg,
+            Some("eth0+wg0"),
+            HistoryGranularity::Daily,
+            7,
+            now,
+            &store,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            merged.estimated,
+            Some(ByteCount {
+                rx_bytes: 8_000,
+                tx_bytes: 16_000,
+                total_bytes: 24_000,
+            })
+        );
+
+        // 2. --by-service uses only primary interface (eth0: 1000/2000 at 06:00Z -> 4x = 4000/8000/12000),
+        // without double-counting edge-proxy.service.
+        let by_svc =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, true).unwrap();
+        assert_eq!(
+            by_svc.estimated,
+            Some(ByteCount {
+                rx_bytes: 4_000,
+                tx_bytes: 8_000,
+                total_bytes: 12_000,
+            })
+        );
+        let by_svc_table = by_svc.render_table();
+        assert!(
+            by_svc_table.contains("edge-proxy.service"),
+            "{by_svc_table}"
+        );
+        assert!(by_svc_table.contains("\nestimated "), "{by_svc_table}");
+
+        // 3. --begin without --end still computes estimated when today is present.
+        let begin_only = build_history_with_query(
+            &cfg,
+            Some("eth0"),
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: Some(Date::constant(2026, 12, 1)),
+                end: None,
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(
+            begin_only.estimated,
+            Some(ByteCount {
+                rx_bytes: 4_000,
+                tx_bytes: 8_000,
+                total_bytes: 12_000,
+            })
+        );
+
+        // 4. --end (even equal to today) suppresses estimated in struct, table, and JSON.
+        let with_end = build_history_with_query(
+            &cfg,
+            Some("eth0"),
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: Some(Date::constant(2026, 12, 1)),
+                end: Some(d_today),
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(with_end.estimated, None);
+        assert!(!with_end.render_table().contains("estimated"));
+        let with_end_json: serde_json::Value =
+            serde_json::from_str(&with_end.render_json()).unwrap();
+        assert!(with_end_json.get("estimated").is_none());
+
+        // 5. --top suppresses estimated even when today is in the returned rows.
+        let with_top = build_history_with_query(
+            &cfg,
+            Some("eth0"),
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: DEFAULT_HISTORY_DAYS,
+                begin: None,
+                end: None,
+                top: Some(5),
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(with_top.estimated, None);
+        assert!(!with_top.render_table().contains("estimated"));
+        let with_top_json: serde_json::Value =
+            serde_json::from_str(&with_top.render_json()).unwrap();
+        assert!(with_top_json.get("estimated").is_none());
+
+        // 6. --all with one interface having a cursor and the other missing its cursor.
+        let lock = store.lock_exclusive().unwrap();
+        let mut partial_state = state;
+        partial_state.seq = 2;
+        partial_state.cursors.interfaces.remove("wg0");
+        store
+            .commit(&lock, &BTreeMap::new(), &partial_state)
+            .unwrap();
+        drop(lock);
+
+        let all_report = build_all_history_with_query(
+            &cfg,
+            HistoryQuery {
+                granularity: HistoryGranularity::Daily,
+                limit: 7,
+                begin: None,
+                end: None,
+                top: None,
+                by_service: false,
+            },
+            now,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(
+            all_report.interfaces[0].estimated,
+            Some(ByteCount {
+                rx_bytes: 4_000,
+                tx_bytes: 8_000,
+                total_bytes: 12_000,
+            })
+        );
+        assert_eq!(all_report.interfaces[1].estimated, None);
+        let all_json: serde_json::Value = serde_json::from_str(&all_report.render_json()).unwrap();
+        assert!(all_json["interfaces"][0].get("estimated").is_some());
+        assert!(all_json["interfaces"][1].get("estimated").is_none());
+        let all_table = all_report.render_table();
+        assert_eq!(all_table.matches("\nestimated ").count(), 1, "{all_table}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_estimate_handles_zero_elapsed_stale_cursor_dst_and_u64_max_clamp() {
+        let dir = temp_dir("history-estimate-edge-cases");
+        let cfg = test_config(&dir, "America/New_York");
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        // 2026-03-08 is DST spring-forward day in America/New_York (23 hours = 82,800s).
+        let spring_day = Date::constant(2026, 3, 8);
+        let mut bucket = DayBucket::new(spring_day);
+        bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(1_000, 2_000),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        // 01:00 EST = 06:00Z -> 1h elapsed out of 23h -> 23x
+        state.updated_at = Some("2026-03-08T06:00:00Z".to_string());
+        state.active_day = Some(bucket.clone());
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 1,
+                boot_time_ns: 100,
+                wall_time: "2026-03-08T06:00:00Z".to_string(),
+                rx_bytes: 1_000,
+                tx_bytes: 2_000,
+                missing: false,
+            },
+        );
+        store.commit(&lock, &BTreeMap::new(), &state).unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-03-08T06:00:00Z".parse().unwrap();
+        let dst_daily =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
+        assert_eq!(
+            dst_daily.estimated,
+            Some(ByteCount {
+                rx_bytes: 23_000,
+                tx_bytes: 46_000,
+                total_bytes: 69_000,
+            })
+        );
+
+        // Exact midnight (00:00 EST = 05:00Z) -> elapsed_secs == 0 -> estimated == None.
+        let lock = store.lock_exclusive().unwrap();
+        let mut zero_state = state.clone();
+        zero_state.seq = 2;
+        zero_state.updated_at = Some("2026-03-08T05:00:00Z".to_string());
+        zero_state
+            .cursors
+            .interfaces
+            .get_mut("eth0")
+            .unwrap()
+            .wall_time = "2026-03-08T05:00:00Z".to_string();
+        store.commit(&lock, &BTreeMap::new(), &zero_state).unwrap();
+        drop(lock);
+        let zero_report =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
+        assert_eq!(zero_report.estimated, None);
+
+        // Stale cursor in previous day (2026-03-07 23:00 EST = 2026-03-08T04:00:00Z) -> None.
+        let lock = store.lock_exclusive().unwrap();
+        let mut stale_state = zero_state.clone();
+        stale_state.seq = 3;
+        stale_state
+            .cursors
+            .interfaces
+            .get_mut("eth0")
+            .unwrap()
+            .wall_time = "2026-03-08T04:00:00Z".to_string();
+        store.commit(&lock, &BTreeMap::new(), &stale_state).unwrap();
+        drop(lock);
+        let stale_report =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
+        assert_eq!(stale_report.estimated, None);
+
+        // u64::MAX saturation clamp & wide column alignment in table output.
+        let lock = store.lock_exclusive().unwrap();
+        let mut huge_bucket = DayBucket::new(spring_day);
+        huge_bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(u64::MAX / 2, u64::MAX / 2),
+        );
+        let mut huge_state = state;
+        huge_state.seq = 4;
+        huge_state.active_day = Some(huge_bucket);
+        store.commit(&lock, &BTreeMap::new(), &huge_state).unwrap();
+        drop(lock);
+
+        let huge_report =
+            build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
+        assert_eq!(
+            huge_report.estimated,
+            Some(ByteCount {
+                rx_bytes: u64::MAX,
+                tx_bytes: u64::MAX,
+                total_bytes: u64::MAX,
+            })
+        );
+        let huge_table = huge_report.render_table();
+        let lines: Vec<&str> = huge_table.lines().collect();
+        let header_pipes = char_positions(lines[1], '|');
+        assert_eq!(char_positions(lines[2], '+'), header_pipes, "{huge_table}");
+        assert_eq!(
+            char_positions(lines[lines.len() - 1], '|'),
+            header_pipes,
+            "{huge_table}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
