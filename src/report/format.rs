@@ -10,9 +10,11 @@ use super::aggregate::{
     REPORT_SCHEMA_VERSION, ServiceStatusRow, SignedByteCount, StatusReport, UnattributedStatus,
 };
 use crate::ledger::AnomalyCounts;
-use crate::units::{format_bytes, format_rate_per_day, format_signed_bytes};
+use crate::units::{format_bytes, format_rate_per_day, format_rate_per_sec, format_signed_bytes};
 
 const MIN_NUMERIC_COL_WIDTH: usize = 12;
+const STATUS_COL_HEADERS: [&str; 5] = ["rx", "tx", "total", "avg rate", "estimated"];
+const HISTORY_COL_HEADERS: [&str; 4] = ["rx", "tx", "total", "avg rate"];
 const STATUS_CSV_HEADER: &str = "interface,timezone,updated_at,missing,stale,today_date,today_rx_bytes,today_tx_bytes,today_total_bytes,today_estimated_bytes,month_period,month_rx_bytes,month_tx_bytes,month_total_bytes,month_daily_avg_bytes,month_estimated_bytes\n";
 const HISTORY_CSV_HEADER: &str = "interface,granularity,period,rx_bytes,tx_bytes,total_bytes\n";
 const HISTORY_BY_SERVICE_CSV_HEADER: &str =
@@ -44,6 +46,7 @@ impl StatusSection<'_> {
                     format_bytes(day.rx_bytes),
                     format_bytes(day.tx_bytes),
                     format_bytes(day.total_bytes),
+                    format_optional_rate_per_sec(day.avg_rate_bps),
                     "--".to_string(),
                 ]
             }),
@@ -51,6 +54,7 @@ impl StatusSection<'_> {
                 format_bytes(self.today.rx_bytes),
                 format_bytes(self.today.tx_bytes),
                 format_bytes(self.today.total_bytes),
+                format_optional_rate_per_sec(self.today.avg_rate_bps),
                 format_optional_bytes(self.today.estimated_bytes),
             ],
             previous_month: self.previous_month.map(|month| {
@@ -58,6 +62,7 @@ impl StatusSection<'_> {
                     format_bytes(month.rx_bytes),
                     format_bytes(month.tx_bytes),
                     format_bytes(month.total_bytes),
+                    format_optional_rate_per_sec(month.avg_rate_bps),
                     "--".to_string(),
                 ]
             }),
@@ -65,6 +70,7 @@ impl StatusSection<'_> {
                 format_bytes(self.month.rx_bytes),
                 format_bytes(self.month.tx_bytes),
                 format_bytes(self.month.total_bytes),
+                format_optional_rate_per_sec(self.month.avg_rate_bps),
                 format_optional_bytes(self.month.estimated_bytes),
             ],
             all_time: self.all_time.map(|total| {
@@ -72,6 +78,7 @@ impl StatusSection<'_> {
                     format_bytes(total.rx_bytes),
                     format_bytes(total.tx_bytes),
                     format_bytes(total.total_bytes),
+                    "--".to_string(),
                     "--".to_string(),
                 ]
             }),
@@ -109,7 +116,7 @@ impl StatusSection<'_> {
         tz: &TimeZone,
         mark_primary: bool,
         label_width: usize,
-        col_width: usize,
+        col_widths: [usize; 5],
         cells: &StatusSummaryCells,
     ) {
         let updated_label =
@@ -140,22 +147,33 @@ impl StatusSection<'_> {
             format!("{}:", self.month.month)
         };
         let header_pad = label_width + 2;
+        let [w0, w1, w2, w3, w4] = col_widths;
         let _ = writeln!(
             out,
-            "{:<header_pad$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
-            "", "rx", "tx", "total", "estimated"
+            "{:<header_pad$} {:>w0$} / {:>w1$} / {:>w2$} / {:>w3$} / {:>w4$}",
+            "",
+            STATUS_COL_HEADERS[0],
+            STATUS_COL_HEADERS[1],
+            STATUS_COL_HEADERS[2],
+            STATUS_COL_HEADERS[3],
+            STATUS_COL_HEADERS[4],
         );
         if let Some(yesterday) = &cells.yesterday {
             let _ = writeln!(
                 out,
-                "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
-                "yesterday:", yesterday[0], yesterday[1], yesterday[2], yesterday[3],
+                "  {:<label_width$} {:>w0$} / {:>w1$} / {:>w2$} / {:>w3$} / {:>w4$}",
+                "yesterday:", yesterday[0], yesterday[1], yesterday[2], yesterday[3], yesterday[4],
             );
         }
         let _ = writeln!(
             out,
-            "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
-            "today:", cells.today[0], cells.today[1], cells.today[2], cells.today[3],
+            "  {:<label_width$} {:>w0$} / {:>w1$} / {:>w2$} / {:>w3$} / {:>w4$}",
+            "today:",
+            cells.today[0],
+            cells.today[1],
+            cells.today[2],
+            cells.today[3],
+            cells.today[4],
         );
         if let (Some(prev), Some(prev_cells)) = (self.previous_month, &cells.previous_month) {
             let prev_label = if is_custom_cycle || prev.month.contains("..") {
@@ -165,20 +183,30 @@ impl StatusSection<'_> {
             };
             let _ = writeln!(
                 out,
-                "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
-                prev_label, prev_cells[0], prev_cells[1], prev_cells[2], prev_cells[3],
+                "  {:<label_width$} {:>w0$} / {:>w1$} / {:>w2$} / {:>w3$} / {:>w4$}",
+                prev_label,
+                prev_cells[0],
+                prev_cells[1],
+                prev_cells[2],
+                prev_cells[3],
+                prev_cells[4],
             );
         }
         let _ = writeln!(
             out,
-            "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
-            month_label, cells.month[0], cells.month[1], cells.month[2], cells.month[3],
+            "  {:<label_width$} {:>w0$} / {:>w1$} / {:>w2$} / {:>w3$} / {:>w4$}",
+            month_label,
+            cells.month[0],
+            cells.month[1],
+            cells.month[2],
+            cells.month[3],
+            cells.month[4],
         );
         if let Some(all_time) = &cells.all_time {
             let _ = writeln!(
                 out,
-                "  {:<label_width$} {:>col_width$} / {:>col_width$} / {:>col_width$} / {:>col_width$}",
-                "all-time:", all_time[0], all_time[1], all_time[2], all_time[3],
+                "  {:<label_width$} {:>w0$} / {:>w1$} / {:>w2$} / {:>w3$} / {:>w4$}",
+                "all-time:", all_time[0], all_time[1], all_time[2], all_time[3], all_time[4],
             );
         }
 
@@ -381,10 +409,10 @@ impl StatusReport {
         let section = self.as_section();
         let cells = section.formatted_summary_cells();
         let label_width = section.summary_label_width();
-        let col_width = cells.max_col_width();
+        let col_widths = cells.col_widths();
 
         let mut out = String::new();
-        section.append_summary_section(&mut out, tz, false, label_width, col_width, &cells);
+        section.append_summary_section(&mut out, tz, false, label_width, col_widths, &cells);
         if let Some(summary) = format_anomalies(&self.anomalies) {
             let _ = writeln!(out, "anomalies: {summary}");
         }
@@ -447,10 +475,12 @@ impl AllStatusReport {
             .iter()
             .map(StatusSection::summary_label_width)
             .fold(8, usize::max);
-        let col_width = all_cells
-            .iter()
-            .map(StatusSummaryCells::max_col_width)
-            .fold(MIN_NUMERIC_COL_WIDTH, usize::max);
+        let mut col_widths = STATUS_COL_HEADERS.map(str::len);
+        for cells in &all_cells {
+            for (width, cell_width) in col_widths.iter_mut().zip(cells.col_widths()) {
+                *width = (*width).max(cell_width);
+            }
+        }
 
         let mut out = String::new();
         for (idx, ((entry, section), cells)) in self
@@ -468,7 +498,7 @@ impl AllStatusReport {
                 tz,
                 entry.primary,
                 label_width,
-                col_width,
+                col_widths,
                 cells,
             );
         }
@@ -619,24 +649,29 @@ fn format_quota_compact(quota: &QuotaStatus) -> String {
 }
 
 struct StatusSummaryCells {
-    yesterday: Option<[String; 4]>,
-    today: [String; 4],
-    previous_month: Option<[String; 4]>,
-    month: [String; 4],
-    all_time: Option<[String; 4]>,
+    yesterday: Option<[String; 5]>,
+    today: [String; 5],
+    previous_month: Option<[String; 5]>,
+    month: [String; 5],
+    all_time: Option<[String; 5]>,
 }
 
 impl StatusSummaryCells {
-    fn max_col_width(&self) -> usize {
-        self.yesterday
+    fn col_widths(&self) -> [usize; 5] {
+        let mut widths = STATUS_COL_HEADERS.map(str::len);
+        let rows = self
+            .yesterday
             .iter()
-            .flatten()
-            .chain(self.today.iter())
-            .chain(self.previous_month.iter().flatten())
-            .chain(self.month.iter())
-            .chain(self.all_time.iter().flatten())
-            .map(String::len)
-            .fold(MIN_NUMERIC_COL_WIDTH, usize::max)
+            .chain(std::iter::once(&self.today))
+            .chain(self.previous_month.iter())
+            .chain(std::iter::once(&self.month))
+            .chain(self.all_time.iter());
+        for row in rows {
+            for (width, cell) in widths.iter_mut().zip(row.iter()) {
+                *width = (*width).max(cell.len());
+            }
+        }
+        widths
     }
 }
 
@@ -670,6 +705,7 @@ struct HistorySection<'a> {
     window_end: Option<&'a str>,
     top: Option<u32>,
     total: &'a ByteCount,
+    total_avg_rate_bps: Option<f64>,
     estimated: Option<&'a ByteCount>,
     rows: &'a [HistoryRow],
     stale: bool,
@@ -769,83 +805,106 @@ impl HistorySection<'_> {
             return;
         }
         let mut rendered_rows = Vec::with_capacity(self.rows.len());
-        let mut col_width = MIN_NUMERIC_COL_WIDTH;
+        let mut col_widths = HISTORY_COL_HEADERS.map(str::len);
+        let mut update_widths = |cells: &[String; 4]| {
+            for (col_w, cell) in col_widths.iter_mut().zip(cells.iter()) {
+                *col_w = (*col_w).max(cell.len());
+            }
+        };
         for row in self.rows {
-            let rx = format_bytes(row.rx_bytes);
-            let tx = format_bytes(row.tx_bytes);
-            let total = format_bytes(row.total_bytes);
-            col_width = col_width.max(rx.len()).max(tx.len()).max(total.len());
-            rendered_rows.push((row.period.as_str(), false, rx, tx, total));
+            let cells = [
+                format_bytes(row.rx_bytes),
+                format_bytes(row.tx_bytes),
+                format_bytes(row.total_bytes),
+                format_optional_rate_per_sec(row.avg_rate_bps),
+            ];
+            update_widths(&cells);
+            rendered_rows.push((row.period.as_str(), false, cells));
             if let Some(services) = &row.services {
                 for svc in services {
-                    let rx = format_bytes(svc.rx_bytes);
-                    let tx = format_bytes(svc.tx_bytes);
-                    let total = format_bytes(svc.total_bytes);
-                    col_width = col_width.max(rx.len()).max(tx.len()).max(total.len());
-                    rendered_rows.push((svc.unit.as_str(), true, rx, tx, total));
+                    let cells = [
+                        format_bytes(svc.rx_bytes),
+                        format_bytes(svc.tx_bytes),
+                        format_bytes(svc.total_bytes),
+                        format_optional_rate_per_sec(svc.avg_rate_bps),
+                    ];
+                    update_widths(&cells);
+                    rendered_rows.push((svc.unit.as_str(), true, cells));
                 }
             }
             if let Some(unattributed) = &row.unattributed {
-                let rx = format_signed_bytes(unattributed.rx_bytes);
-                let tx = format_signed_bytes(unattributed.tx_bytes);
-                let total = format_signed_bytes(unattributed.total_bytes);
-                col_width = col_width.max(rx.len()).max(tx.len()).max(total.len());
-                rendered_rows.push(("unattributed", true, rx, tx, total));
+                let cells = [
+                    format_signed_bytes(unattributed.rx_bytes),
+                    format_signed_bytes(unattributed.tx_bytes),
+                    format_signed_bytes(unattributed.total_bytes),
+                    "--".to_string(),
+                ];
+                update_widths(&cells);
+                rendered_rows.push(("unattributed", true, cells));
             }
         }
-        let total_rx = format_bytes(self.total.rx_bytes);
-        let total_tx = format_bytes(self.total.tx_bytes);
-        let total_all = format_bytes(self.total.total_bytes);
-        col_width = col_width
-            .max(total_rx.len())
-            .max(total_tx.len())
-            .max(total_all.len());
+        let total_cells = [
+            format_bytes(self.total.rx_bytes),
+            format_bytes(self.total.tx_bytes),
+            format_bytes(self.total.total_bytes),
+            format_optional_rate_per_sec(self.total_avg_rate_bps),
+        ];
+        update_widths(&total_cells);
         let estimated_cells = self.estimated.map(|est| {
-            let rx = format_bytes(est.rx_bytes);
-            let tx = format_bytes(est.tx_bytes);
-            let total = format_bytes(est.total_bytes);
-            col_width = col_width.max(rx.len()).max(tx.len()).max(total.len());
-            (rx, tx, total)
+            let cells = [
+                format_bytes(est.rx_bytes),
+                format_bytes(est.tx_bytes),
+                format_bytes(est.total_bytes),
+                "--".to_string(),
+            ];
+            update_widths(&cells);
+            cells
         });
 
+        let [w0, w1, w2, w3] = col_widths;
         let divider = format!(
-            "{}+{}+{}",
-            "-".repeat(width + col_width + 2),
-            "-".repeat(col_width + 2),
-            "-".repeat(col_width + 1),
+            "{}+{}+{}+{}",
+            "-".repeat(width + w0 + 2),
+            "-".repeat(w1 + 2),
+            "-".repeat(w2 + 2),
+            "-".repeat(w3 + 1),
         );
         let _ = writeln!(
             out,
-            "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
-            header_col, "rx", "tx", "total"
+            "{:<width$} {:>w0$} | {:>w1$} | {:>w2$} | {:>w3$}",
+            header_col,
+            HISTORY_COL_HEADERS[0],
+            HISTORY_COL_HEADERS[1],
+            HISTORY_COL_HEADERS[2],
+            HISTORY_COL_HEADERS[3],
         );
         let _ = writeln!(out, "{divider}");
-        for (label, indented, rx, tx, total) in rendered_rows {
+        for (label, indented, cells) in rendered_rows {
             if indented {
                 let _ = writeln!(
                     out,
-                    "  {:<child_width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
-                    label, rx, tx, total
+                    "  {:<child_width$} {:>w0$} | {:>w1$} | {:>w2$} | {:>w3$}",
+                    label, cells[0], cells[1], cells[2], cells[3],
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
-                    label, rx, tx, total
+                    "{:<width$} {:>w0$} | {:>w1$} | {:>w2$} | {:>w3$}",
+                    label, cells[0], cells[1], cells[2], cells[3],
                 );
             }
         }
         let _ = writeln!(out, "{divider}");
         let _ = writeln!(
             out,
-            "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
-            "total", total_rx, total_tx, total_all
+            "{:<width$} {:>w0$} | {:>w1$} | {:>w2$} | {:>w3$}",
+            "total", total_cells[0], total_cells[1], total_cells[2], total_cells[3],
         );
-        if let Some((est_rx, est_tx, est_total)) = estimated_cells {
+        if let Some(est_cells) = estimated_cells {
             let _ = writeln!(
                 out,
-                "{:<width$} {:>col_width$} | {:>col_width$} | {:>col_width$}",
-                "estimated", est_rx, est_tx, est_total
+                "{:<width$} {:>w0$} | {:>w1$} | {:>w2$} | {:>w3$}",
+                "estimated", est_cells[0], est_cells[1], est_cells[2], est_cells[3],
             );
         }
         if self.missing {
@@ -950,6 +1009,7 @@ impl HistoryReport {
             window_end: self.window_end.as_deref(),
             top: self.top,
             total: &self.total,
+            total_avg_rate_bps: self.avg_rate_bps,
             estimated: self.estimated.as_ref(),
             rows: &self.rows,
             stale: self.stale,
@@ -996,6 +1056,7 @@ impl AllHistoryReport {
             window_end: self.window_end.as_deref(),
             top: self.top,
             total: &entry.total,
+            total_avg_rate_bps: entry.avg_rate_bps,
             estimated: entry.estimated.as_ref(),
             rows: &entry.rows,
             stale: self.stale,
@@ -1080,6 +1141,13 @@ pub fn format_local_minute(rfc3339: &str, tz: &TimeZone) -> String {
 fn format_optional_bytes(bytes: Option<u64>) -> String {
     match bytes {
         Some(v) => format_bytes(v),
+        None => "--".to_string(),
+    }
+}
+
+fn format_optional_rate_per_sec(rate_bps: Option<f64>) -> String {
+    match rate_bps {
+        Some(v) => format_rate_per_sec(v),
         None => "--".to_string(),
     }
 }
@@ -1300,6 +1368,7 @@ mod tests {
             rx_bytes: 1_024,
             tx_bytes: 2_048,
             total_bytes: 3_072,
+            avg_rate_bps: None,
             services: None,
             unattributed: None,
         };
@@ -1316,6 +1385,7 @@ mod tests {
             window_start: Some("2026-11-28".to_string()),
             window_end: Some("2026-12-04".to_string()),
             total: zero.clone(),
+            avg_rate_bps: None,
             estimated: None,
             begin: None,
             end: None,
@@ -1403,6 +1473,7 @@ mod tests {
                     missing: false,
                     limit: 7,
                     total: zero.clone(),
+                    avg_rate_bps: None,
                     estimated: None,
                     rows: Vec::new(),
                 },
@@ -1412,6 +1483,7 @@ mod tests {
                     missing: false,
                     limit: 7,
                     total: zero.clone(),
+                    avg_rate_bps: None,
                     estimated: None,
                     rows: Vec::new(),
                 },
@@ -1439,6 +1511,7 @@ mod tests {
                         tx_bytes: 2_048,
                         total_bytes: 3_072,
                     },
+                    avg_rate_bps: None,
                     estimated: None,
                     rows: vec![sample_row],
                 },
@@ -1448,6 +1521,7 @@ mod tests {
                     missing: true,
                     limit: 7,
                     total: zero,
+                    avg_rate_bps: None,
                     estimated: None,
                     rows: Vec::new(),
                 },
