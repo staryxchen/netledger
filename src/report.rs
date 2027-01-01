@@ -5350,6 +5350,11 @@ units = ["app.service"]
             "{daily_table}"
         );
         assert_eq!(
+            lines[lines.len() - 1].rsplit('|').next().map(str::trim),
+            Some("--"),
+            "{daily_table}"
+        );
+        assert_eq!(
             char_positions(lines[lines.len() - 1], '|'),
             header_pipes,
             "{daily_table}"

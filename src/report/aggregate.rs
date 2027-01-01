@@ -1165,17 +1165,15 @@ fn any_interface_missing(state: Option<&CurrentState>, ifaces: &[&str]) -> bool 
 
 fn compute_history_estimate(
     rows: &[HistoryRow],
-    state: Option<&CurrentState>,
-    ifaces: &[&str],
     query: HistoryQuery,
-    today: Date,
     reset_day: u8,
-    tz: &TimeZone,
+    rate_ctx: &HistoryRateContext<'_>,
 ) -> Result<Option<ByteCount>, ReportError> {
     if query.end.is_some() || query.top.is_some() {
         return Ok(None);
     }
 
+    let today = rate_ctx.today;
     let current_label = match query.granularity {
         HistoryGranularity::Daily => today.to_string(),
         HistoryGranularity::Weekly => {
@@ -1190,15 +1188,14 @@ fn compute_history_estimate(
         return Ok(None);
     };
 
-    let obs_ts = latest_obs_ts(state, ifaces)?;
     let elapsed_pair = match query.granularity {
-        HistoryGranularity::Daily => day_elapsed_secs(today, obs_ts, tz)?,
-        HistoryGranularity::Weekly => week_elapsed_secs(today, obs_ts, tz)?,
+        HistoryGranularity::Daily => day_elapsed_secs(today, rate_ctx.obs_ts, rate_ctx.tz)?,
+        HistoryGranularity::Weekly => week_elapsed_secs(today, rate_ctx.obs_ts, rate_ctx.tz)?,
         HistoryGranularity::Monthly => {
             let period = cycle_period_for_date(today, reset_day)?;
-            month_elapsed_secs(period, obs_ts, tz)?
+            month_elapsed_secs(period, rate_ctx.obs_ts, rate_ctx.tz)?
         }
-        HistoryGranularity::Yearly => year_elapsed_secs(today, obs_ts, tz)?,
+        HistoryGranularity::Yearly => year_elapsed_secs(today, rate_ctx.obs_ts, rate_ctx.tz)?,
     };
 
     let Some((elapsed_secs, period_secs)) = elapsed_pair else {
@@ -1256,15 +1253,8 @@ pub fn build_history_with_query(
         &rate_ctx,
     )?;
 
-    let estimated = compute_history_estimate(
-        &built.rows,
-        state,
-        &selection.interfaces,
-        query,
-        loaded.today,
-        config.cycle.reset_day,
-        &tz,
-    )?;
+    let estimated =
+        compute_history_estimate(&built.rows, query, config.cycle.reset_day, &rate_ctx)?;
     let updated_at = state.and_then(|s| s.updated_at.clone());
     let missing = any_interface_missing(state, &selection.interfaces);
     let (stale, stale_age_seconds) = compute_staleness(updated_at.as_deref(), now_ts)?;
@@ -1334,15 +1324,8 @@ pub fn build_all_history_with_query(
             loaded.has_range_or_top,
             &rate_ctx,
         )?;
-        let estimated = compute_history_estimate(
-            &built.rows,
-            state,
-            &single,
-            query,
-            loaded.today,
-            config.cycle.reset_day,
-            &tz,
-        )?;
+        let estimated =
+            compute_history_estimate(&built.rows, query, config.cycle.reset_day, &rate_ctx)?;
         interfaces.push(AllHistoryEntry {
             interface: iface.name.clone(),
             primary: iface.primary,
