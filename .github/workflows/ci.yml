@@ -33,6 +33,8 @@ jobs:
         with:
           shared-key: test
       - run: cargo fmt --check
+      - name: Check BPF crate formatting
+        run: cargo fmt --check --manifest-path netledger-ebpf/Cargo.toml
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - name: Install shellcheck
