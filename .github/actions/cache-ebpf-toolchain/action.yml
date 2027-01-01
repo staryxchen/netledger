@@ -1,0 +1,30 @@
+name: Cache eBPF toolchain
+description: Restore (and on main, save) bpf-linker and eBPF nightly Rust toolchain caches
+
+runs:
+  using: composite
+  steps:
+    - name: Cache bpf-linker
+      if: github.ref == 'refs/heads/main'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/toolchains
+        key: bpf-linker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ebpf-toolchain.env') }}
+    - name: Restore bpf-linker cache
+      if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/toolchains
+        key: bpf-linker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ebpf-toolchain.env') }}
+    - name: Cache eBPF nightly toolchain
+      if: github.ref == 'refs/heads/main'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.rustup/toolchains/nightly-*
+        key: ebpf-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ebpf-toolchain.env') }}
+    - name: Restore eBPF nightly toolchain cache
+      if: github.ref != 'refs/heads/main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.rustup/toolchains/nightly-*
+        key: ebpf-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ebpf-toolchain.env') }}

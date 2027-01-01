@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-: "${EBPF_NIGHTLY:=nightly-2026-11-01}"
-: "${BPF_LINKER_VERSION:=0.13.0}"
-: "${BPF_LINKER_URL:=https://github.com/aya-rs/bpf-linker/releases/download/v0.13.0/bpf-linker-x86_64-unknown-linux-musl.tar.zst}"
-: "${BPF_LINKER_SHA256:=0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410}"
+_ebpf_toolchain_env="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/ebpf-toolchain.env"
+# shellcheck source=SCRIPTDIR/ebpf-toolchain.env
+if ! source "$_ebpf_toolchain_env"; then
+  unset _ebpf_toolchain_env
+  if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    exit 1
+  fi
+  return 1
+fi
+unset _ebpf_toolchain_env
 
 usage() {
   echo "usage: $0 [--smoke] [--ebpf] [--target PLATFORM]... [OUT_DIR]" >&2
