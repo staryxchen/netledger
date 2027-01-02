@@ -15,10 +15,6 @@ on:
         description: Release tag passed to scripts/publish-release.sh
         required: true
         type: string
-      cache_key:
-        description: Shared key passed to Swatinem/rust-cache
-        required: true
-        type: string
       check_tag_version:
         description: Whether to verify GITHUB_REF_NAME matches package versions
         required: false
@@ -76,20 +72,13 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: ${{ inputs.cache_key }}
+          shared-key: release-pipeline
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             . -> target
             netledger-ebpf -> ../target
-      - name: Cache bpf-linker
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/toolchains
-          key: bpf-linker-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
-      - name: Cache eBPF nightly toolchain
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.rustup/toolchains/nightly-*
-          key: ebpf-nightly-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-release.sh') }}
+      - name: Cache eBPF toolchain
+        uses: ./.github/actions/cache-ebpf-toolchain
       - name: Install cargo-audit
         uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
@@ -172,6 +161,7 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Check workspace on MSRV
         run: cargo check --workspace --all-targets --locked
 

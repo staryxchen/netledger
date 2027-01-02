@@ -4,6 +4,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 prod="${repo_root}/scripts/build-release.sh"
+toolchain_env="${repo_root}/scripts/ebpf-toolchain.env"
 
 # shellcheck source=SCRIPTDIR/common.sh
 source "${repo_root}/scripts/tests/common.sh"
@@ -23,7 +24,6 @@ self_test_install_bpf_linker_tmpdir() {
     fakebin="${parent}/bin"
   mkdir -p "$fakebin" "${parent}/stage" "${parent}/repo"
   stage_dir="${parent}/stage"
-  repo_root="${parent}/repo"
 
   cat > "${fakebin}/curl" <<'EOF'
 #!/bin/sh
@@ -66,7 +66,7 @@ EOF
   (
     trap - EXIT
     set -euo pipefail
-    NETLEDGER_SELF_TEST_STAGE="$stage_dir" PATH="${fakebin}:${PATH}" install_bpf_linker
+    NETLEDGER_SELF_TEST_STAGE="$stage_dir" PATH="${fakebin}:${PATH}" repo_root="${parent}/repo" install_bpf_linker
   )
   rc=$?
   set -e
@@ -339,6 +339,7 @@ EOF
     local fake_repo="${parent}/repo"
     mkdir -p "${fake_repo}/scripts" "${fake_repo}/man" "${fake_repo}/completions"
     cp "$prod" "${fake_repo}/scripts/build-release.sh"
+    cp "$toolchain_env" "${fake_repo}/scripts/ebpf-toolchain.env"
     cp "${repo_root}/man/netledger.1" "${fake_repo}/man/netledger.1"
     cp "${repo_root}/completions/netledger.bash" "${fake_repo}/completions/netledger.bash"
     cp "${repo_root}/completions/_netledger" "${fake_repo}/completions/_netledger"
@@ -433,6 +434,7 @@ self_test_bpf_only() {
     linker_dir="${fake_repo}/target/toolchains/bpf-linker-${BPF_LINKER_VERSION}"
     mkdir -p "$fakebin" "${fake_repo}/scripts" "${fake_repo}/netledger-ebpf" "$linker_dir"
     cp "$prod" "${fake_repo}/scripts/build-release.sh"
+    cp "$toolchain_env" "${fake_repo}/scripts/ebpf-toolchain.env"
     chmod 0755 "${fake_repo}/scripts/build-release.sh"
 
     cat >"${linker_dir}/bpf-linker" <<'EOF'
@@ -501,6 +503,45 @@ EOF
   )
 }
 
+self_test_toolchain_env() {
+  local work got
+  work="$(mktemp -d)"
+  (
+    trap 'rm -rf "$work"' EXIT
+    got="$(
+      cd "$work"
+      env -u EBPF_NIGHTLY -u BPF_LINKER_VERSION -u BPF_LINKER_URL -u BPF_LINKER_SHA256 \
+        bash -euo pipefail -s "$prod" <<'EOF'
+source "$1"
+printf '%s\n%s\n%s\n%s\n' \
+  "$EBPF_NIGHTLY" "$BPF_LINKER_VERSION" "$BPF_LINKER_URL" "$BPF_LINKER_SHA256"
+EOF
+    )"
+    if [[ "$got" != "${EBPF_NIGHTLY}"$'\n'"${BPF_LINKER_VERSION}"$'\n'"${BPF_LINKER_URL}"$'\n'"${BPF_LINKER_SHA256}" ]]; then
+      echo "error: self-test sourcing build-release.sh from external cwd did not load ebpf-toolchain.env defaults" >&2
+      exit 1
+    fi
+
+    got="$(
+      cd "$work"
+      EBPF_NIGHTLY="nightly-2099-01-01" \
+      BPF_LINKER_VERSION="9.9.9" \
+      BPF_LINKER_URL="https://example.invalid/bpf-linker.tar.zst" \
+      BPF_LINKER_SHA256="deadbeef" \
+        bash -euo pipefail -s "$prod" <<'EOF'
+source "$1"
+printf '%s\n%s\n%s\n%s\n' \
+  "$EBPF_NIGHTLY" "$BPF_LINKER_VERSION" "$BPF_LINKER_URL" "$BPF_LINKER_SHA256"
+EOF
+    )"
+    if [[ "$got" != $'nightly-2099-01-01\n9.9.9\nhttps://example.invalid/bpf-linker.tar.zst\ndeadbeef' ]]; then
+      echo "error: self-test environment overrides were not preserved by ebpf-toolchain.env" >&2
+      exit 1
+    fi
+  )
+}
+
+self_test_toolchain_env
 self_test_smoke_bin_name
 self_test_stage_file_removes_partial
 self_test_install_bpf_linker_tmpdir
