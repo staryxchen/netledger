@@ -11,7 +11,7 @@ use crate::check::{
 use crate::clock::{Clock, LinuxClock};
 use crate::collect;
 use crate::config::{Config, ConfigError, DEFAULT_CONFIG_PATH};
-use crate::init::{InitOptions, missing_config_hint, run_init};
+use crate::init::{InitOptions, missing_config_hint, run_init, unreadable_config_hint};
 use crate::ledger::{LedgerStore, atomic_write_bytes};
 use crate::live::{
     DEFAULT_LIVE_INTERVAL_SECS, LinuxLiveSleeper, LiveMode, LiveOptions, LiveSleeper,
@@ -1296,32 +1296,54 @@ fn write_history_result<R: HistoryOutput, W: Write, E: Write>(
 }
 
 fn write_config_error<E: Write>(err: &mut E, e: &ConfigError) {
-    if let ConfigError::Io {
-        path,
-        not_found: true,
-        ..
-    } = e
-    {
-        let _ = writeln!(err, "error: {e} (hint: {})", missing_config_hint(path));
-    } else {
-        let _ = writeln!(err, "error: {e}");
+    match e {
+        ConfigError::Io {
+            path,
+            not_found: true,
+            ..
+        } => {
+            let _ = writeln!(err, "error: {e} (hint: {})", missing_config_hint(path));
+        }
+        ConfigError::Io {
+            path,
+            permission_denied: true,
+            ..
+        } => {
+            let _ = writeln!(err, "error: {e} (hint: {})", unreadable_config_hint(path));
+        }
+        _ => {
+            let _ = writeln!(err, "error: {e}");
+        }
     }
 }
 
 fn write_live_config_error<E: Write>(err: &mut E, e: &ConfigError) {
-    if let ConfigError::Io {
-        path,
-        not_found: true,
-        ..
-    } = e
-    {
-        let _ = writeln!(
-            err,
-            "error: {e} (hint: {}; or run 'netledger live -i <iface>' to monitor an interface without a config file)",
-            missing_config_hint(path)
-        );
-    } else {
-        let _ = writeln!(err, "error: {e}");
+    match e {
+        ConfigError::Io {
+            path,
+            not_found: true,
+            ..
+        } => {
+            let _ = writeln!(
+                err,
+                "error: {e} (hint: {}; or run 'netledger live -i <iface>' to monitor an interface without a config file)",
+                missing_config_hint(path)
+            );
+        }
+        ConfigError::Io {
+            path,
+            permission_denied: true,
+            ..
+        } => {
+            let _ = writeln!(
+                err,
+                "error: {e} (hint: {}; or run 'netledger live -i <iface>' to monitor an interface without a config file)",
+                unreadable_config_hint(path)
+            );
+        }
+        _ => {
+            let _ = writeln!(err, "error: {e}");
+        }
     }
 }
 
@@ -1345,7 +1367,7 @@ fn write_init_next_steps<W: Write>(
             );
             let _ = writeln!(out, "  2. run '{check_cmd}'");
         }
-        DataDirStatus::NotWritable { reason } => {
+        DataDirStatus::NotWritable { reason, .. } => {
             let _ = writeln!(out, "next:");
             let _ = writeln!(
                 out,
@@ -2363,6 +2385,7 @@ mod tests {
                 path: PathBuf::from(DEFAULT_CONFIG_PATH),
                 message: "No such file or directory (os error 2)".to_string(),
                 not_found: true,
+                permission_denied: false,
             },
         );
         let default_stderr = String::from_utf8(default_err).unwrap();
@@ -2372,6 +2395,26 @@ mod tests {
         );
         assert!(default_stderr.contains("-c <PATH>"), "{default_stderr}");
 
+        // PermissionDenied config error appends readability hint (0644).
+        let mut perm_err = Vec::new();
+        write_config_error(
+            &mut perm_err,
+            &ConfigError::Io {
+                path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                message: "Permission denied (os error 13)".to_string(),
+                not_found: false,
+                permission_denied: true,
+            },
+        );
+        let perm_stderr = String::from_utf8(perm_err).unwrap();
+        assert!(
+            perm_stderr.contains("Permission denied (os error 13)"),
+            "{perm_stderr}"
+        );
+        assert!(perm_stderr.contains("(hint: "), "{perm_stderr}");
+        assert!(perm_stderr.contains("0644"), "{perm_stderr}");
+        assert!(perm_stderr.contains("netledger"), "{perm_stderr}");
+
         // live default config path hint includes both init guidance and -i <iface> configless option.
         let mut live_default_err = Vec::new();
         write_live_config_error(
@@ -2380,6 +2423,7 @@ mod tests {
                 path: PathBuf::from(DEFAULT_CONFIG_PATH),
                 message: "No such file or directory (os error 2)".to_string(),
                 not_found: true,
+                permission_denied: false,
             },
         );
         let live_default_stderr = String::from_utf8(live_default_err).unwrap();
@@ -2392,7 +2436,26 @@ mod tests {
             "{live_default_stderr}"
         );
 
-        // live non-NotFound error omits hints.
+        // live PermissionDenied config error includes readability hint and -i <iface> option.
+        let mut live_perm_err = Vec::new();
+        write_live_config_error(
+            &mut live_perm_err,
+            &ConfigError::Io {
+                path: PathBuf::from(DEFAULT_CONFIG_PATH),
+                message: "Permission denied (os error 13)".to_string(),
+                not_found: false,
+                permission_denied: true,
+            },
+        );
+        let live_perm_stderr = String::from_utf8(live_perm_err).unwrap();
+        assert!(live_perm_stderr.contains("(hint: "), "{live_perm_stderr}");
+        assert!(live_perm_stderr.contains("0644"), "{live_perm_stderr}");
+        assert!(
+            live_perm_stderr.contains("netledger live -i <iface>"),
+            "{live_perm_stderr}"
+        );
+
+        // live non-NotFound / non-PermissionDenied error omits hints.
         let mut live_non_missing_err = Vec::new();
         write_live_config_error(
             &mut live_non_missing_err,
@@ -2400,6 +2463,7 @@ mod tests {
                 path: PathBuf::from(DEFAULT_CONFIG_PATH),
                 message: "Is a directory (os error 21)".to_string(),
                 not_found: false,
+                permission_denied: false,
             },
         );
         let live_non_missing_stderr = String::from_utf8(live_non_missing_err).unwrap();
@@ -3831,6 +3895,7 @@ mod tests {
             "/var/lib/netledger",
             &DataDirStatus::NotWritable {
                 reason: "Permission denied".to_string(),
+                permission_denied: true,
             },
         );
         let default_next_str = String::from_utf8(default_next).unwrap();

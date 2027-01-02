@@ -79,6 +79,7 @@ pub enum ConfigError {
         path: PathBuf,
         message: String,
         not_found: bool,
+        permission_denied: bool,
     },
     Parse(String),
     Validation(String),
@@ -181,6 +182,7 @@ impl Config {
         let content = fs::read_to_string(path).map_err(|err| ConfigError::Io {
             path: path.to_path_buf(),
             not_found: err.kind() == std::io::ErrorKind::NotFound,
+            permission_denied: err.kind() == std::io::ErrorKind::PermissionDenied,
             message: err.to_string(),
         })?;
         Self::from_toml_str(&content)
@@ -918,6 +920,7 @@ mod tests {
             err,
             ConfigError::Io {
                 not_found: true,
+                permission_denied: false,
                 ..
             }
         ));
@@ -932,6 +935,7 @@ mod tests {
             dir_err,
             ConfigError::Io {
                 not_found: false,
+                permission_denied: false,
                 ..
             }
         ));
@@ -941,6 +945,32 @@ mod tests {
             "{dir_rendered}"
         );
         assert!(!dir_rendered.contains("-c <PATH>"), "{dir_rendered}");
+
+        if crate::check::EnvProbe::effective_uid(&crate::check::LinuxEnvProbe) != Some(0) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let unreadable = dir.join("unreadable.toml");
+            fs::write(&unreadable, "[[interfaces]]\nname = \"eth0\"\n").unwrap();
+            fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+            let perm_err = Config::load(&unreadable).unwrap_err();
+            let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+
+            assert!(matches!(
+                perm_err,
+                ConfigError::Io {
+                    not_found: false,
+                    permission_denied: true,
+                    ..
+                }
+            ));
+            let perm_rendered = perm_err.to_string();
+            assert!(
+                perm_rendered.contains("failed to read config"),
+                "{perm_rendered}"
+            );
+            assert!(perm_rendered.contains("unreadable.toml"), "{perm_rendered}");
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 
