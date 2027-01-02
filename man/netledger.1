@@ -528,13 +528,24 @@ When omitted, all configured interfaces are exported.
 .BI \-\-output " PATH"
 Atomically write the rendered Prometheus metrics to
 .I PATH
-(temporary file,
+(temporary file with mode
+.BR 0644 ,
 .BR fsync (2),
 atomic
 .BR rename (2),
 and parent directory
 .BR fsync (2))
 instead of standard output.
+Mode
+.B 0644
+is applied explicitly so cross-user
+.B node_exporter
+textfile collectors can read the output even under a restrictive
+.BR umask (2).
+.I PATH
+must be a
+.B .prom
+file path, not a directory.
 .TP
 .BR \-h ", " \-\-help
 Print help for
