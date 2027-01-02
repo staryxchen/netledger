@@ -34,6 +34,8 @@ jobs:
           shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
+      - name: Check BPF crate formatting
+        run: cargo fmt --check --manifest-path netledger-ebpf/Cargo.toml
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - name: Install shellcheck
@@ -162,7 +164,6 @@ jobs:
           set -euo pipefail
           rustup update stable --no-self-update
           rustup default stable
-          rustup component add rustfmt
           rustup target add x86_64-unknown-linux-musl
           missing_pkgs=()
           command -v zstd >/dev/null 2>&1 || missing_pkgs+=(zstd)
@@ -181,8 +182,6 @@ jobs:
             netledger-ebpf -> ../target
       - name: Cache eBPF toolchain
         uses: ./.github/actions/cache-ebpf-toolchain
-      - name: Check BPF crate formatting
-        run: cargo fmt --check --manifest-path netledger-ebpf/Cargo.toml
       - name: Build feature-on amd64 musl binary
         env:
           NETLEDGER_VERSION: dev

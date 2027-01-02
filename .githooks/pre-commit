@@ -6,5 +6,6 @@ repo_root="$(git rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "${BASH
 cd "$repo_root"
 
 cargo fmt --check
+cargo fmt --check --manifest-path netledger-ebpf/Cargo.toml
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ./scripts/verify-repo.sh
