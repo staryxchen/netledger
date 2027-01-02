@@ -2796,7 +2796,7 @@ eth1\t00000000\t0100A8C0\t0003\t0\t0\t10
         );
 
         // 4. Unknown UID (None, like MockProbe default) -> no non-root note.
-        let none_uid_probe = DataDirUidProbe {
+        let unknown_probe = DataDirUidProbe {
             uid: None,
             exe: Some(exe.clone()),
             status: DataDirStatus::NotWritable {
@@ -2804,12 +2804,12 @@ eth1\t00000000\t0100A8C0\t0003\t0\t0\t10
                 permission_denied: true,
             },
         };
-        let none_uid_report = run_check(&cfg_path, &none_uid_probe);
-        assert!(!none_uid_report.ok);
+        let unknown_report = run_check(&cfg_path, &unknown_probe);
+        assert!(!unknown_report.ok);
         assert!(
-            none_uid_report.notes.is_empty(),
+            unknown_report.notes.is_empty(),
             "{:?}",
-            none_uid_report.notes
+            unknown_report.notes
         );
 
         let _ = fs::remove_file(&cfg_path);
