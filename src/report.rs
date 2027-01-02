@@ -5826,4 +5826,246 @@ units = ["app.service"]
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn status_table_switches_to_compact_separator_at_4_digit_iec_widths() {
+        let gib_1023_99: u64 = 1_099_500_890_358; // formats as "1023.99 GiB" (11 chars)
+        let rate_1023_99_kib_day: u64 = 90_596_081_664; // over 86,400s -> "1023.99 KiB/s" (13 chars)
+        let half_gib_1023_99: u64 = gib_1023_99 / 2; // over 43,200s -> estimated "1023.99 GiB" (11 chars)
+        let cycle_fill: u64 = gib_1023_99 - rate_1023_99_kib_day - half_gib_1023_99;
+
+        let make_cursor = |wall_time: &str| EntityCursor {
+            boot_id: "b1".to_string(),
+            generation_id: 1,
+            boot_time_ns: 100,
+            wall_time: wall_time.to_string(),
+            rx_bytes: 0,
+            tx_bytes: 0,
+            missing: false,
+        };
+
+        let is_summary_row = |line: &str| {
+            let trimmed = line.trim_start();
+            line.starts_with("  ")
+                && (trimmed.starts_with("rx")
+                    || trimmed.starts_with("yesterday:")
+                    || trimmed.starts_with("today:")
+                    || trimmed.starts_with("prev cycle:")
+                    || trimmed.starts_with("cycle:")
+                    || trimmed.starts_with("all-time:")
+                    || trimmed.starts_with("2026-"))
+        };
+
+        let assert_compact_aligned = |table: &str, expected_row_len: usize| {
+            for line in table.lines() {
+                assert!(
+                    line.len() <= 80,
+                    "status line exceeded 80 cols ({} chars): {line:?}\n{table}",
+                    line.len()
+                );
+            }
+            let summary_rows: Vec<&str> =
+                table.lines().filter(|line| is_summary_row(line)).collect();
+            assert!(!summary_rows.is_empty(), "{table}");
+            // Expected separator offsets for [11, 11, 11, 13, 11] with 2-space separator:
+            // prefix = 2 + label_width + 1; sep_i starts right after each column.
+            let label_width = expected_row_len - 11 - 57;
+            let sep_offsets = [
+                2 + label_width + 1 + 11,
+                2 + label_width + 1 + 11 + 2 + 11,
+                2 + label_width + 1 + 11 + 2 + 11 + 2 + 11,
+                2 + label_width + 1 + 11 + 2 + 11 + 2 + 11 + 2 + 13,
+            ];
+            for row in &summary_rows {
+                assert_eq!(row.len(), expected_row_len, "row={row:?}\n{table}");
+                assert!(!row.contains(" / "), "row={row:?}\n{table}");
+                for &offset in &sep_offsets {
+                    assert_eq!(&row[offset..offset + 2], "  ", "row={row:?}\n{table}");
+                }
+            }
+        };
+
+        // 1. Default calendar-month cycle (label_width = 10 from "yesterday:") -> 78 cols.
+        let dir_default = temp_dir("status-80col-default");
+        let cfg_default = test_config(&dir_default, "UTC");
+        let store_default = LedgerStore::new(&dir_default);
+        let lock = store_default.lock_exclusive().unwrap();
+
+        let d_prev = Date::constant(2026, 11, 20);
+        let d_cur_early = Date::constant(2026, 12, 1);
+        let d_yest = Date::constant(2026, 12, 15);
+        let d_today = Date::constant(2026, 12, 16);
+
+        let mut b_prev = DayBucket::new(d_prev);
+        b_prev.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(gib_1023_99, gib_1023_99),
+        );
+        let mut b_early = DayBucket::new(d_cur_early);
+        b_early.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(cycle_fill, 0),
+        );
+        let mut b_yest = DayBucket::new(d_yest);
+        b_yest.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(rate_1023_99_kib_day / 2, rate_1023_99_kib_day / 2),
+        );
+        let mut b_today = DayBucket::new(d_today);
+        b_today.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(0, half_gib_1023_99),
+        );
+
+        let now_str = "2026-12-16T12:00:00Z";
+        let mut state_default = CurrentState::empty();
+        state_default.seq = 1;
+        state_default.updated_at = Some(now_str.to_string());
+        state_default.active_day = Some(b_today);
+        state_default
+            .cursors
+            .interfaces
+            .insert("eth0".to_string(), make_cursor(now_str));
+        store_default
+            .commit(
+                &lock,
+                &BTreeMap::from([(d_prev, b_prev), (d_cur_early, b_early), (d_yest, b_yest)]),
+                &state_default,
+            )
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = now_str.parse().unwrap();
+        let default_table = build_status(&cfg_default, None, now, &store_default)
+            .unwrap()
+            .render_table(&cfg_default.timezone());
+        assert!(default_table.contains("1023.99 GiB"), "{default_table}");
+        assert!(default_table.contains("1023.99 KiB/s"), "{default_table}");
+        assert_compact_aligned(&default_table, 78);
+        let _ = fs::remove_dir_all(&dir_default);
+
+        // 2. Custom cycle (reset_day = 15, label_width = 11 from "prev cycle:") + status --all
+        //    with mixed high-traffic eth0 and low-traffic wg0 -> 79 cols and unified alignment.
+        let dir_custom = temp_dir("status-80col-custom-all");
+        let cfg_custom = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [billing]
+            reset_day = 15
+            "#,
+            dir_custom.display()
+        ))
+        .unwrap();
+        let store_custom = LedgerStore::new(&dir_custom);
+        let lock = store_custom.lock_exclusive().unwrap();
+
+        let d_cycle_prev = Date::constant(2026, 11, 20);
+        let d_cycle_early = Date::constant(2026, 12, 15);
+        let d_cycle_yest = Date::constant(2026, 12, 16);
+        let d_cycle_today = Date::constant(2026, 12, 17);
+
+        let mut c_prev = DayBucket::new(d_cycle_prev);
+        c_prev.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(gib_1023_99, gib_1023_99),
+        );
+        let mut c_early = DayBucket::new(d_cycle_early);
+        c_early.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(cycle_fill, 0),
+        );
+        let mut c_yest = DayBucket::new(d_cycle_yest);
+        c_yest.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(rate_1023_99_kib_day / 2, rate_1023_99_kib_day / 2),
+        );
+        c_yest.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(86_400 * 64, 86_400 * 64),
+        );
+        let mut c_today = DayBucket::new(d_cycle_today);
+        c_today.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(0, half_gib_1023_99),
+        );
+        c_today.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(1_024, 2_048),
+        );
+
+        let custom_now_str = "2026-12-17T12:00:00Z";
+        let mut state_custom = CurrentState::empty();
+        state_custom.seq = 1;
+        state_custom.updated_at = Some(custom_now_str.to_string());
+        state_custom.active_day = Some(c_today);
+        state_custom
+            .cursors
+            .interfaces
+            .insert("eth0".to_string(), make_cursor(custom_now_str));
+        state_custom
+            .cursors
+            .interfaces
+            .insert("wg0".to_string(), make_cursor(custom_now_str));
+        store_custom
+            .commit(
+                &lock,
+                &BTreeMap::from([
+                    (d_cycle_prev, c_prev),
+                    (d_cycle_early, c_early),
+                    (d_cycle_yest, c_yest),
+                ]),
+                &state_custom,
+            )
+            .unwrap();
+        drop(lock);
+
+        let custom_now: Timestamp = custom_now_str.parse().unwrap();
+        let custom_single = build_status(&cfg_custom, None, custom_now, &store_custom)
+            .unwrap()
+            .render_table(&cfg_custom.timezone());
+        assert!(custom_single.contains("prev cycle:"), "{custom_single}");
+        assert!(custom_single.contains("1023.99 GiB"), "{custom_single}");
+        assert!(custom_single.contains("1023.99 KiB/s"), "{custom_single}");
+        assert_compact_aligned(&custom_single, 79);
+
+        let custom_all = build_all_status(&cfg_custom, custom_now, &store_custom)
+            .unwrap()
+            .render_table(&cfg_custom.timezone());
+        assert!(custom_all.contains("eth0 [primary]"), "{custom_all}");
+        assert!(custom_all.contains("wg0 (UTC,"), "{custom_all}");
+        assert_compact_aligned(&custom_all, 79);
+
+        // Regular low-traffic single interface keeps the default " / " separator.
+        let wg0_single = build_status(&cfg_custom, Some("wg0"), custom_now, &store_custom)
+            .unwrap()
+            .render_table(&cfg_custom.timezone());
+        let wg0_rows: Vec<&str> = wg0_single
+            .lines()
+            .filter(|line| is_summary_row(line))
+            .collect();
+        assert!(!wg0_rows.is_empty(), "{wg0_single}");
+        let expected_slashes = slash_separator_positions(wg0_rows[0]);
+        assert_eq!(expected_slashes.len(), 4, "{wg0_single}");
+        for row in &wg0_rows {
+            assert!(row.len() <= 80, "{wg0_single}");
+            assert_eq!(
+                slash_separator_positions(row),
+                expected_slashes,
+                "{wg0_single}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir_custom);
+    }
 }
