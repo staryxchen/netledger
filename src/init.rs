@@ -44,6 +44,13 @@ pub(crate) fn missing_config_hint(path: &Path) -> String {
     }
 }
 
+pub(crate) fn unreadable_config_hint(path: &Path) -> String {
+    format!(
+        "ensure '{}' is readable by the current user and netledger (for example, mode 0644)",
+        path.display()
+    )
+}
+
 fn format_toml_basic_string(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');

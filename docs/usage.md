@@ -69,7 +69,7 @@ netledger check-config
 netledger -c /path/to/config.toml check-config --json
 ```
 
-配置解析失败、时区不合法或 unit 名不合法时，退出码是 1。`/proc/net/dev` 读不到也是 1。`data_dir` 已经存在，但不是目录、不能写，或者是悬空符号链接，同样是 1。配置文件缺失时退出码仍为 1（不会降级为警告），但会在文本输出与 `--json` 输出的 `notes` 字段中附带 `netledger init --write`（非默认路径时带 `-c <PATH>`）初始化提示；其他读取配置的子命令在配置文件缺失报错时也会附带同一提示。
+配置解析失败、时区不合法或 unit 名不合法时，退出码是 1。`/proc/net/dev` 读不到也是 1。`data_dir` 已经存在，但不是目录、不能写，或者是悬空符号链接，同样是 1。配置文件缺失时退出码仍为 1（不会降级为警告），但会在文本输出与 `--json` 输出的 `notes` 字段中附带 `netledger init --write`（非默认路径时带 `-c <PATH>`）初始化提示；其他读取配置的子命令在配置文件缺失报错时也会附带同一提示。配置文件因权限拒绝无法读取时退出码同样为 1，并会在文本输出与 `--json` 输出的 `notes` 字段中提示确认配置文件对当前用户及 `netledger` 可读（例如 `0644`）；其他读取配置的子命令遇到配置文件权限拒绝时也会附带同一提示。以非 `root` 身份运行 `check-config` 且 `data_dir` 因权限拒绝不可写时，退出码仍为 1，并会在文本输出与 `--json` 输出的 `notes` 字段中说明生产数据目录默认归属 `netledger:netledger`（`0755`），建议不要盲目放宽目录权限，改用 `su -s /bin/sh netledger -c '<netledger> check-config [-c <PATH>]'` 以 `User=netledger` 身份复验。
 
 摘要部分会同时展示 `data_dir`、`timezone`、`interfaces` 和 `services`（开关状态与已配置 unit 列表）；配置了非默认 `[billing]` 时也会展示 `billing` 摘要。`--json` 输出中的 `summary.services` 包含 `enabled` 和 `units` 字段，非默认账单配置时附带 `summary.billing`，`schema_version` 保持为 1。
 

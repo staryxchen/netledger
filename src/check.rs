@@ -30,24 +30,33 @@ unsafe extern "C" {
     fn geteuid() -> std::ffi::c_uint;
 }
 
-fn check_effective_dir_writable(path: &Path) -> Result<(), String> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| "path contains interior NUL byte".to_string())?;
+fn check_effective_dir_writable(path: &Path) -> Result<(), std::io::Error> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path contains interior NUL byte",
+        )
+    })?;
     // SAFETY: `c_path` is a valid NUL-terminated string for the duration of the syscall.
     let rc = unsafe { faccessat(AT_FDCWD, c_path.as_ptr(), W_OK | X_OK, AT_EACCESS) };
     if rc == 0 {
         Ok(())
     } else {
-        Err(std::io::Error::last_os_error().to_string())
+        Err(std::io::Error::last_os_error())
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataDirStatus {
     Writable,
-    Creatable { parent: PathBuf },
+    Creatable {
+        parent: PathBuf,
+    },
     NotADirectory,
-    NotWritable { reason: String },
+    NotWritable {
+        reason: String,
+        permission_denied: bool,
+    },
 }
 
 /// Read-only facts for `services.enabled = true`. Nothing here loads a BPF program.
@@ -464,6 +473,7 @@ fn probe_data_dir(path: &Path) -> DataDirStatus {
             Err(err) => {
                 return DataDirStatus::NotWritable {
                     reason: format!("cannot resolve relative path: {err}"),
+                    permission_denied: false,
                 };
             }
         }
@@ -479,10 +489,14 @@ fn probe_data_dir(path: &Path) -> DataDirStatus {
             if let Err(err) = fs::read_dir(&resolved) {
                 return DataDirStatus::NotWritable {
                     reason: format!("directory is not readable: {err}"),
+                    permission_denied: err.kind() == std::io::ErrorKind::PermissionDenied,
                 };
             }
-            if let Err(reason) = check_effective_dir_writable(&resolved) {
-                return DataDirStatus::NotWritable { reason };
+            if let Err(err) = check_effective_dir_writable(&resolved) {
+                return DataDirStatus::NotWritable {
+                    reason: err.to_string(),
+                    permission_denied: err.kind() == std::io::ErrorKind::PermissionDenied,
+                };
             }
             DataDirStatus::Writable
         }
@@ -490,6 +504,7 @@ fn probe_data_dir(path: &Path) -> DataDirStatus {
             if fs::symlink_metadata(&resolved).is_ok() {
                 return DataDirStatus::NotWritable {
                     reason: "path is a dangling symlink".to_string(),
+                    permission_denied: false,
                 };
             }
             let mut ancestor = resolved.parent();
@@ -505,14 +520,17 @@ fn probe_data_dir(path: &Path) -> DataDirStatus {
                                     "ancestor '{}' is not a directory",
                                     parent.display()
                                 ),
+                                permission_denied: false,
                             };
                         }
-                        if let Err(reason) = check_effective_dir_writable(parent) {
+                        if let Err(err) = check_effective_dir_writable(parent) {
                             return DataDirStatus::NotWritable {
                                 reason: format!(
-                                    "ancestor '{}' is not writable: {reason}",
+                                    "ancestor '{}' is not writable: {err}",
                                     parent.display()
                                 ),
+                                permission_denied: err.kind()
+                                    == std::io::ErrorKind::PermissionDenied,
                             };
                         }
                         return DataDirStatus::Creatable {
@@ -526,6 +544,7 @@ fn probe_data_dir(path: &Path) -> DataDirStatus {
                                     "ancestor '{}' is a dangling symlink",
                                     parent.display()
                                 ),
+                                permission_denied: false,
                             };
                         }
                         ancestor = parent.parent();
@@ -533,16 +552,19 @@ fn probe_data_dir(path: &Path) -> DataDirStatus {
                     Err(e) => {
                         return DataDirStatus::NotWritable {
                             reason: format!("cannot inspect '{}': {e}", parent.display()),
+                            permission_denied: e.kind() == std::io::ErrorKind::PermissionDenied,
                         };
                     }
                 }
             }
             DataDirStatus::NotWritable {
                 reason: "no existing parent directory found".to_string(),
+                permission_denied: false,
             }
         }
         Err(err) => DataDirStatus::NotWritable {
             reason: err.to_string(),
+            permission_denied: err.kind() == std::io::ErrorKind::PermissionDenied,
         },
     }
 }
@@ -666,6 +688,14 @@ pub(crate) fn format_install_data_dir_cmd(data_dir: &Path) -> String {
     )
 }
 
+fn reverify_cmd_for_probe(probe: &dyn EnvProbe, config_path: &Path) -> String {
+    let exe = probe
+        .current_exe()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_BINARY_PATH));
+    format_root_reverify_cmd(&exe, config_path)
+}
+
 pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
     let config_path = path.display().to_string();
     let cfg = match Config::load(path) {
@@ -677,6 +707,11 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
                     not_found: true,
                     ..
                 } => vec![crate::init::missing_config_hint(path)],
+                ConfigError::Io {
+                    path,
+                    permission_denied: true,
+                    ..
+                } => vec![crate::init::unreadable_config_hint(path)],
                 _ => Vec::new(),
             };
             return CheckReport {
@@ -692,6 +727,7 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
         }
     };
 
+    let mut notes = Vec::new();
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
 
@@ -719,11 +755,7 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
     }
 
     if probe.effective_uid() == Some(0) {
-        let exe = probe
-            .current_exe()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_BINARY_PATH));
-        let reverify_cmd = format_root_reverify_cmd(&exe, path);
+        let reverify_cmd = reverify_cmd_for_probe(probe, path);
         warnings.push(format!(
             "running as root (euid=0); data_dir write permissions were checked as root, not as netledger.service's User=netledger; re-verify with: {reverify_cmd}"
         ));
@@ -743,10 +775,21 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
             "data_dir '{}' exists but is not a directory",
             cfg.general.data_dir.display()
         )),
-        DataDirStatus::NotWritable { reason } => errors.push(format!(
-            "data_dir '{}' is not writable: {reason}",
-            cfg.general.data_dir.display()
-        )),
+        DataDirStatus::NotWritable {
+            reason,
+            permission_denied,
+        } => {
+            errors.push(format!(
+                "data_dir '{}' is not writable: {reason}",
+                cfg.general.data_dir.display()
+            ));
+            if permission_denied && matches!(probe.effective_uid(), Some(uid) if uid != 0) {
+                let reverify_cmd = reverify_cmd_for_probe(probe, path);
+                notes.push(format!(
+                    "production data_dir is owned by netledger:netledger (0755); avoid relaxing directory permissions and re-verify as netledger.service's User=netledger with: {reverify_cmd}"
+                ));
+            }
+        }
     }
 
     let cycle = if cfg.cycle.is_default() {
@@ -769,7 +812,8 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
         },
         cycle,
     };
-    let (attribution, notes) = attribution_check(&cfg, probe, &mut warnings);
+    let (attribution, attribution_notes) = attribution_check(&cfg, probe, &mut warnings);
+    notes.extend(attribution_notes);
 
     CheckReport {
         schema_version: REPORT_SCHEMA_VERSION,
@@ -1325,12 +1369,57 @@ mod tests {
         std::os::unix::fs::symlink(base.join("missing-target"), &dangling).unwrap();
         assert!(matches!(
             probe_data_dir(&dangling),
-            DataDirStatus::NotWritable { reason } if reason.contains("dangling symlink")
+            DataDirStatus::NotWritable {
+                reason,
+                permission_denied: false,
+            } if reason.contains("dangling symlink")
         ));
         assert!(matches!(
             probe_data_dir(&dangling.join("child")),
-            DataDirStatus::NotWritable { reason } if reason.contains("dangling symlink")
+            DataDirStatus::NotWritable {
+                reason,
+                permission_denied: false,
+            } if reason.contains("dangling symlink")
         ));
+        assert!(matches!(
+            probe_data_dir(&file_path.join("child")),
+            DataDirStatus::NotWritable {
+                reason,
+                permission_denied: false,
+            } if reason.to_ascii_lowercase().contains("not a directory")
+        ));
+
+        if LinuxEnvProbe.effective_uid() != Some(0) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ro_dir = base.join("ro-dir");
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let ro_status = probe_data_dir(&ro_dir);
+            let ro_child_status = probe_data_dir(&ro_dir.join("child"));
+            let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+
+            assert!(
+                matches!(
+                    ro_status,
+                    DataDirStatus::NotWritable {
+                        permission_denied: true,
+                        ..
+                    }
+                ),
+                "{ro_status:?}"
+            );
+            assert!(
+                matches!(
+                    ro_child_status,
+                    DataDirStatus::NotWritable {
+                        permission_denied: true,
+                        ..
+                    }
+                ),
+                "{ro_child_status:?}"
+            );
+        }
 
         let relative_missing = PathBuf::from(temp_dir("nonexistent-rel").file_name().unwrap());
         assert_eq!(
@@ -2585,5 +2674,224 @@ eth1\t00000000\t0100A8C0\t0003\t0\t0\t10
                 "{warn}"
             );
         }
+    }
+
+    #[test]
+    fn non_root_permission_denied_data_dir_emits_reverify_note_and_preserves_attribution_notes() {
+        struct DataDirUidProbe {
+            uid: Option<u32>,
+            exe: Option<PathBuf>,
+            status: DataDirStatus,
+        }
+
+        impl EnvProbe for DataDirUidProbe {
+            fn proc_net_dev_readable(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn interface_exists(&self, name: &str) -> bool {
+                name == "eth0"
+            }
+            fn check_data_dir(&self, _path: &Path) -> DataDirStatus {
+                self.status.clone()
+            }
+            fn effective_uid(&self) -> Option<u32> {
+                self.uid
+            }
+            fn current_exe(&self) -> Option<PathBuf> {
+                self.exe.clone()
+            }
+        }
+
+        let cfg_path = write_temp_config(
+            "nonroot-perm-denied",
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            "#,
+        );
+        let exe = PathBuf::from("/opt/netledger bin/netledger");
+        let expected_reverify = format_root_reverify_cmd(&exe, &cfg_path);
+
+        // 1. Non-root + permission_denied: true -> ok=false, error intact, note with User=netledger reverify cmd.
+        let nonroot_probe = DataDirUidProbe {
+            uid: Some(1000),
+            exe: Some(exe.clone()),
+            status: DataDirStatus::NotWritable {
+                reason: "Permission denied (os error 13)".to_string(),
+                permission_denied: true,
+            },
+        };
+        let report = run_check(&cfg_path, &nonroot_probe);
+        assert!(!report.ok);
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            report.errors[0].contains("Permission denied (os error 13)"),
+            "{:?}",
+            report.errors
+        );
+        assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+        assert!(
+            report.notes[0].contains("netledger:netledger (0755)"),
+            "{}",
+            report.notes[0]
+        );
+        assert!(
+            report.notes[0].contains(&expected_reverify),
+            "{}",
+            report.notes[0]
+        );
+
+        let text = report.render_text();
+        assert!(text.contains("notes:\n"), "{text}");
+        assert!(text.contains(&expected_reverify), "{text}");
+        assert!(text.contains("status: ERROR\n"), "{text}");
+
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["notes"].as_array().unwrap().len(), 1);
+        assert!(
+            json["notes"][0]
+                .as_str()
+                .unwrap()
+                .contains(&expected_reverify)
+        );
+
+        // 2. Non-permission NotWritable (e.g. EROFS) -> no non-root reverify note.
+        let erofs_probe = DataDirUidProbe {
+            uid: Some(1000),
+            exe: Some(exe.clone()),
+            status: DataDirStatus::NotWritable {
+                reason: "Read-only file system (os error 30)".to_string(),
+                permission_denied: false,
+            },
+        };
+        let erofs_report = run_check(&cfg_path, &erofs_probe);
+        assert!(!erofs_report.ok);
+        assert!(erofs_report.notes.is_empty(), "{:?}", erofs_report.notes);
+
+        // 3. Root (euid=0) with permission_denied: true -> root warning only, no non-root note.
+        let root_probe = DataDirUidProbe {
+            uid: Some(0),
+            exe: Some(exe.clone()),
+            status: DataDirStatus::NotWritable {
+                reason: "Permission denied (os error 13)".to_string(),
+                permission_denied: true,
+            },
+        };
+        let root_report = run_check(&cfg_path, &root_probe);
+        assert!(!root_report.ok);
+        assert!(root_report.notes.is_empty(), "{:?}", root_report.notes);
+        assert!(
+            root_report
+                .warnings
+                .iter()
+                .any(|w| w.contains(&expected_reverify)),
+            "{:?}",
+            root_report.warnings
+        );
+
+        // 4. Unknown UID (None, like MockProbe default) -> no non-root note.
+        let none_uid_probe = DataDirUidProbe {
+            uid: None,
+            exe: Some(exe.clone()),
+            status: DataDirStatus::NotWritable {
+                reason: "Permission denied (os error 13)".to_string(),
+                permission_denied: true,
+            },
+        };
+        let none_uid_report = run_check(&cfg_path, &none_uid_probe);
+        assert!(!none_uid_report.ok);
+        assert!(
+            none_uid_report.notes.is_empty(),
+            "{:?}",
+            none_uid_report.notes
+        );
+
+        let _ = fs::remove_file(&cfg_path);
+
+        // 5. services.enabled = true merges non-root reverify note with attribution notes.
+        let attr_cfg_path = write_temp_config(
+            "nonroot-perm-denied-attr",
+            r#"
+            [general]
+            data_dir = "/var/lib/netledger"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+
+            [services]
+            enabled = true
+            units = ["edge-proxy.service"]
+            "#,
+        );
+        let attr_report = run_check(&attr_cfg_path, &nonroot_probe);
+        let _ = fs::remove_file(&attr_cfg_path);
+        assert!(!attr_report.ok);
+        assert!(attr_report.notes.len() >= 4, "{:?}", attr_report.notes);
+        assert!(
+            attr_report
+                .notes
+                .iter()
+                .any(|n| n.contains("netledger:netledger (0755)")),
+            "{:?}",
+            attr_report.notes
+        );
+        assert!(
+            attr_report
+                .notes
+                .iter()
+                .any(|n| n.contains("unprivileged_bpf_disabled")),
+            "{:?}",
+            attr_report.notes
+        );
+    }
+
+    #[test]
+    fn unreadable_config_file_emits_permission_hint_note() {
+        if LinuxEnvProbe.effective_uid() == Some(0) {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("check-unreadable-cfg");
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        fs::write(&cfg_path, "[[interfaces]]\nname = \"eth0\"\n").unwrap();
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let probe = UidMockProbe { uid: Some(1000) };
+        let report = run_check(&cfg_path, &probe);
+
+        let _ = fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(!report.ok);
+        assert!(report.summary.is_none());
+        assert_eq!(report.errors.len(), 1);
+        assert!(
+            report.errors[0].contains("failed to read config"),
+            "{:?}",
+            report.errors
+        );
+        assert_eq!(report.notes.len(), 1, "{:?}", report.notes);
+        assert!(report.notes[0].contains("0644"), "{}", report.notes[0]);
+        assert!(report.notes[0].contains("netledger"), "{}", report.notes[0]);
+
+        let text = report.render_text();
+        assert!(text.contains("notes:\n"), "{text}");
+        assert!(text.contains("0644"), "{text}");
+        assert!(text.contains("status: ERROR\n"), "{text}");
+
+        let json: serde_json::Value = serde_json::from_str(&report.render_json()).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["notes"].as_array().unwrap().len(), 1);
+        assert!(json["notes"][0].as_str().unwrap().contains("0644"));
     }
 }
