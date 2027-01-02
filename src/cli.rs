@@ -6,7 +6,7 @@ use jiff::tz::TimeZone;
 
 use crate::check::{
     DataDirStatus, EnvProbe, LinuxEnvProbe, format_check_config_cmd, format_install_data_dir_cmd,
-    run_check,
+    missing_interface_warnings, run_check,
 };
 use crate::clock::{Clock, LinuxClock};
 use crate::collect;
@@ -1797,6 +1797,12 @@ where
                     return 1;
                 }
             };
+            for warning in missing_interface_warnings(
+                runtime.env_probe(),
+                interfaces.iter().map(String::as_str),
+            ) {
+                let _ = writeln!(err, "warning: {warning}");
+            }
             let source = runtime.counter_source(&interfaces);
             let interactive_tty = !json
                 && !stream
@@ -1924,14 +1930,27 @@ mod tests {
     use std::rc::Rc;
     use std::time::Duration;
 
-    struct HealthyProbe;
+    #[derive(Default)]
+    struct HealthyProbe {
+        present_interfaces: Option<Vec<String>>,
+        available_interfaces: Vec<String>,
+        available_interfaces_calls: Cell<usize>,
+    }
 
     impl EnvProbe for HealthyProbe {
         fn proc_net_dev_readable(&self) -> Result<(), String> {
             Ok(())
         }
-        fn interface_exists(&self, _name: &str) -> bool {
-            true
+        fn interface_exists(&self, name: &str) -> bool {
+            match &self.present_interfaces {
+                Some(present) => present.iter().any(|iface| iface == name),
+                None => true,
+            }
+        }
+        fn available_interfaces(&self) -> Vec<String> {
+            self.available_interfaces_calls
+                .set(self.available_interfaces_calls.get() + 1);
+            self.available_interfaces.clone()
         }
         fn check_data_dir(&self, _path: &Path) -> DataDirStatus {
             DataDirStatus::Writable
@@ -1997,7 +2016,7 @@ mod tests {
     impl MockRuntime {
         fn new(wall: &str, boot_secs: u64, samples: Vec<RawCounterSample>) -> Self {
             Self {
-                probe: HealthyProbe,
+                probe: HealthyProbe::default(),
                 clock: MockClock {
                     snap: Rc::new(RefCell::new(ClockSnapshot {
                         wall_time: wall.parse().unwrap(),
@@ -2036,6 +2055,27 @@ mod tests {
         ) -> Self {
             self.stdout_widths = RefCell::new(stdout_widths.into_iter().collect());
             self
+        }
+
+        fn with_present_interfaces<'a>(
+            mut self,
+            interfaces: impl IntoIterator<Item = &'a str>,
+        ) -> Self {
+            self.probe.present_interfaces =
+                Some(interfaces.into_iter().map(str::to_string).collect());
+            self
+        }
+
+        fn with_available_interfaces<'a>(
+            mut self,
+            interfaces: impl IntoIterator<Item = &'a str>,
+        ) -> Self {
+            self.probe.available_interfaces = interfaces.into_iter().map(str::to_string).collect();
+            self
+        }
+
+        fn available_interfaces_calls(&self) -> usize {
+            self.probe.available_interfaces_calls.get()
         }
 
         fn stdout_width_calls(&self) -> usize {
@@ -4832,6 +4872,204 @@ mod tests {
             frames[3]
         );
         assert!(frames[3].chars().count() <= 119);
+    }
+
+    #[test]
+    fn live_warns_on_stderr_with_sorted_deduped_available_interfaces_in_text_mode() {
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, Vec::new())
+            .with_present_interfaces(["enp0s3", "lo"])
+            .with_available_interfaces(["sit0", "lo", "enp0s3", "lo"]);
+        rt.push_live_step("2026-12-04T04:00:01Z", 101, Vec::new(), false);
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "nonexistent0", "--duration", "1"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert_eq!(rt.available_interfaces_calls(), 1);
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "warning: interface 'nonexistent0' not found under /sys/class/net (available: enp0s3, lo, sit0)\n"
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("interface 'nonexistent0' is not present"));
+        assert!(text.contains("nonexistent0 summary"));
+    }
+
+    #[test]
+    fn live_missing_interface_warning_preserves_json_ndjson_stdout() {
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, Vec::new())
+            .with_present_interfaces(["eth0", "lo"])
+            .with_available_interfaces(["lo", "eth0"]);
+        rt.push_live_step("2026-12-04T04:00:01Z", 101, Vec::new(), false);
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "nonexistent0", "--duration", "1", "--json"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert_eq!(rt.available_interfaces_calls(), 1);
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "warning: interface 'nonexistent0' not found under /sys/class/net (available: eth0, lo)\n"
+        );
+        let stdout_text = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = stdout_text.lines().collect();
+        assert!(!lines.is_empty());
+        for line in &lines {
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid NDJSON line {line:?}: {e}"));
+            assert!(parsed.is_object());
+        }
+        assert!(!stdout_text.contains("warning:"));
+    }
+
+    #[test]
+    fn live_missing_interface_warning_emits_once_in_interactive_tty_without_breaking_frames() {
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, Vec::new())
+            .with_stdout_tty(true)
+            .with_stdout_term(Some("xterm-256color"))
+            .with_stdout_width(Some(120))
+            .with_present_interfaces(["eth0", "lo"])
+            .with_available_interfaces(["lo", "eth0"]);
+        rt.push_live_step("2026-12-04T04:00:01Z", 101, Vec::new(), false);
+        rt.push_live_step("2026-12-04T04:00:02Z", 102, Vec::new(), false);
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "nonexistent0", "--duration", "2"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert_eq!(rt.available_interfaces_calls(), 1);
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "warning: interface 'nonexistent0' not found under /sys/class/net (available: eth0, lo)\n"
+        );
+        let text = String::from_utf8(out).unwrap();
+        let (before_summary, _) = text
+            .split_once("\n\nnonexistent0 summary")
+            .expect("TTY output must contain summary");
+        let frames: Vec<&str> = before_summary.split("\r\x1b[2K").skip(1).collect();
+        assert_eq!(frames.len(), 3);
+        assert!(frames[0].contains("waiting:"));
+        assert!(!text.contains("warning:"));
+    }
+
+    #[test]
+    fn live_multi_interface_partial_missing_warns_only_missing_and_probes_available_once() {
+        let rt = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            100,
+            vec![iface_sample("lo", 1_000, 2_000)],
+        )
+        .with_present_interfaces(["lo", "eth0"])
+        .with_available_interfaces(["eth0", "lo", "eth0"]);
+        rt.push_live_step(
+            "2026-12-04T04:00:01Z",
+            101,
+            vec![iface_sample("lo", 2_000, 4_000)],
+            false,
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "lo+nonexistent0+missing1", "--duration", "1"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert_eq!(rt.available_interfaces_calls(), 1);
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            concat!(
+                "warning: interface 'nonexistent0' not found under /sys/class/net (available: eth0, lo)\n",
+                "warning: interface 'missing1' not found under /sys/class/net (available: eth0, lo)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn live_missing_interface_warning_omits_available_suffix_when_empty() {
+        let rt = MockRuntime::new("2026-12-04T04:00:00Z", 100, Vec::new())
+            .with_present_interfaces(["eth0"])
+            .with_available_interfaces([]);
+        rt.push_live_step("2026-12-04T04:00:01Z", 101, Vec::new(), false);
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "nonexistent0", "--duration", "1"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert_eq!(rt.available_interfaces_calls(), 1);
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "warning: interface 'nonexistent0' not found under /sys/class/net\n"
+        );
+    }
+
+    #[test]
+    fn live_all_target_interfaces_present_emits_no_stderr_and_skips_available_probe() {
+        let rt = MockRuntime::new(
+            "2026-12-04T04:00:00Z",
+            100,
+            vec![
+                iface_sample("eth0", 1_000, 2_000),
+                iface_sample("lo", 500, 500),
+            ],
+        )
+        .with_present_interfaces(["eth0", "lo"])
+        .with_available_interfaces(["eth0", "lo"]);
+        rt.push_live_step(
+            "2026-12-04T04:00:01Z",
+            101,
+            vec![
+                iface_sample("eth0", 2_000, 4_000),
+                iface_sample("lo", 600, 600),
+            ],
+            false,
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                ["live", "-i", "eth0+lo", "--duration", "1"],
+                &rt,
+                &mut out,
+                &mut err
+            ),
+            0
+        );
+        assert!(err.is_empty());
+        assert_eq!(rt.available_interfaces_calls(), 0);
     }
 
     #[test]
