@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{Display, Write as _};
 use std::path::Path;
 
 use jiff::Timestamp;
@@ -104,14 +104,136 @@ fn escape_label_value(value: &str) -> String {
     out
 }
 
-fn write_gauge_header(out: &mut String, name: &str, help: &str) {
-    let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} gauge");
+#[derive(Clone, Copy)]
+enum MetricKind {
+    Gauge,
+    Counter,
 }
 
-fn write_counter_header(out: &mut String, name: &str, help: &str) {
+impl MetricKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Gauge => "gauge",
+            Self::Counter => "counter",
+        }
+    }
+}
+
+struct ConfiguredServiceMetrics {
+    unit: String,
+    today: Option<(u64, u64)>,
+    month: Option<(u64, u64)>,
+}
+
+struct TrafficMetricSpec {
+    rx_name: &'static str,
+    rx_help: &'static str,
+    tx_name: &'static str,
+    tx_help: &'static str,
+}
+
+fn write_metric_header(out: &mut String, kind: MetricKind, name: &str, help: &str) {
     let _ = writeln!(out, "# HELP {name} {help}");
-    let _ = writeln!(out, "# TYPE {name} counter");
+    let _ = writeln!(out, "# TYPE {name} {}", kind.as_str());
+}
+
+fn write_scalar_gauge<V: Display>(out: &mut String, name: &str, help: &str, value: V) {
+    write_metric_header(out, MetricKind::Gauge, name, help);
+    let _ = writeln!(out, "{name} {value}");
+}
+
+fn write_interface_metric_family<V, F>(
+    out: &mut String,
+    kind: MetricKind,
+    name: &str,
+    help: &str,
+    interfaces: &[InterfaceMetrics<'_>],
+    escaped_ifaces: &[String],
+    value_fn: F,
+) where
+    V: Display,
+    F: Fn(&InterfaceMetrics<'_>) -> V,
+{
+    write_metric_header(out, kind, name, help);
+    for (entry, iface) in interfaces.iter().zip(escaped_ifaces) {
+        let _ = writeln!(out, "{name}{{interface=\"{iface}\"}} {}", value_fn(entry));
+    }
+}
+
+fn write_quota_gauge_family<V, F>(
+    out: &mut String,
+    name: &str,
+    help: &str,
+    quota_entries: &[(&str, &QuotaStatus)],
+    value_fn: F,
+) where
+    V: Display,
+    F: Fn(&QuotaStatus) -> V,
+{
+    write_metric_header(out, MetricKind::Gauge, name, help);
+    for &(iface, quota) in quota_entries {
+        let _ = writeln!(out, "{name}{{interface=\"{iface}\"}} {}", value_fn(quota));
+    }
+}
+
+fn write_service_window_metrics<F>(
+    out: &mut String,
+    iface: &str,
+    rows: &[ConfiguredServiceMetrics],
+    spec: &TrafficMetricSpec,
+    select_window: F,
+) where
+    F: Fn(&ConfiguredServiceMetrics) -> Option<(u64, u64)>,
+{
+    if !rows.iter().any(|row| select_window(row).is_some()) {
+        return;
+    }
+
+    write_metric_header(out, MetricKind::Gauge, spec.rx_name, spec.rx_help);
+    for row in rows {
+        if let Some((rx_bytes, _)) = select_window(row) {
+            let _ = writeln!(
+                out,
+                "{}{{interface=\"{iface}\",unit=\"{}\"}} {rx_bytes}",
+                spec.rx_name, row.unit
+            );
+        }
+    }
+
+    write_metric_header(out, MetricKind::Gauge, spec.tx_name, spec.tx_help);
+    for row in rows {
+        if let Some((_, tx_bytes)) = select_window(row) {
+            let _ = writeln!(
+                out,
+                "{}{{interface=\"{iface}\",unit=\"{}\"}} {tx_bytes}",
+                spec.tx_name, row.unit
+            );
+        }
+    }
+}
+
+fn write_unattributed_window_metrics(
+    out: &mut String,
+    iface: &str,
+    spec: &TrafficMetricSpec,
+    unattributed: Option<(i128, i128)>,
+    fallback: (u64, u64),
+    can_backfill_zero: bool,
+) {
+    let values = unattributed.or_else(|| {
+        if can_backfill_zero {
+            Some((i128::from(fallback.0), i128::from(fallback.1)))
+        } else {
+            None
+        }
+    });
+    if let Some((rx_bytes, tx_bytes)) = values {
+        write_metric_header(out, MetricKind::Gauge, spec.rx_name, spec.rx_help);
+        let _ = writeln!(out, "{}{{interface=\"{iface}\"}} {rx_bytes}", spec.rx_name);
+
+        write_metric_header(out, MetricKind::Gauge, spec.tx_name, spec.tx_help);
+        let _ = writeln!(out, "{}{{interface=\"{iface}\"}} {tx_bytes}", spec.tx_name);
+    }
 }
 
 fn bool_metric(flag: bool) -> u8 {
@@ -156,33 +278,23 @@ fn render_metrics_view(view: &MetricsView<'_>, config: &Config) -> String {
     let mut out = String::new();
 
     // 1. Ledger freshness and staleness metrics.
-    write_gauge_header(
+    write_scalar_gauge(
         &mut out,
         "netledger_ledger_updated_timestamp_seconds",
         "Unix timestamp in seconds when persisted statistics were last updated (0 if no samples yet).",
+        parse_updated_timestamp_secs(view.updated_at),
     );
-    let _ = writeln!(
-        out,
-        "netledger_ledger_updated_timestamp_seconds {}",
-        parse_updated_timestamp_secs(view.updated_at)
-    );
-
-    write_gauge_header(
+    write_scalar_gauge(
         &mut out,
         "netledger_ledger_stale",
         "Whether persisted statistics are stale (1 if stale, 0 otherwise).",
+        bool_metric(view.stale),
     );
-    let _ = writeln!(out, "netledger_ledger_stale {}", bool_metric(view.stale));
-
-    write_gauge_header(
+    write_scalar_gauge(
         &mut out,
         "netledger_ledger_stale_age_seconds",
         "Age in seconds since the last update when stale (0 when not stale).",
-    );
-    let _ = writeln!(
-        out,
-        "netledger_ledger_stale_age_seconds {}",
-        view.stale_age_seconds.unwrap_or(0)
+        view.stale_age_seconds.unwrap_or(0),
     );
 
     // Pre-escape interface labels once.
@@ -194,135 +306,96 @@ fn render_metrics_view(view: &MetricsView<'_>, config: &Config) -> String {
 
     // 2. Interface missing & traffic metrics.
     if !view.interfaces.is_empty() {
-        write_gauge_header(
+        write_interface_metric_family(
             &mut out,
+            MetricKind::Gauge,
             "netledger_interface_missing",
             "Whether the configured network interface is currently missing (1 if missing, 0 otherwise).",
+            &view.interfaces,
+            &escaped_ifaces,
+            |entry| bool_metric(entry.missing),
         );
-        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
-            let _ = writeln!(
-                out,
-                "netledger_interface_missing{{interface=\"{iface}\"}} {}",
-                bool_metric(entry.missing)
-            );
-        }
-
-        write_gauge_header(
+        write_interface_metric_family(
             &mut out,
+            MetricKind::Gauge,
             "netledger_interface_today_rx_bytes",
             "Received bytes on the interface for the current day.",
+            &view.interfaces,
+            &escaped_ifaces,
+            |entry| entry.today.rx_bytes,
         );
-        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
-            let _ = writeln!(
-                out,
-                "netledger_interface_today_rx_bytes{{interface=\"{iface}\"}} {}",
-                entry.today.rx_bytes
-            );
-        }
-
-        write_gauge_header(
+        write_interface_metric_family(
             &mut out,
+            MetricKind::Gauge,
             "netledger_interface_today_tx_bytes",
             "Transmitted bytes on the interface for the current day.",
+            &view.interfaces,
+            &escaped_ifaces,
+            |entry| entry.today.tx_bytes,
         );
-        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
-            let _ = writeln!(
-                out,
-                "netledger_interface_today_tx_bytes{{interface=\"{iface}\"}} {}",
-                entry.today.tx_bytes
-            );
-        }
-
-        write_gauge_header(
+        write_interface_metric_family(
             &mut out,
+            MetricKind::Gauge,
             "netledger_interface_today_total_bytes",
             "Total received and transmitted bytes on the interface for the current day.",
+            &view.interfaces,
+            &escaped_ifaces,
+            |entry| entry.today.total_bytes,
         );
-        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
-            let _ = writeln!(
-                out,
-                "netledger_interface_today_total_bytes{{interface=\"{iface}\"}} {}",
-                entry.today.total_bytes
-            );
-        }
-
-        write_gauge_header(
+        write_interface_metric_family(
             &mut out,
+            MetricKind::Gauge,
             "netledger_interface_cycle_rx_bytes",
             "Received bytes on the interface for the current cycle or calendar month.",
+            &view.interfaces,
+            &escaped_ifaces,
+            |entry| entry.month.rx_bytes,
         );
-        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
-            let _ = writeln!(
-                out,
-                "netledger_interface_cycle_rx_bytes{{interface=\"{iface}\"}} {}",
-                entry.month.rx_bytes
-            );
-        }
-
-        write_gauge_header(
+        write_interface_metric_family(
             &mut out,
+            MetricKind::Gauge,
             "netledger_interface_cycle_tx_bytes",
             "Transmitted bytes on the interface for the current cycle or calendar month.",
+            &view.interfaces,
+            &escaped_ifaces,
+            |entry| entry.month.tx_bytes,
         );
-        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
-            let _ = writeln!(
-                out,
-                "netledger_interface_cycle_tx_bytes{{interface=\"{iface}\"}} {}",
-                entry.month.tx_bytes
-            );
-        }
-
-        write_gauge_header(
+        write_interface_metric_family(
             &mut out,
+            MetricKind::Gauge,
             "netledger_interface_cycle_total_bytes",
             "Total received and transmitted bytes on the interface for the current cycle or calendar month.",
+            &view.interfaces,
+            &escaped_ifaces,
+            |entry| entry.month.total_bytes,
         );
-        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
-            let _ = writeln!(
-                out,
-                "netledger_interface_cycle_total_bytes{{interface=\"{iface}\"}} {}",
-                entry.month.total_bytes
-            );
-        }
-
-        write_counter_header(
+        write_interface_metric_family(
             &mut out,
+            MetricKind::Counter,
             "netledger_interface_rx_bytes_total",
             "Cumulative received bytes on the interface since tracking started.",
+            &view.interfaces,
+            &escaped_ifaces,
+            |entry| entry.all_time.map_or(0, |a| a.rx_bytes),
         );
-        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
-            let _ = writeln!(
-                out,
-                "netledger_interface_rx_bytes_total{{interface=\"{iface}\"}} {}",
-                entry.all_time.map_or(0, |a| a.rx_bytes)
-            );
-        }
-
-        write_counter_header(
+        write_interface_metric_family(
             &mut out,
+            MetricKind::Counter,
             "netledger_interface_tx_bytes_total",
             "Cumulative transmitted bytes on the interface since tracking started.",
+            &view.interfaces,
+            &escaped_ifaces,
+            |entry| entry.all_time.map_or(0, |a| a.tx_bytes),
         );
-        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
-            let _ = writeln!(
-                out,
-                "netledger_interface_tx_bytes_total{{interface=\"{iface}\"}} {}",
-                entry.all_time.map_or(0, |a| a.tx_bytes)
-            );
-        }
-
-        write_counter_header(
+        write_interface_metric_family(
             &mut out,
+            MetricKind::Counter,
             "netledger_interface_bytes_total",
             "Cumulative total received and transmitted bytes on the interface since tracking started.",
+            &view.interfaces,
+            &escaped_ifaces,
+            |entry| entry.all_time.map_or(0, |a| a.total_bytes),
         );
-        for (entry, iface) in view.interfaces.iter().zip(&escaped_ifaces) {
-            let _ = writeln!(
-                out,
-                "netledger_interface_bytes_total{{interface=\"{iface}\"}} {}",
-                entry.all_time.map_or(0, |a| a.total_bytes)
-            );
-        }
     }
 
     // 3. Optional quota metrics.
@@ -333,55 +406,40 @@ fn render_metrics_view(view: &MetricsView<'_>, config: &Config) -> String {
         .filter_map(|(entry, iface)| entry.quota.map(|q| (iface.as_str(), q)))
         .collect();
     if !quota_entries.is_empty() {
-        write_gauge_header(
+        write_quota_gauge_family(
             &mut out,
             "netledger_quota_limit_bytes",
             "Configured monthly quota limit in bytes.",
+            &quota_entries,
+            |quota| quota.limit_bytes,
         );
-        for &(iface, quota) in &quota_entries {
-            let _ = writeln!(
-                out,
-                "netledger_quota_limit_bytes{{interface=\"{iface}\"}} {}",
-                quota.limit_bytes
-            );
-        }
-
-        write_gauge_header(
+        write_quota_gauge_family(
             &mut out,
             "netledger_quota_used_bytes",
             "Current cycle traffic used against the configured monthly quota in bytes.",
+            &quota_entries,
+            |quota| quota.used_bytes,
         );
-        for &(iface, quota) in &quota_entries {
-            let _ = writeln!(
-                out,
-                "netledger_quota_used_bytes{{interface=\"{iface}\"}} {}",
-                quota.used_bytes
-            );
-        }
-
-        write_gauge_header(
+        write_quota_gauge_family(
             &mut out,
             "netledger_quota_used_ratio",
             "Ratio of current cycle traffic used to the configured monthly quota.",
+            &quota_entries,
+            quota_used_ratio,
         );
-        for &(iface, quota) in &quota_entries {
-            let _ = writeln!(
-                out,
-                "netledger_quota_used_ratio{{interface=\"{iface}\"}} {}",
-                quota_used_ratio(quota)
-            );
-        }
 
-        write_gauge_header(
+        let quota_status_metric = "netledger_quota_status";
+        write_metric_header(
             &mut out,
-            "netledger_quota_status",
+            MetricKind::Gauge,
+            quota_status_metric,
             "Current monthly quota status (1 for active state, 0 otherwise).",
         );
         for &(iface, quota) in &quota_entries {
             for &(level, state_label) in &QUOTA_STATES {
                 let _ = writeln!(
                     out,
-                    "netledger_quota_status{{interface=\"{iface}\",status=\"{state_label}\"}} {}",
+                    "{quota_status_metric}{{interface=\"{iface}\",status=\"{state_label}\"}} {}",
                     bool_metric(quota.state == level)
                 );
             }
@@ -398,15 +456,17 @@ fn render_metrics_view(view: &MetricsView<'_>, config: &Config) -> String {
 
         if let Some((entry, iface)) = primary_entry {
             let bpf_status = resolve_bpf_status(&config.general.data_dir, entry.collect_health);
-            write_gauge_header(
+            let bpf_status_metric = "netledger_collect_bpf_status";
+            write_metric_header(
                 &mut out,
-                "netledger_collect_bpf_status",
+                MetricKind::Gauge,
+                bpf_status_metric,
                 "Resident collector eBPF service accounting health status (1 for active state, 0 otherwise).",
             );
             for state_label in BPF_STATES {
                 let _ = writeln!(
                     out,
-                    "netledger_collect_bpf_status{{status=\"{state_label}\"}} {}",
+                    "{bpf_status_metric}{{status=\"{state_label}\"}} {}",
                     bool_metric(bpf_status == state_label)
                 );
             }
@@ -421,12 +481,6 @@ fn render_metrics_view(view: &MetricsView<'_>, config: &Config) -> String {
                 .iter()
                 .map(|row| (row.unit.as_str(), row))
                 .collect();
-
-            struct ConfiguredServiceMetrics {
-                unit: String,
-                today: Option<(u64, u64)>,
-                month: Option<(u64, u64)>,
-            }
 
             let configured_rows: Vec<ConfiguredServiceMetrics> = config
                 .services
@@ -458,141 +512,63 @@ fn render_metrics_view(view: &MetricsView<'_>, config: &Config) -> String {
                 })
                 .collect();
 
-            if configured_rows.iter().any(|row| row.today.is_some()) {
-                write_gauge_header(
-                    &mut out,
-                    "netledger_service_today_rx_bytes",
-                    "Received bytes attributed to a configured systemd unit on the primary interface for the current day.",
-                );
-                for row in &configured_rows {
-                    if let Some((rx_bytes, _)) = row.today {
-                        let _ = writeln!(
-                            out,
-                            "netledger_service_today_rx_bytes{{interface=\"{iface}\",unit=\"{}\"}} {rx_bytes}",
-                            row.unit
-                        );
-                    }
-                }
+            write_service_window_metrics(
+                &mut out,
+                iface,
+                &configured_rows,
+                &TrafficMetricSpec {
+                    rx_name: "netledger_service_today_rx_bytes",
+                    rx_help: "Received bytes attributed to a configured systemd unit on the primary interface for the current day.",
+                    tx_name: "netledger_service_today_tx_bytes",
+                    tx_help: "Transmitted bytes attributed to a configured systemd unit on the primary interface for the current day.",
+                },
+                |row| row.today,
+            );
+            write_service_window_metrics(
+                &mut out,
+                iface,
+                &configured_rows,
+                &TrafficMetricSpec {
+                    rx_name: "netledger_service_cycle_rx_bytes",
+                    rx_help: "Received bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.",
+                    tx_name: "netledger_service_cycle_tx_bytes",
+                    tx_help: "Transmitted bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.",
+                },
+                |row| row.month,
+            );
 
-                write_gauge_header(
-                    &mut out,
-                    "netledger_service_today_tx_bytes",
-                    "Transmitted bytes attributed to a configured systemd unit on the primary interface for the current day.",
-                );
-                for row in &configured_rows {
-                    if let Some((_, tx_bytes)) = row.today {
-                        let _ = writeln!(
-                            out,
-                            "netledger_service_today_tx_bytes{{interface=\"{iface}\",unit=\"{}\"}} {tx_bytes}",
-                            row.unit
-                        );
-                    }
-                }
-            }
-
-            if configured_rows.iter().any(|row| row.month.is_some()) {
-                write_gauge_header(
-                    &mut out,
-                    "netledger_service_cycle_rx_bytes",
-                    "Received bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.",
-                );
-                for row in &configured_rows {
-                    if let Some((rx_bytes, _)) = row.month {
-                        let _ = writeln!(
-                            out,
-                            "netledger_service_cycle_rx_bytes{{interface=\"{iface}\",unit=\"{}\"}} {rx_bytes}",
-                            row.unit
-                        );
-                    }
-                }
-
-                write_gauge_header(
-                    &mut out,
-                    "netledger_service_cycle_tx_bytes",
-                    "Transmitted bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.",
-                );
-                for row in &configured_rows {
-                    if let Some((_, tx_bytes)) = row.month {
-                        let _ = writeln!(
-                            out,
-                            "netledger_service_cycle_tx_bytes{{interface=\"{iface}\",unit=\"{}\"}} {tx_bytes}",
-                            row.unit
-                        );
-                    }
-                }
-            }
-
-            let unattributed_today = entry
-                .unattributed
-                .and_then(|u| u.today)
-                .map(|c| (c.rx_bytes, c.tx_bytes))
-                .or_else(|| {
-                    if can_backfill_zero {
-                        Some((
-                            i128::from(entry.today.rx_bytes),
-                            i128::from(entry.today.tx_bytes),
-                        ))
-                    } else {
-                        None
-                    }
-                });
-            if let Some((rx_bytes, tx_bytes)) = unattributed_today {
-                write_gauge_header(
-                    &mut out,
-                    "netledger_service_unattributed_today_rx_bytes",
-                    "Signed unattributed received bytes on the primary interface for the current day.",
-                );
-                let _ = writeln!(
-                    out,
-                    "netledger_service_unattributed_today_rx_bytes{{interface=\"{iface}\"}} {rx_bytes}"
-                );
-
-                write_gauge_header(
-                    &mut out,
-                    "netledger_service_unattributed_today_tx_bytes",
-                    "Signed unattributed transmitted bytes on the primary interface for the current day.",
-                );
-                let _ = writeln!(
-                    out,
-                    "netledger_service_unattributed_today_tx_bytes{{interface=\"{iface}\"}} {tx_bytes}"
-                );
-            }
-
-            let unattributed_month = entry
-                .unattributed
-                .and_then(|u| u.month)
-                .map(|c| (c.rx_bytes, c.tx_bytes))
-                .or_else(|| {
-                    if can_backfill_zero {
-                        Some((
-                            i128::from(entry.month.rx_bytes),
-                            i128::from(entry.month.tx_bytes),
-                        ))
-                    } else {
-                        None
-                    }
-                });
-            if let Some((rx_bytes, tx_bytes)) = unattributed_month {
-                write_gauge_header(
-                    &mut out,
-                    "netledger_service_unattributed_cycle_rx_bytes",
-                    "Signed unattributed received bytes on the primary interface for the current cycle or calendar month.",
-                );
-                let _ = writeln!(
-                    out,
-                    "netledger_service_unattributed_cycle_rx_bytes{{interface=\"{iface}\"}} {rx_bytes}"
-                );
-
-                write_gauge_header(
-                    &mut out,
-                    "netledger_service_unattributed_cycle_tx_bytes",
-                    "Signed unattributed transmitted bytes on the primary interface for the current cycle or calendar month.",
-                );
-                let _ = writeln!(
-                    out,
-                    "netledger_service_unattributed_cycle_tx_bytes{{interface=\"{iface}\"}} {tx_bytes}"
-                );
-            }
+            write_unattributed_window_metrics(
+                &mut out,
+                iface,
+                &TrafficMetricSpec {
+                    rx_name: "netledger_service_unattributed_today_rx_bytes",
+                    rx_help: "Signed unattributed received bytes on the primary interface for the current day.",
+                    tx_name: "netledger_service_unattributed_today_tx_bytes",
+                    tx_help: "Signed unattributed transmitted bytes on the primary interface for the current day.",
+                },
+                entry
+                    .unattributed
+                    .and_then(|u| u.today)
+                    .map(|c| (c.rx_bytes, c.tx_bytes)),
+                (entry.today.rx_bytes, entry.today.tx_bytes),
+                can_backfill_zero,
+            );
+            write_unattributed_window_metrics(
+                &mut out,
+                iface,
+                &TrafficMetricSpec {
+                    rx_name: "netledger_service_unattributed_cycle_rx_bytes",
+                    rx_help: "Signed unattributed received bytes on the primary interface for the current cycle or calendar month.",
+                    tx_name: "netledger_service_unattributed_cycle_tx_bytes",
+                    tx_help: "Signed unattributed transmitted bytes on the primary interface for the current cycle or calendar month.",
+                },
+                entry
+                    .unattributed
+                    .and_then(|u| u.month)
+                    .map(|c| (c.rx_bytes, c.tx_bytes)),
+                (entry.month.rx_bytes, entry.month.tx_bytes),
+                can_backfill_zero,
+            );
         }
     }
 
@@ -1538,6 +1514,244 @@ mod tests {
         assert!(text.contains("netledger_interface_rx_bytes_total{interface=\"wg0\"} 4096\n"));
         assert!(text.contains("netledger_interface_tx_bytes_total{interface=\"wg0\"} 8192\n"));
         assert!(text.contains("netledger_interface_bytes_total{interface=\"wg0\"} 12288\n"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renders_all_26_metric_families_in_exact_order_and_format() {
+        let dir = temp_dir("prom-all-26-families");
+        let gib = 1024_u64.pow(3);
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+            [general]
+            data_dir = "{}"
+            timezone = "UTC"
+
+            [[interfaces]]
+            name = "eth0"
+            primary = true
+
+            [[interfaces]]
+            name = "wg0"
+            primary = false
+
+            [billing]
+            monthly_quota_gib = 10
+            warn_percent = 80
+
+            [services]
+            enabled = true
+            units = ["zeta.service", "alpha.service"]
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let store = LedgerStore::new(&dir);
+
+        let mut prev_day = DayBucket::new(Date::constant(2026, 12, 3));
+        prev_day.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(2 * gib, gib),
+        );
+        prev_day.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(500, 250),
+        );
+        prev_day.add_traffic(
+            &EntityKey::Service("zeta.service".to_string()),
+            TrafficBytes::new(1_000, 400),
+        );
+
+        let mut today_bucket = DayBucket::new(Date::constant(2026, 12, 4));
+        today_bucket.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(gib, gib),
+        );
+        today_bucket.add_traffic(
+            &EntityKey::Interface("wg0".to_string()),
+            TrafficBytes::new(100, 200),
+        );
+        today_bucket.add_traffic(
+            &EntityKey::Service("zeta.service".to_string()),
+            TrafficBytes::new(600, 300),
+        );
+
+        let mut archives = BTreeMap::new();
+        archives.insert(Date::constant(2026, 12, 3), prev_day);
+
+        let mut state = CurrentState::empty();
+        state.seq = 2;
+        state.updated_at = Some("2026-12-04T12:00:00Z".to_string());
+        state.active_day = Some(today_bucket);
+
+        let lock = store.lock_exclusive().unwrap();
+        store.commit(&lock, &archives, &state).unwrap();
+        drop(lock);
+
+        write_health(
+            &dir,
+            &CollectHealth::new(BpfHealth::Ok, "", "2026-12-04T12:00:00Z"),
+        )
+        .unwrap();
+
+        let now: Timestamp = "2026-12-04T12:00:00Z".parse().unwrap();
+        let text = build_all_status(&cfg, now, &store)
+            .unwrap()
+            .render_prometheus(&cfg);
+        assert_valid_prometheus_text(&text);
+
+        let emitted_families: Vec<(&str, &str)> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("# TYPE "))
+            .map(|rest| rest.split_once(' ').unwrap())
+            .collect();
+        let expected_families: [(&str, &str); 26] = [
+            ("netledger_ledger_updated_timestamp_seconds", "gauge"),
+            ("netledger_ledger_stale", "gauge"),
+            ("netledger_ledger_stale_age_seconds", "gauge"),
+            ("netledger_interface_missing", "gauge"),
+            ("netledger_interface_today_rx_bytes", "gauge"),
+            ("netledger_interface_today_tx_bytes", "gauge"),
+            ("netledger_interface_today_total_bytes", "gauge"),
+            ("netledger_interface_cycle_rx_bytes", "gauge"),
+            ("netledger_interface_cycle_tx_bytes", "gauge"),
+            ("netledger_interface_cycle_total_bytes", "gauge"),
+            ("netledger_interface_rx_bytes_total", "counter"),
+            ("netledger_interface_tx_bytes_total", "counter"),
+            ("netledger_interface_bytes_total", "counter"),
+            ("netledger_quota_limit_bytes", "gauge"),
+            ("netledger_quota_used_bytes", "gauge"),
+            ("netledger_quota_used_ratio", "gauge"),
+            ("netledger_quota_status", "gauge"),
+            ("netledger_collect_bpf_status", "gauge"),
+            ("netledger_service_today_rx_bytes", "gauge"),
+            ("netledger_service_today_tx_bytes", "gauge"),
+            ("netledger_service_cycle_rx_bytes", "gauge"),
+            ("netledger_service_cycle_tx_bytes", "gauge"),
+            ("netledger_service_unattributed_today_rx_bytes", "gauge"),
+            ("netledger_service_unattributed_today_tx_bytes", "gauge"),
+            ("netledger_service_unattributed_cycle_rx_bytes", "gauge"),
+            ("netledger_service_unattributed_cycle_tx_bytes", "gauge"),
+        ];
+        assert_eq!(emitted_families, expected_families);
+
+        let expected_ts = now.as_second();
+        let eth0_today_rx = gib;
+        let eth0_today_tx = gib;
+        let eth0_today_total = 2 * gib;
+        let eth0_cycle_rx = 3 * gib;
+        let eth0_cycle_tx = 2 * gib;
+        let eth0_cycle_total = 5 * gib;
+        let quota_limit = 10 * gib;
+        let unattr_today_rx = i128::from(eth0_today_rx) - 600;
+        let unattr_today_tx = i128::from(eth0_today_tx) - 300;
+        let unattr_cycle_rx = i128::from(eth0_cycle_rx) - 1_600;
+        let unattr_cycle_tx = i128::from(eth0_cycle_tx) - 700;
+
+        let expected = format!(
+            "\
+# HELP netledger_ledger_updated_timestamp_seconds Unix timestamp in seconds when persisted statistics were last updated (0 if no samples yet).
+# TYPE netledger_ledger_updated_timestamp_seconds gauge
+netledger_ledger_updated_timestamp_seconds {expected_ts}
+# HELP netledger_ledger_stale Whether persisted statistics are stale (1 if stale, 0 otherwise).
+# TYPE netledger_ledger_stale gauge
+netledger_ledger_stale 0
+# HELP netledger_ledger_stale_age_seconds Age in seconds since the last update when stale (0 when not stale).
+# TYPE netledger_ledger_stale_age_seconds gauge
+netledger_ledger_stale_age_seconds 0
+# HELP netledger_interface_missing Whether the configured network interface is currently missing (1 if missing, 0 otherwise).
+# TYPE netledger_interface_missing gauge
+netledger_interface_missing{{interface=\"eth0\"}} 0
+netledger_interface_missing{{interface=\"wg0\"}} 0
+# HELP netledger_interface_today_rx_bytes Received bytes on the interface for the current day.
+# TYPE netledger_interface_today_rx_bytes gauge
+netledger_interface_today_rx_bytes{{interface=\"eth0\"}} {eth0_today_rx}
+netledger_interface_today_rx_bytes{{interface=\"wg0\"}} 100
+# HELP netledger_interface_today_tx_bytes Transmitted bytes on the interface for the current day.
+# TYPE netledger_interface_today_tx_bytes gauge
+netledger_interface_today_tx_bytes{{interface=\"eth0\"}} {eth0_today_tx}
+netledger_interface_today_tx_bytes{{interface=\"wg0\"}} 200
+# HELP netledger_interface_today_total_bytes Total received and transmitted bytes on the interface for the current day.
+# TYPE netledger_interface_today_total_bytes gauge
+netledger_interface_today_total_bytes{{interface=\"eth0\"}} {eth0_today_total}
+netledger_interface_today_total_bytes{{interface=\"wg0\"}} 300
+# HELP netledger_interface_cycle_rx_bytes Received bytes on the interface for the current cycle or calendar month.
+# TYPE netledger_interface_cycle_rx_bytes gauge
+netledger_interface_cycle_rx_bytes{{interface=\"eth0\"}} {eth0_cycle_rx}
+netledger_interface_cycle_rx_bytes{{interface=\"wg0\"}} 600
+# HELP netledger_interface_cycle_tx_bytes Transmitted bytes on the interface for the current cycle or calendar month.
+# TYPE netledger_interface_cycle_tx_bytes gauge
+netledger_interface_cycle_tx_bytes{{interface=\"eth0\"}} {eth0_cycle_tx}
+netledger_interface_cycle_tx_bytes{{interface=\"wg0\"}} 450
+# HELP netledger_interface_cycle_total_bytes Total received and transmitted bytes on the interface for the current cycle or calendar month.
+# TYPE netledger_interface_cycle_total_bytes gauge
+netledger_interface_cycle_total_bytes{{interface=\"eth0\"}} {eth0_cycle_total}
+netledger_interface_cycle_total_bytes{{interface=\"wg0\"}} 1050
+# HELP netledger_interface_rx_bytes_total Cumulative received bytes on the interface since tracking started.
+# TYPE netledger_interface_rx_bytes_total counter
+netledger_interface_rx_bytes_total{{interface=\"eth0\"}} {eth0_cycle_rx}
+netledger_interface_rx_bytes_total{{interface=\"wg0\"}} 600
+# HELP netledger_interface_tx_bytes_total Cumulative transmitted bytes on the interface since tracking started.
+# TYPE netledger_interface_tx_bytes_total counter
+netledger_interface_tx_bytes_total{{interface=\"eth0\"}} {eth0_cycle_tx}
+netledger_interface_tx_bytes_total{{interface=\"wg0\"}} 450
+# HELP netledger_interface_bytes_total Cumulative total received and transmitted bytes on the interface since tracking started.
+# TYPE netledger_interface_bytes_total counter
+netledger_interface_bytes_total{{interface=\"eth0\"}} {eth0_cycle_total}
+netledger_interface_bytes_total{{interface=\"wg0\"}} 1050
+# HELP netledger_quota_limit_bytes Configured monthly quota limit in bytes.
+# TYPE netledger_quota_limit_bytes gauge
+netledger_quota_limit_bytes{{interface=\"eth0\"}} {quota_limit}
+# HELP netledger_quota_used_bytes Current cycle traffic used against the configured monthly quota in bytes.
+# TYPE netledger_quota_used_bytes gauge
+netledger_quota_used_bytes{{interface=\"eth0\"}} {eth0_cycle_total}
+# HELP netledger_quota_used_ratio Ratio of current cycle traffic used to the configured monthly quota.
+# TYPE netledger_quota_used_ratio gauge
+netledger_quota_used_ratio{{interface=\"eth0\"}} 0.5
+# HELP netledger_quota_status Current monthly quota status (1 for active state, 0 otherwise).
+# TYPE netledger_quota_status gauge
+netledger_quota_status{{interface=\"eth0\",status=\"ok\"}} 1
+netledger_quota_status{{interface=\"eth0\",status=\"warning\"}} 0
+netledger_quota_status{{interface=\"eth0\",status=\"exceeded\"}} 0
+# HELP netledger_collect_bpf_status Resident collector eBPF service accounting health status (1 for active state, 0 otherwise).
+# TYPE netledger_collect_bpf_status gauge
+netledger_collect_bpf_status{{status=\"ok\"}} 1
+netledger_collect_bpf_status{{status=\"degraded\"}} 0
+netledger_collect_bpf_status{{status=\"off\"}} 0
+netledger_collect_bpf_status{{status=\"unreadable\"}} 0
+netledger_collect_bpf_status{{status=\"unknown\"}} 0
+# HELP netledger_service_today_rx_bytes Received bytes attributed to a configured systemd unit on the primary interface for the current day.
+# TYPE netledger_service_today_rx_bytes gauge
+netledger_service_today_rx_bytes{{interface=\"eth0\",unit=\"zeta.service\"}} 600
+netledger_service_today_rx_bytes{{interface=\"eth0\",unit=\"alpha.service\"}} 0
+# HELP netledger_service_today_tx_bytes Transmitted bytes attributed to a configured systemd unit on the primary interface for the current day.
+# TYPE netledger_service_today_tx_bytes gauge
+netledger_service_today_tx_bytes{{interface=\"eth0\",unit=\"zeta.service\"}} 300
+netledger_service_today_tx_bytes{{interface=\"eth0\",unit=\"alpha.service\"}} 0
+# HELP netledger_service_cycle_rx_bytes Received bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.
+# TYPE netledger_service_cycle_rx_bytes gauge
+netledger_service_cycle_rx_bytes{{interface=\"eth0\",unit=\"zeta.service\"}} 1600
+netledger_service_cycle_rx_bytes{{interface=\"eth0\",unit=\"alpha.service\"}} 0
+# HELP netledger_service_cycle_tx_bytes Transmitted bytes attributed to a configured systemd unit on the primary interface for the current cycle or calendar month.
+# TYPE netledger_service_cycle_tx_bytes gauge
+netledger_service_cycle_tx_bytes{{interface=\"eth0\",unit=\"zeta.service\"}} 700
+netledger_service_cycle_tx_bytes{{interface=\"eth0\",unit=\"alpha.service\"}} 0
+# HELP netledger_service_unattributed_today_rx_bytes Signed unattributed received bytes on the primary interface for the current day.
+# TYPE netledger_service_unattributed_today_rx_bytes gauge
+netledger_service_unattributed_today_rx_bytes{{interface=\"eth0\"}} {unattr_today_rx}
+# HELP netledger_service_unattributed_today_tx_bytes Signed unattributed transmitted bytes on the primary interface for the current day.
+# TYPE netledger_service_unattributed_today_tx_bytes gauge
+netledger_service_unattributed_today_tx_bytes{{interface=\"eth0\"}} {unattr_today_tx}
+# HELP netledger_service_unattributed_cycle_rx_bytes Signed unattributed received bytes on the primary interface for the current cycle or calendar month.
+# TYPE netledger_service_unattributed_cycle_rx_bytes gauge
+netledger_service_unattributed_cycle_rx_bytes{{interface=\"eth0\"}} {unattr_cycle_rx}
+# HELP netledger_service_unattributed_cycle_tx_bytes Signed unattributed transmitted bytes on the primary interface for the current cycle or calendar month.
+# TYPE netledger_service_unattributed_cycle_tx_bytes gauge
+netledger_service_unattributed_cycle_tx_bytes{{interface=\"eth0\"}} {unattr_cycle_tx}
+"
+        );
+        assert_eq!(text, expected);
 
         let _ = fs::remove_dir_all(&dir);
     }
