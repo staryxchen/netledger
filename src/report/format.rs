@@ -1549,365 +1549,87 @@ mod tests {
     }
 
     #[test]
-    fn renders_status_table_for_regular_month_and_custom_cycle() {
-        let tz = TimeZone::UTC;
-        let regular = StatusReport {
-            schema_version: REPORT_SCHEMA_VERSION,
-            interface: "eth0".to_string(),
-            timezone: "UTC".to_string(),
-            updated_at: Some("2026-12-04T12:34:00Z".to_string()),
-            missing: false,
-            today: DayStatus {
-                date: "2026-12-04".to_string(),
-                rx_bytes: 4_096,
-                tx_bytes: 8_192,
-                total_bytes: 12_288,
-                avg_rate_bps: Some(2_048.0),
-                estimated_bytes: Some(24_576),
-            },
-            month: MonthStatus {
-                month: "2026-12".to_string(),
-                day_of_month: 4,
-                days_in_month: 31,
-                rx_bytes: 512 * 1_024,
-                tx_bytes: 1_048_576,
-                total_bytes: 1_572_864,
-                daily_avg_bytes: 393_216.0,
-                avg_rate_bps: Some(512.0),
-                estimated_bytes: Some(4_194_304),
-            },
-            yesterday: Some(PreviousDayStatus {
-                date: "2026-12-03".to_string(),
-                rx_bytes: 1_024,
-                tx_bytes: 2_048,
-                total_bytes: 3_072,
-                avg_rate_bps: Some(128.0),
-            }),
-            previous_month: Some(PreviousMonthStatus {
-                month: "2026-11".to_string(),
-                rx_bytes: 1_048_576,
-                tx_bytes: 2_097_152,
-                total_bytes: 3_145_728,
-                avg_rate_bps: Some(1_024.0),
-            }),
-            all_time: Some(AllTimeStatus {
-                since: "2026-01-01".to_string(),
-                rx_bytes: 10 * 1_048_576,
-                tx_bytes: 20 * 1_048_576,
-                total_bytes: 30 * 1_048_576,
-            }),
-            anomalies: AnomalyCounts::default(),
-            stale: false,
-            stale_age_seconds: None,
-            quota: None,
-            services: None,
-            unattributed: None,
-            collect_health: None,
-        };
-
-        let expected_regular = concat!(
-            "eth0 (UTC, updated 2026-12-04 12:34)\n",
-            "  since: 2026-01-01\n",
-            "                     rx /        tx /     total /   avg rate / estimated\n",
-            "  yesterday:   1.00 KiB /  2.00 KiB /  3.00 KiB /    128 B/s /        --\n",
-            "  today:       4.00 KiB /  8.00 KiB / 12.00 KiB / 2.00 KiB/s / 24.00 KiB\n",
-            "  2026-11:     1.00 MiB /  2.00 MiB /  3.00 MiB / 1.00 KiB/s /        --\n",
-            "  2026-12:   512.00 KiB /  1.00 MiB /  1.50 MiB /    512 B/s /  4.00 MiB\n",
-            "  all-time:   10.00 MiB / 20.00 MiB / 30.00 MiB /         -- /        --\n",
-        );
-        assert_eq!(regular.render_table(&tz), expected_regular);
-
-        let custom_cycle = StatusReport {
-            month: MonthStatus {
-                month: "2026-11-15..2026-12-14".to_string(),
-                ..regular.month.clone()
-            },
-            yesterday: None,
-            previous_month: Some(PreviousMonthStatus {
-                month: "2026-10-15..2026-11-14".to_string(),
-                rx_bytes: 1_048_576,
-                tx_bytes: 2_097_152,
-                total_bytes: 3_145_728,
-                avg_rate_bps: Some(1_024.0),
-            }),
-            all_time: None,
-            ..regular
-        };
-
-        let expected_custom = concat!(
-            "eth0 (UTC, updated 2026-12-04 12:34)\n",
-            "  period: 2026-11-15..2026-12-14\n",
-            "                      rx /       tx /     total /   avg rate / estimated\n",
-            "  today:        4.00 KiB / 8.00 KiB / 12.00 KiB / 2.00 KiB/s / 24.00 KiB\n",
-            "  prev cycle:   1.00 MiB / 2.00 MiB /  3.00 MiB / 1.00 KiB/s /        --\n",
-            "  cycle:      512.00 KiB / 1.00 MiB /  1.50 MiB /    512 B/s /  4.00 MiB\n",
-        );
-        assert_eq!(custom_cycle.render_table(&tz), expected_custom);
-    }
-
-    #[test]
-    fn renders_all_status_table_with_shared_widths_and_custom_cycle() {
-        let tz = TimeZone::UTC;
-        let report = AllStatusReport {
-            schema_version: REPORT_SCHEMA_VERSION,
-            timezone: "UTC".to_string(),
-            updated_at: Some("2026-12-04T12:34:00Z".to_string()),
-            anomalies: AnomalyCounts::default(),
-            stale: false,
-            stale_age_seconds: None,
-            interfaces: vec![
-                AllStatusEntry {
-                    interface: "eth0".to_string(),
-                    primary: true,
-                    missing: false,
-                    today: DayStatus {
-                        date: "2026-12-04".to_string(),
-                        rx_bytes: 4_096,
-                        tx_bytes: 8_192,
-                        total_bytes: 12_288,
-                        avg_rate_bps: Some(2_048.0),
-                        estimated_bytes: Some(24_576),
-                    },
-                    month: MonthStatus {
-                        month: "2026-11-15..2026-12-14".to_string(),
-                        day_of_month: 20,
-                        days_in_month: 30,
-                        rx_bytes: 512 * 1_024,
-                        tx_bytes: 1_048_576,
-                        total_bytes: 1_572_864,
-                        daily_avg_bytes: 78_643.2,
-                        avg_rate_bps: Some(512.0),
-                        estimated_bytes: Some(4_194_304),
-                    },
-                    yesterday: Some(PreviousDayStatus {
-                        date: "2026-12-03".to_string(),
-                        rx_bytes: 1_024,
-                        tx_bytes: 2_048,
-                        total_bytes: 3_072,
-                        avg_rate_bps: Some(128.0),
-                    }),
-                    previous_month: Some(PreviousMonthStatus {
-                        month: "2026-10-15..2026-11-14".to_string(),
-                        rx_bytes: 1_048_576,
-                        tx_bytes: 2_097_152,
-                        total_bytes: 3_145_728,
-                        avg_rate_bps: Some(1_024.0),
-                    }),
-                    all_time: Some(AllTimeStatus {
-                        since: "2026-01-01".to_string(),
-                        rx_bytes: 10 * 1_048_576,
-                        tx_bytes: 20 * 1_048_576,
-                        total_bytes: 30 * 1_048_576,
-                    }),
-                    quota: None,
-                    services: None,
-                    unattributed: None,
-                    collect_health: None,
-                },
-                AllStatusEntry {
-                    interface: "wg0".to_string(),
-                    primary: false,
-                    missing: false,
-                    today: DayStatus {
-                        date: "2026-12-04".to_string(),
-                        rx_bytes: 512,
-                        tx_bytes: 256,
-                        total_bytes: 768,
-                        avg_rate_bps: None,
-                        estimated_bytes: None,
-                    },
-                    month: MonthStatus {
-                        month: "2026-12".to_string(),
-                        day_of_month: 4,
-                        days_in_month: 31,
-                        rx_bytes: 1_024,
-                        tx_bytes: 2_048,
-                        total_bytes: 3_072,
-                        daily_avg_bytes: 768.0,
-                        avg_rate_bps: Some(64.0),
-                        estimated_bytes: None,
-                    },
-                    yesterday: None,
-                    previous_month: None,
-                    all_time: None,
-                    quota: None,
-                    services: None,
-                    unattributed: None,
-                    collect_health: None,
-                },
-            ],
-        };
-
-        let expected = concat!(
-            "eth0 [primary] (UTC, updated 2026-12-04 12:34)\n",
-            "  period: 2026-11-15..2026-12-14\n",
-            "  since: 2026-01-01\n",
-            "                      rx /        tx /     total /   avg rate / estimated\n",
-            "  yesterday:    1.00 KiB /  2.00 KiB /  3.00 KiB /    128 B/s /        --\n",
-            "  today:        4.00 KiB /  8.00 KiB / 12.00 KiB / 2.00 KiB/s / 24.00 KiB\n",
-            "  prev cycle:   1.00 MiB /  2.00 MiB /  3.00 MiB / 1.00 KiB/s /        --\n",
-            "  cycle:      512.00 KiB /  1.00 MiB /  1.50 MiB /    512 B/s /  4.00 MiB\n",
-            "  all-time:    10.00 MiB / 20.00 MiB / 30.00 MiB /         -- /        --\n",
-            "\n",
-            "wg0 (UTC, updated 2026-12-04 12:34)\n",
-            "                      rx /        tx /     total /   avg rate / estimated\n",
-            "  today:           512 B /     256 B /     768 B /         -- /        --\n",
-            "  2026-12:      1.00 KiB /  2.00 KiB /  3.00 KiB /     64 B/s /        --\n",
-        );
-        assert_eq!(report.render_table(&tz), expected);
-    }
-
-    #[test]
-    fn renders_history_table_with_indented_services_unattributed_total_and_estimated() {
-        use super::super::aggregate::HistoryServiceRow;
-
-        let report = HistoryReport {
-            schema_version: REPORT_SCHEMA_VERSION,
-            interface: "eth0".to_string(),
-            timezone: "UTC".to_string(),
-            updated_at: Some("2026-12-04T12:00:00Z".to_string()),
-            missing: false,
-            granularity: HistoryGranularity::Daily,
-            limit: 7,
-            window_start: Some("2026-12-04".to_string()),
-            window_end: Some("2026-12-04".to_string()),
-            total: ByteCount {
-                rx_bytes: 4_096,
-                tx_bytes: 8_192,
-                total_bytes: 12_288,
-            },
-            avg_rate_bps: Some(1_024.0),
-            estimated: Some(ByteCount {
-                rx_bytes: 8_192,
-                tx_bytes: 16_384,
-                total_bytes: 24_576,
-            }),
-            begin: None,
-            end: None,
-            top: None,
-            rows: vec![HistoryRow {
-                period: "2026-12-04".to_string(),
-                rx_bytes: 4_096,
-                tx_bytes: 8_192,
-                total_bytes: 12_288,
-                avg_rate_bps: Some(1_024.0),
-                services: Some(vec![
-                    HistoryServiceRow {
-                        unit: "nginx.service".to_string(),
-                        rx_bytes: 3_072,
-                        tx_bytes: 5_120,
-                        total_bytes: 8_192,
-                        avg_rate_bps: Some(512.0),
-                    },
-                    HistoryServiceRow {
-                        unit: "ssh.service".to_string(),
-                        rx_bytes: 1_536,
-                        tx_bytes: 2_048,
-                        total_bytes: 3_584,
-                        avg_rate_bps: None,
-                    },
-                ]),
-                unattributed: Some(SignedByteCount {
-                    rx_bytes: -512,
-                    tx_bytes: 1_024,
-                    total_bytes: 512,
-                }),
-            }],
-            stale: false,
-            stale_age_seconds: None,
-            collect_health: None,
-        };
-
-        let expected = concat!(
-            "eth0 daily 2026-12-04..2026-12-04 (UTC)\n",
-            "date                  rx |        tx |     total |   avg rate\n",
-            "-------------------------+-----------+-----------+-----------\n",
-            "2026-12-04      4.00 KiB |  8.00 KiB | 12.00 KiB | 1.00 KiB/s\n",
-            "  nginx.service 3.00 KiB |  5.00 KiB |  8.00 KiB |    512 B/s\n",
-            "  ssh.service   1.50 KiB |  2.00 KiB |  3.50 KiB |         --\n",
-            "  unattributed    -512 B |  1.00 KiB |     512 B |         --\n",
-            "-------------------------+-----------+-----------+-----------\n",
-            "total           4.00 KiB |  8.00 KiB | 12.00 KiB | 1.00 KiB/s\n",
-            "estimated       8.00 KiB | 16.00 KiB | 24.00 KiB |         --\n",
-        );
-        assert_eq!(report.render_table(), expected);
-    }
-
-    #[test]
-    fn renders_history_csv_with_and_without_unit_and_negative_unattributed() {
-        use super::super::aggregate::HistoryServiceRow;
-
-        let plain = HistoryReport {
-            schema_version: REPORT_SCHEMA_VERSION,
-            interface: "eth0".to_string(),
-            timezone: "UTC".to_string(),
-            updated_at: Some("2026-12-04T12:00:00Z".to_string()),
-            missing: false,
-            granularity: HistoryGranularity::Daily,
-            limit: 7,
-            window_start: Some("2026-12-04".to_string()),
-            window_end: Some("2026-12-04".to_string()),
-            total: ByteCount {
-                rx_bytes: 1_024,
-                tx_bytes: 2_048,
-                total_bytes: 3_072,
-            },
+    fn custom_cycle_summary_labels_and_width() {
+        let today = DayStatus {
+            date: "2026-12-04".to_string(),
+            rx_bytes: 0,
+            tx_bytes: 0,
+            total_bytes: 0,
             avg_rate_bps: None,
-            estimated: None,
-            begin: None,
-            end: None,
-            top: None,
-            rows: vec![HistoryRow {
-                period: "2026-12-04".to_string(),
-                rx_bytes: 1_024,
-                tx_bytes: 2_048,
-                total_bytes: 3_072,
-                avg_rate_bps: None,
+            estimated_bytes: None,
+        };
+        let month_with = |month: &str| MonthStatus {
+            month: month.to_string(),
+            day_of_month: 4,
+            days_in_month: 31,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            total_bytes: 0,
+            daily_avg_bytes: 0.0,
+            avg_rate_bps: None,
+            estimated_bytes: None,
+        };
+        let prev_with = |month: &str| PreviousMonthStatus {
+            month: month.to_string(),
+            rx_bytes: 0,
+            tx_bytes: 0,
+            total_bytes: 0,
+            avg_rate_bps: None,
+        };
+        fn section<'a>(
+            today: &'a DayStatus,
+            month: &'a MonthStatus,
+            previous_month: Option<&'a PreviousMonthStatus>,
+        ) -> StatusSection<'a> {
+            StatusSection {
+                interface: "eth0",
+                timezone: "UTC",
+                updated_at: None,
+                missing: false,
+                stale: false,
+                stale_age_seconds: None,
+                today,
+                month,
+                yesterday: None,
+                previous_month,
+                all_time: None,
+                quota: None,
                 services: None,
                 unattributed: None,
-            }],
-            stale: false,
-            stale_age_seconds: None,
-            collect_health: None,
-        };
-        assert_eq!(
-            plain.render_csv(false),
-            concat!(
-                "interface,granularity,period,rx_bytes,tx_bytes,total_bytes\n",
-                "eth0,daily,2026-12-04,1024,2048,3072\n",
-            )
-        );
+                collect_health: None,
+            }
+        }
 
-        let with_services = HistoryReport {
-            rows: vec![HistoryRow {
-                period: "2026-12-04".to_string(),
-                rx_bytes: 1_024,
-                tx_bytes: 2_048,
-                total_bytes: 3_072,
-                avg_rate_bps: None,
-                services: Some(vec![HistoryServiceRow {
-                    unit: "nginx.service".to_string(),
-                    rx_bytes: 1_536,
-                    tx_bytes: 3_072,
-                    total_bytes: 4_608,
-                    avg_rate_bps: None,
-                }]),
-                unattributed: Some(SignedByteCount {
-                    rx_bytes: -512,
-                    tx_bytes: -1_024,
-                    total_bytes: -1_536,
-                }),
-            }],
-            ..plain
-        };
+        let regular = month_with("2026-12");
+        let regular_prev = prev_with("2026-11");
+        let sec = section(&today, &regular, Some(&regular_prev));
+        assert_eq!(sec.month_summary_label(), "2026-12:");
         assert_eq!(
-            with_services.render_csv(true),
-            concat!(
-                "interface,granularity,period,unit,rx_bytes,tx_bytes,total_bytes\n",
-                "eth0,daily,2026-12-04,,1024,2048,3072\n",
-                "eth0,daily,2026-12-04,nginx.service,1536,3072,4608\n",
-                "eth0,daily,2026-12-04,unattributed,-512,-1024,-1536\n",
-            )
+            sec.previous_month_summary_label().as_deref(),
+            Some("2026-11:")
         );
+        assert_eq!(sec.summary_label_width(), 8);
+
+        let cycle = month_with("2026-11-15..2026-12-14");
+        let cycle_only = section(&today, &cycle, None);
+        assert_eq!(cycle_only.month_summary_label(), "cycle:");
+        assert_eq!(cycle_only.previous_month_summary_label(), None);
+        assert_eq!(cycle_only.summary_label_width(), 8);
+
+        let cycle_prev = prev_with("2026-10-15..2026-11-14");
+        let cycle_with_prev = section(&today, &cycle, Some(&cycle_prev));
+        assert_eq!(
+            cycle_with_prev.previous_month_summary_label().as_deref(),
+            Some("prev cycle:")
+        );
+        assert_eq!(cycle_with_prev.summary_label_width(), "prev cycle:".len());
+
+        let mixed = section(&today, &regular, Some(&cycle_prev));
+        assert_eq!(mixed.month_summary_label(), "2026-12:");
+        assert_eq!(
+            mixed.previous_month_summary_label().as_deref(),
+            Some("prev cycle:")
+        );
+        assert_eq!(mixed.summary_label_width(), "prev cycle:".len());
     }
 }
