@@ -13,6 +13,17 @@ _netledger_interfaces() {
   done
 }
 
+_netledger_is_value_opt() {
+  case "$1" in
+    -c|--config|-i|--interface|--timezone|--data-dir|--days|--weeks|--months|--years|--begin|--end|--top|--interval|--duration|--mode|--output)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 _netledger_complete_opt_value() {
   local opt="$1"
   local val="$2"
@@ -33,11 +44,11 @@ _netledger_complete_opt_value() {
     --mode)
       mapfile -t COMPREPLY < <(compgen -W "rate transfer" -- "$val")
       ;;
-    --timezone|--days|--weeks|--months|--years|--begin|--end|--top|--interval|--duration)
-      COMPREPLY=()
-      return 0
-      ;;
     *)
+      if _netledger_is_value_opt "$opt"; then
+        COMPREPLY=()
+        return 0
+      fi
       return 1
       ;;
   esac
@@ -162,8 +173,19 @@ _netledger_filter_opts() {
   done
 }
 
+_netledger_reply_filtered_opts() {
+  local cmd="$1"
+  local seen_opts="$2"
+  local cur="$3"
+  shift 3
+  local filtered_opts=""
+
+  _netledger_filter_opts "$cmd" "$seen_opts" "$@"
+  mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+}
+
 _netledger() {
-  local cur prev prev2 cmd i word opt val help_has_topic seen_opts filtered_opts
+  local cur prev prev2 cmd i word opt val help_has_topic seen_opts
   local commands="init sample collect status history alert live metrics check-config version help"
   local global_opts=(-c --config -V --version -h --help)
 
@@ -184,16 +206,16 @@ _netledger() {
   i=1
   while ((i < COMP_CWORD)); do
     word="${COMP_WORDS[i]}"
+    if _netledger_is_value_opt "$word"; then
+      seen_opts+="${word} "
+      if [[ "$word" == --* ]] && ((i + 1 < COMP_CWORD)) && [[ "${COMP_WORDS[i + 1]}" == "=" ]]; then
+        ((i += 3))
+      else
+        ((i += 2))
+      fi
+      continue
+    fi
     case "$word" in
-      -c|--config|-i|--interface|--timezone|--data-dir|--days|--weeks|--months|--years|--begin|--end|--top|--interval|--duration|--mode|--output)
-        seen_opts+="${word} "
-        if [[ "$word" == --* ]] && ((i + 1 < COMP_CWORD)) && [[ "${COMP_WORDS[i + 1]}" == "=" ]]; then
-          ((i += 3))
-        else
-          ((i += 2))
-        fi
-        continue
-        ;;
       --)
         break
         ;;
@@ -245,8 +267,7 @@ _netledger() {
 
   if [[ -z "$cmd" ]]; then
     if [[ "$cur" == -* ]]; then
-      _netledger_filter_opts "" "$seen_opts" "${global_opts[@]}"
-      mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+      _netledger_reply_filtered_opts "" "$seen_opts" "$cur" "${global_opts[@]}"
     else
       mapfile -t COMPREPLY < <(compgen -W "$commands" -- "$cur")
     fi
@@ -255,49 +276,35 @@ _netledger() {
 
   case "$cmd" in
     init)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --write --force --timezone --data-dir -h --help
-      mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+      _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -c --config -i --interface --write --force --timezone --data-dir -h --help
       ;;
-    sample)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config --quiet -h --help
-      mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
-      ;;
-    collect)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config --quiet -h --help
-      mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+    sample|collect)
+      _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -c --config --quiet -h --help
       ;;
     status)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --all --compact --oneline --csv --json --check-quota -h --help
-      mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+      _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -c --config -i --interface --all --compact --oneline --csv --json --check-quota -h --help
       ;;
     alert)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --estimate --fail-on-unhealthy --quiet --json -h --help
-      mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+      _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -c --config -i --interface --estimate --fail-on-unhealthy --quiet --json -h --help
       ;;
     history)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --all --days --weeks --months --years --begin --end --top --by-service --csv --json -h --help
-      mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+      _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -c --config -i --interface --all --days --weeks --months --years --begin --end --top --by-service --csv --json -h --help
       ;;
     live)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --interval --duration --mode --stream --json -h --help
-      mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+      _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -c --config -i --interface --interval --duration --mode --stream --json -h --help
       ;;
     metrics)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config -i --interface --output -h --help
-      mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+      _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -c --config -i --interface --output -h --help
       ;;
     check-config)
-      _netledger_filter_opts "$cmd" "$seen_opts" -c --config --json -h --help
-      mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+      _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -c --config --json -h --help
       ;;
     version)
-      _netledger_filter_opts "$cmd" "$seen_opts" -h --help
-      mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+      _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -h --help
       ;;
     help)
       if [[ "$cur" == -* ]]; then
-        _netledger_filter_opts "$cmd" "$seen_opts" -h --help
-        mapfile -t COMPREPLY < <(compgen -W "$filtered_opts" -- "$cur")
+        _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -h --help
       elif ((help_has_topic == 0)); then
         mapfile -t COMPREPLY < <(compgen -W "$commands" -- "$cur")
       fi
