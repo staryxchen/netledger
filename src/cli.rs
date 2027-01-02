@@ -512,38 +512,24 @@ where
     let mut output: Option<PathBuf> = None;
     let mut timezone: Option<String> = None;
     let mut data_dir: Option<String> = None;
-    let mut subcommand: Option<String> = None;
     let mut help_topic: Option<String> = None;
     let mut days: Option<u32> = None;
     let mut weeks: Option<u32> = None;
     let mut months: Option<u32> = None;
     let mut years: Option<u32> = None;
-    let mut all = false;
-    let mut write = false;
-    let mut force = false;
     let mut begin: Option<Date> = None;
     let mut end: Option<Date> = None;
     let mut top: Option<u32> = None;
     let mut interval: Option<u32> = None;
     let mut duration: Option<u32> = None;
     let mut mode: Option<LiveMode> = None;
-    let mut compact = false;
-    let mut oneline = false;
-    let mut csv = false;
-    let mut quiet = false;
-    let mut stream = false;
-    let mut json = false;
-    let mut by_service = false;
-    let mut check_quota = false;
-    let mut estimate = false;
-    let mut fail_on_unhealthy = false;
+    let mut flags = BoolFlags::default();
     let mut help = false;
     let mut version = false;
-    let mut seen_opts: Vec<(u32, &str)> = Vec::new();
+    let mut state = ArgState::new(&items);
 
-    let mut i = 0;
-    while i < items.len() {
-        let arg = items[i].as_str();
+    while state.idx < state.items.len() {
+        let arg = state.items[state.idx].as_str();
         let (flag, inline) = if arg.starts_with("--") {
             match arg.split_once('=') {
                 Some((f, v)) => (f, Some(v)),
@@ -552,244 +538,151 @@ where
         } else {
             (arg, None)
         };
+        if let Some((slot, opt_bit)) = flags.slot(flag) {
+            if inline.is_some() {
+                return Err(state.err(format!("'{flag}' does not take a value")));
+            }
+            *slot = true;
+            state.seen_opts.push((opt_bit, flag));
+            state.idx += 1;
+            continue;
+        }
         match (flag, inline) {
-            ("-h" | "--help", None) => {
+            ("-h" | "--help", inline) => {
+                if inline.is_some() {
+                    return Err(state.err(format!("'{flag}' does not take a value")));
+                }
                 help = true;
-                i += 1;
+                state.idx += 1;
             }
-            ("-V" | "--version", None) => {
+            ("-V" | "--version", inline) => {
+                if inline.is_some() {
+                    return Err(state.err(format!("'{flag}' does not take a value")));
+                }
                 version = true;
-                i += 1;
-            }
-            (
-                "--help"
-                | "--version"
-                | "--write"
-                | "--force"
-                | "--all"
-                | "--compact"
-                | "--oneline"
-                | "--csv"
-                | "--by-service"
-                | "--quiet"
-                | "--stream"
-                | "--json"
-                | "--check-quota"
-                | "--estimate"
-                | "--fail-on-unhealthy",
-                Some(_),
-            ) => {
-                return Err(parse_err(
-                    format!("'{flag}' does not take a value"),
-                    subcommand.as_deref(),
-                ));
+                state.idx += 1;
             }
             ("-c" | "--config", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                let val = state.take_value(flag, inline, false)?;
                 config_path = Some(PathBuf::from(val));
-                seen_opts.push((OPT_CONFIG, flag));
+                state.seen_opts.push((OPT_CONFIG, flag));
             }
             ("-i" | "--interface", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                let val = state.take_value(flag, inline, false)?;
                 interface = Some(val.to_string());
-                seen_opts.push((OPT_INTERFACE, flag));
+                state.seen_opts.push((OPT_INTERFACE, flag));
             }
             ("--output", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                let val = state.take_value(flag, inline, false)?;
                 output = Some(PathBuf::from(val));
-                seen_opts.push((OPT_OUTPUT, flag));
+                state.seen_opts.push((OPT_OUTPUT, flag));
             }
             ("--timezone", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                let val = state.take_value(flag, inline, false)?;
                 timezone = Some(val.to_string());
-                seen_opts.push((OPT_TIMEZONE, flag));
+                state.seen_opts.push((OPT_TIMEZONE, flag));
             }
             ("--data-dir", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
+                let val = state.take_value(flag, inline, false)?;
                 data_dir = Some(val.to_string());
-                seen_opts.push((OPT_DATA_DIR, flag));
-            }
-            ("--write", None) => {
-                write = true;
-                seen_opts.push((OPT_WRITE, flag));
-                i += 1;
-            }
-            ("--force", None) => {
-                force = true;
-                seen_opts.push((OPT_FORCE, flag));
-                i += 1;
+                state.seen_opts.push((OPT_DATA_DIR, flag));
             }
             ("--days", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
-                days = Some(
-                    parse_positive_u32(val, "--days", MAX_HISTORY_DAYS)
-                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
-                );
-                seen_opts.push((OPT_DAYS, flag));
+                days =
+                    Some(state.parse_positive_u32_opt(flag, inline, MAX_HISTORY_DAYS, OPT_DAYS)?);
             }
             ("--weeks", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
-                weeks = Some(
-                    parse_positive_u32(val, "--weeks", MAX_HISTORY_WEEKS)
-                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
-                );
-                seen_opts.push((OPT_WEEKS, flag));
+                weeks = Some(state.parse_positive_u32_opt(
+                    flag,
+                    inline,
+                    MAX_HISTORY_WEEKS,
+                    OPT_WEEKS,
+                )?);
             }
             ("--months", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
-                months = Some(
-                    parse_positive_u32(val, "--months", MAX_HISTORY_MONTHS)
-                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
-                );
-                seen_opts.push((OPT_MONTHS, flag));
+                months = Some(state.parse_positive_u32_opt(
+                    flag,
+                    inline,
+                    MAX_HISTORY_MONTHS,
+                    OPT_MONTHS,
+                )?);
             }
             ("--years", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
-                years = Some(
-                    parse_positive_u32(val, "--years", MAX_HISTORY_YEARS)
-                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
-                );
-                seen_opts.push((OPT_YEARS, flag));
-            }
-            ("--all", None) => {
-                all = true;
-                seen_opts.push((OPT_ALL, flag));
-                i += 1;
+                years = Some(state.parse_positive_u32_opt(
+                    flag,
+                    inline,
+                    MAX_HISTORY_YEARS,
+                    OPT_YEARS,
+                )?);
             }
             ("--begin", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
-                begin = Some(
-                    parse_date(val, "--begin")
-                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
-                );
-                seen_opts.push((OPT_BEGIN, flag));
+                begin = Some(state.parse_date_opt(flag, inline, OPT_BEGIN)?);
             }
             ("--end", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
-                end = Some(
-                    parse_date(val, "--end")
-                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
-                );
-                seen_opts.push((OPT_END, flag));
+                end = Some(state.parse_date_opt(flag, inline, OPT_END)?);
             }
             ("--top", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
-                top = Some(
-                    parse_positive_u32(val, "--top", MAX_HISTORY_DAYS)
-                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
-                );
-                seen_opts.push((OPT_TOP, flag));
+                top =
+                    Some(state.parse_positive_u32_opt(flag, inline, MAX_HISTORY_DAYS, OPT_TOP)?);
             }
             ("--interval", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
-                interval = Some(
-                    parse_positive_u32(val, "--interval", MAX_LIVE_INTERVAL_SECS)
-                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
-                );
-                seen_opts.push((OPT_INTERVAL, flag));
+                interval = Some(state.parse_positive_u32_opt(
+                    flag,
+                    inline,
+                    MAX_LIVE_INTERVAL_SECS,
+                    OPT_INTERVAL,
+                )?);
             }
             ("--duration", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
-                duration = Some(
-                    parse_positive_u32(val, "--duration", MAX_LIVE_DURATION_SECS)
-                        .map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
-                );
-                seen_opts.push((OPT_DURATION, flag));
+                duration = Some(state.parse_positive_u32_opt(
+                    flag,
+                    inline,
+                    MAX_LIVE_DURATION_SECS,
+                    OPT_DURATION,
+                )?);
             }
             ("--mode", inline) => {
-                let val = take_opt_value(&items, &mut i, flag, inline)
-                    .map_err(|msg| parse_err(msg, subcommand.as_deref()))?;
-                mode = Some(
-                    parse_live_mode(val).map_err(|msg| parse_err(msg, subcommand.as_deref()))?,
-                );
-                seen_opts.push((OPT_MODE, flag));
-            }
-            ("--compact", None) => {
-                compact = true;
-                seen_opts.push((OPT_COMPACT, flag));
-                i += 1;
-            }
-            ("--oneline", None) => {
-                oneline = true;
-                seen_opts.push((OPT_ONELINE, flag));
-                i += 1;
-            }
-            ("--csv", None) => {
-                csv = true;
-                seen_opts.push((OPT_CSV, flag));
-                i += 1;
-            }
-            ("--by-service", None) => {
-                by_service = true;
-                seen_opts.push((OPT_BY_SERVICE, flag));
-                i += 1;
-            }
-            ("--quiet", None) => {
-                quiet = true;
-                seen_opts.push((OPT_QUIET, flag));
-                i += 1;
-            }
-            ("--stream", None) => {
-                stream = true;
-                seen_opts.push((OPT_STREAM, flag));
-                i += 1;
-            }
-            ("--json", None) => {
-                json = true;
-                seen_opts.push((OPT_JSON, flag));
-                i += 1;
-            }
-            ("--check-quota", None) => {
-                check_quota = true;
-                seen_opts.push((OPT_CHECK_QUOTA, flag));
-                i += 1;
-            }
-            ("--estimate", None) => {
-                estimate = true;
-                seen_opts.push((OPT_ESTIMATE, flag));
-                i += 1;
-            }
-            ("--fail-on-unhealthy", None) => {
-                fail_on_unhealthy = true;
-                seen_opts.push((OPT_FAIL_ON_UNHEALTHY, flag));
-                i += 1;
+                let val = state.take_value(flag, inline, false)?;
+                mode = Some(parse_live_mode(val).map_err(|msg| state.err(msg))?);
+                state.seen_opts.push((OPT_MODE, flag));
             }
             _ if arg.starts_with('-') => {
-                return Err(parse_err(
-                    format!("unknown option '{arg}'"),
-                    subcommand.as_deref(),
-                ));
+                return Err(state.err(format!("unknown option '{arg}'")));
             }
             _ => {
-                if subcommand.is_none() {
-                    subcommand = Some(arg.to_string());
-                    i += 1;
-                } else if subcommand.as_deref() == Some("help") && help_topic.is_none() {
+                if state.subcommand.is_none() {
+                    state.subcommand = Some(arg.to_string());
+                    state.idx += 1;
+                } else if state.subcommand.as_deref() == Some("help") && help_topic.is_none() {
                     help_topic = Some(arg.to_string());
-                    i += 1;
+                    state.idx += 1;
                 } else {
-                    return Err(parse_err(
-                        format!("unexpected argument '{arg}'"),
-                        subcommand.as_deref(),
-                    ));
+                    return Err(state.err(format!("unexpected argument '{arg}'")));
                 }
             }
         }
     }
+
+    let ArgState {
+        subcommand,
+        seen_opts,
+        ..
+    } = state;
+    let BoolFlags {
+        all,
+        write,
+        force,
+        compact,
+        oneline,
+        csv,
+        quiet,
+        stream,
+        json,
+        by_service,
+        check_quota,
+        estimate,
+        fail_on_unhealthy,
+    } = flags;
 
     if help {
         let target = if subcommand.as_deref() == Some("help") {
@@ -1050,14 +943,111 @@ fn is_negative_number(token: &str) -> bool {
     !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn take_value<'a>(items: &'a [String], idx: usize, flag: &str) -> Result<&'a str, String> {
+#[derive(Default)]
+struct BoolFlags {
+    all: bool,
+    write: bool,
+    force: bool,
+    compact: bool,
+    oneline: bool,
+    csv: bool,
+    quiet: bool,
+    stream: bool,
+    json: bool,
+    by_service: bool,
+    check_quota: bool,
+    estimate: bool,
+    fail_on_unhealthy: bool,
+}
+
+impl BoolFlags {
+    fn slot(&mut self, flag: &str) -> Option<(&mut bool, u32)> {
+        match flag {
+            "--write" => Some((&mut self.write, OPT_WRITE)),
+            "--force" => Some((&mut self.force, OPT_FORCE)),
+            "--all" => Some((&mut self.all, OPT_ALL)),
+            "--compact" => Some((&mut self.compact, OPT_COMPACT)),
+            "--oneline" => Some((&mut self.oneline, OPT_ONELINE)),
+            "--csv" => Some((&mut self.csv, OPT_CSV)),
+            "--by-service" => Some((&mut self.by_service, OPT_BY_SERVICE)),
+            "--quiet" => Some((&mut self.quiet, OPT_QUIET)),
+            "--stream" => Some((&mut self.stream, OPT_STREAM)),
+            "--json" => Some((&mut self.json, OPT_JSON)),
+            "--check-quota" => Some((&mut self.check_quota, OPT_CHECK_QUOTA)),
+            "--estimate" => Some((&mut self.estimate, OPT_ESTIMATE)),
+            "--fail-on-unhealthy" => Some((&mut self.fail_on_unhealthy, OPT_FAIL_ON_UNHEALTHY)),
+            _ => None,
+        }
+    }
+}
+
+struct ArgState<'a> {
+    items: &'a [String],
+    idx: usize,
+    subcommand: Option<String>,
+    seen_opts: Vec<(u32, &'a str)>,
+}
+
+impl<'a> ArgState<'a> {
+    fn new(items: &'a [String]) -> Self {
+        Self {
+            items,
+            idx: 0,
+            subcommand: None,
+            seen_opts: Vec::new(),
+        }
+    }
+
+    fn err(&self, message: impl Into<String>) -> ParseError {
+        parse_err(message, self.subcommand.as_deref())
+    }
+
+    fn take_value(
+        &mut self,
+        flag: &'a str,
+        inline: Option<&'a str>,
+        allow_negative_num: bool,
+    ) -> Result<&'a str, ParseError> {
+        take_opt_value(self.items, &mut self.idx, flag, inline, allow_negative_num)
+            .map_err(|msg| self.err(msg))
+    }
+
+    fn parse_positive_u32_opt(
+        &mut self,
+        flag: &'a str,
+        inline: Option<&'a str>,
+        max: u32,
+        opt_bit: u32,
+    ) -> Result<u32, ParseError> {
+        let val = self.take_value(flag, inline, true)?;
+        let parsed = parse_positive_u32(val, flag, max).map_err(|msg| self.err(msg))?;
+        self.seen_opts.push((opt_bit, flag));
+        Ok(parsed)
+    }
+
+    fn parse_date_opt(
+        &mut self,
+        flag: &'a str,
+        inline: Option<&'a str>,
+        opt_bit: u32,
+    ) -> Result<Date, ParseError> {
+        let val = self.take_value(flag, inline, false)?;
+        let parsed = parse_date(val, flag).map_err(|msg| self.err(msg))?;
+        self.seen_opts.push((opt_bit, flag));
+        Ok(parsed)
+    }
+}
+
+fn take_value<'a>(
+    items: &'a [String],
+    idx: usize,
+    flag: &str,
+    allow_negative_num: bool,
+) -> Result<&'a str, String> {
     let next = items
         .get(idx + 1)
         .ok_or_else(|| format!("missing value for '{flag}'"))?;
-    let allow_negative_num = matches!(
-        flag,
-        "--days" | "--weeks" | "--months" | "--years" | "--top" | "--interval" | "--duration"
-    ) && is_negative_number(next);
+    let allow_negative_num = allow_negative_num && is_negative_number(next);
     if next.is_empty() || (next.starts_with('-') && !allow_negative_num) {
         return Err(format!("missing value for '{flag}'"));
     }
@@ -1069,6 +1059,7 @@ fn take_opt_value<'a>(
     idx: &mut usize,
     flag: &str,
     inline: Option<&'a str>,
+    allow_negative_num: bool,
 ) -> Result<&'a str, String> {
     if let Some(val) = inline {
         if val.is_empty() {
@@ -1077,7 +1068,7 @@ fn take_opt_value<'a>(
         *idx += 1;
         Ok(val)
     } else {
-        let val = take_value(items, *idx, flag)?;
+        let val = take_value(items, *idx, flag, allow_negative_num)?;
         *idx += 2;
         Ok(val)
     }
@@ -7228,5 +7219,87 @@ warn_percent = 80
         assert_eq!(lines[2], "wg0,daily,2026-12-04,100,200,300");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_inline_values_for_all_boolean_and_meta_flags() {
+        const BOOL_FLAGS: [&str; 15] = [
+            "--help",
+            "--version",
+            "--write",
+            "--force",
+            "--all",
+            "--compact",
+            "--oneline",
+            "--csv",
+            "--by-service",
+            "--quiet",
+            "--stream",
+            "--json",
+            "--check-quota",
+            "--estimate",
+            "--fail-on-unhealthy",
+        ];
+
+        for flag in BOOL_FLAGS {
+            for suffix in ["=true", "="] {
+                let token = format!("{flag}{suffix}");
+                let err = parse_args_with_context(["status", token.as_str()]).unwrap_err();
+                assert_eq!(err.message, format!("'{flag}' does not take a value"));
+                assert_eq!(err.help_command.as_deref(), Some("status"));
+            }
+        }
+
+        for short in ["-h=1", "-V=1"] {
+            let err = parse_args_with_context(["status", short]).unwrap_err();
+            assert_eq!(err.message, format!("unknown option '{short}'"));
+            assert_eq!(err.help_command.as_deref(), Some("status"));
+        }
+    }
+
+    #[test]
+    fn negative_number_values_distinguish_positive_u32_and_other_options() {
+        const POSITIVE_U32_CASES: [(&str, &str, u32); 7] = [
+            ("history", "--days", MAX_HISTORY_DAYS),
+            ("history", "--weeks", MAX_HISTORY_WEEKS),
+            ("history", "--months", MAX_HISTORY_MONTHS),
+            ("history", "--years", MAX_HISTORY_YEARS),
+            ("history", "--top", MAX_HISTORY_DAYS),
+            ("live", "--interval", MAX_LIVE_INTERVAL_SECS),
+            ("live", "--duration", MAX_LIVE_DURATION_SECS),
+        ];
+
+        for (subcmd, flag, max) in POSITIVE_U32_CASES {
+            let err = parse_args_with_context([subcmd, flag, "-1"]).unwrap_err();
+            assert_eq!(
+                err.message,
+                format!("invalid value '-1' for '{flag}' (expected 1..={max})")
+            );
+            assert_eq!(err.help_command.as_deref(), Some(subcmd));
+
+            let inline = format!("{flag}=-1");
+            let inline_err = parse_args_with_context([subcmd, inline.as_str()]).unwrap_err();
+            assert_eq!(
+                inline_err.message,
+                format!("invalid value '-1' for '{flag}' (expected 1..={max})")
+            );
+            assert_eq!(inline_err.help_command.as_deref(), Some(subcmd));
+
+            let flag_next = parse_args_with_context([subcmd, flag, "--json"]).unwrap_err();
+            assert_eq!(flag_next.message, format!("missing value for '{flag}'"));
+            assert_eq!(flag_next.help_command.as_deref(), Some(subcmd));
+        }
+
+        const NON_NUMERIC_CASES: [(&str, &str); 3] = [
+            ("history", "--begin"),
+            ("history", "--end"),
+            ("status", "-i"),
+        ];
+
+        for (subcmd, flag) in NON_NUMERIC_CASES {
+            let err = parse_args_with_context([subcmd, flag, "-1"]).unwrap_err();
+            assert_eq!(err.message, format!("missing value for '{flag}'"));
+            assert_eq!(err.help_command.as_deref(), Some(subcmd));
+        }
     }
 }
