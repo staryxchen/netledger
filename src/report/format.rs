@@ -6,8 +6,8 @@ use jiff::tz::TimeZone;
 
 use super::aggregate::{
     AlertMode, AlertReport, AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport,
-    AllTimeStatus, ByteCount, DayStatus, HealthSurface, HistoryGranularity, HistoryReport,
-    HistoryRow, MonthStatus, PreviousDayStatus, PreviousMonthStatus, QuotaStatus,
+    AllTimeStatus, ByteCount, DayStatus, HealthSurface, HistoryEstimate, HistoryGranularity,
+    HistoryReport, HistoryRow, MonthStatus, PreviousDayStatus, PreviousMonthStatus, QuotaStatus,
     REPORT_SCHEMA_VERSION, ServiceStatusRow, SignedByteCount, StatusReport, UnattributedStatus,
 };
 use crate::ledger::AnomalyCounts;
@@ -695,7 +695,7 @@ struct HistorySection<'a> {
     top: Option<u32>,
     total: &'a ByteCount,
     total_avg_rate_bps: Option<f64>,
-    estimated: Option<&'a ByteCount>,
+    estimated: Option<&'a HistoryEstimate>,
     rows: &'a [HistoryRow],
     stale: bool,
     stale_age_seconds: Option<u64>,
@@ -716,7 +716,8 @@ impl HistorySection<'_> {
             }
             HistoryGranularity::Yearly => "year",
         };
-        let width = self.label_width(header_col);
+        let estimated_label = self.estimated_label();
+        let width = self.label_width(header_col, estimated_label.as_deref());
         let child_width = width.saturating_sub(2);
         let mut meta = vec![self.timezone.to_string()];
         if let Some(top) = self.top {
@@ -881,10 +882,11 @@ impl HistorySection<'_> {
             col_widths,
             &total_cells,
         );
-        if let Some(est_cells) = estimated_cells {
+        if let (Some(est_label), Some(est_cells)) = (estimated_label.as_deref(), estimated_cells) {
+            let _ = writeln!(out, "{divider}");
             append_history_table_row(
                 out,
-                "estimated",
+                est_label,
                 false,
                 width,
                 child_width,
@@ -952,7 +954,17 @@ impl HistorySection<'_> {
         }
     }
 
-    fn label_width(&self, header_col: &str) -> usize {
+    fn estimated_label(&self) -> Option<Cow<'static, str>> {
+        self.estimated.map(|est| {
+            if est.period.contains("..") {
+                Cow::Borrowed("estimated (cycle)")
+            } else {
+                Cow::Owned(format!("estimated ({})", est.period))
+            }
+        })
+    }
+
+    fn label_width(&self, header_col: &str, estimated_label: Option<&str>) -> usize {
         let mut width = header_col.len().max(10);
         for row in self.rows {
             width = width.max(row.period.len());
@@ -964,6 +976,9 @@ impl HistorySection<'_> {
             if row.unattributed.is_some() {
                 width = width.max("unattributed".len() + 2);
             }
+        }
+        if let Some(label) = estimated_label {
+            width = width.max(label.len());
         }
         width
     }

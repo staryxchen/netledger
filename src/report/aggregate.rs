@@ -114,6 +114,25 @@ impl ByteCount {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HistoryEstimate {
+    pub period: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl HistoryEstimate {
+    fn from_traffic(period: String, bytes: TrafficBytes) -> Self {
+        Self {
+            period,
+            rx_bytes: bytes.rx_bytes,
+            tx_bytes: bytes.tx_bytes,
+            total_bytes: bytes.total(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct SignedByteCount {
     pub rx_bytes: i128,
@@ -381,7 +400,7 @@ pub struct HistoryReport {
     pub total: ByteCount,
     pub avg_rate_bps: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated: Option<ByteCount>,
+    pub estimated: Option<HistoryEstimate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub begin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -405,7 +424,7 @@ pub struct AllHistoryEntry {
     pub total: ByteCount,
     pub avg_rate_bps: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub estimated: Option<ByteCount>,
+    pub estimated: Option<HistoryEstimate>,
     pub rows: Vec<HistoryRow>,
 }
 
@@ -1168,7 +1187,7 @@ fn compute_history_estimate(
     query: HistoryQuery,
     reset_day: u8,
     rate_ctx: &HistoryRateContext<'_>,
-) -> Result<Option<ByteCount>, ReportError> {
+) -> Result<Option<HistoryEstimate>, ReportError> {
     if query.end.is_some() || query.top.is_some() {
         return Ok(None);
     }
@@ -1207,9 +1226,10 @@ fn compute_history_estimate(
     let Some(est_tx) = linear_estimate(current_row.tx_bytes, elapsed_secs, period_secs) else {
         return Ok(None);
     };
-    Ok(Some(ByteCount::from_traffic(TrafficBytes::new(
-        est_rx, est_tx,
-    ))))
+    Ok(Some(HistoryEstimate::from_traffic(
+        current_label,
+        TrafficBytes::new(est_rx, est_tx),
+    )))
 }
 
 pub fn build_history_with_query(

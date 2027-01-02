@@ -11,13 +11,13 @@ mod prometheus;
 pub use aggregate::build_history;
 pub use aggregate::{
     AlertMode, AlertReport, AllHistoryEntry, AllHistoryReport, AllStatusEntry, AllStatusReport,
-    AllTimeStatus, ByteCount, DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface, HistoryGranularity,
-    HistoryQuery, HistoryReport, HistoryRow, HistoryServiceRow, MAX_HISTORY_DAYS,
-    MAX_HISTORY_MONTHS, MAX_HISTORY_WEEKS, MAX_HISTORY_YEARS, MonthStatus, PreviousDayStatus,
-    PreviousMonthStatus, QuotaLevel, QuotaStatus, REPORT_SCHEMA_VERSION, ReportError,
-    STALE_THRESHOLD_SECS, ServiceStatusRow, SignedByteCount, StatusReport, UnattributedStatus,
-    build_alert, build_all_history_with_query, build_all_status, build_history_with_query,
-    build_status,
+    AllTimeStatus, ByteCount, DEFAULT_HISTORY_DAYS, DayStatus, HealthSurface, HistoryEstimate,
+    HistoryGranularity, HistoryQuery, HistoryReport, HistoryRow, HistoryServiceRow,
+    MAX_HISTORY_DAYS, MAX_HISTORY_MONTHS, MAX_HISTORY_WEEKS, MAX_HISTORY_YEARS, MonthStatus,
+    PreviousDayStatus, PreviousMonthStatus, QuotaLevel, QuotaStatus, REPORT_SCHEMA_VERSION,
+    ReportError, STALE_THRESHOLD_SECS, ServiceStatusRow, SignedByteCount, StatusReport,
+    UnattributedStatus, build_alert, build_all_history_with_query, build_all_status,
+    build_history_with_query, build_status,
 };
 pub use format::{format_local_minute, format_stale_age};
 
@@ -5332,35 +5332,56 @@ units = ["app.service"]
             build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
         assert_eq!(
             daily.estimated,
-            Some(ByteCount {
+            Some(HistoryEstimate {
+                period: "2026-12-09".to_string(),
                 rx_bytes: 6_000,
                 tx_bytes: 12_000,
                 total_bytes: 18_000,
             })
         );
+        let assert_estimate_footer = |table: &str, expected_label: &str| {
+            let lines: Vec<&str> = table.lines().collect();
+            let header_pipes = char_positions(lines[1], '|');
+            assert_eq!(char_positions(lines[2], '+'), header_pipes, "{table}");
+            assert!(
+                lines[lines.len() - 3].starts_with("total "),
+                "expected total before divider:\n{table}"
+            );
+            assert_eq!(
+                lines[lines.len() - 2],
+                lines[2],
+                "expected divider between total and estimated:\n{table}"
+            );
+            let expected_prefix = format!("{expected_label} ");
+            assert!(
+                lines[lines.len() - 1].starts_with(&expected_prefix),
+                "expected '{expected_prefix}' prefix:\n{table}"
+            );
+            assert_eq!(
+                lines[lines.len() - 1].rsplit('|').next().map(str::trim),
+                Some("--"),
+                "{table}"
+            );
+            assert_eq!(
+                char_positions(lines[lines.len() - 3], '|'),
+                header_pipes,
+                "{table}"
+            );
+            assert_eq!(
+                char_positions(lines[lines.len() - 1], '|'),
+                header_pipes,
+                "{table}"
+            );
+            assert!(
+                lines.iter().all(|line| line.len() <= 80),
+                "table exceeded 80 columns:\n{table}"
+            );
+        };
         let daily_table = daily.render_table();
-        let lines: Vec<&str> = daily_table.lines().collect();
-        let header_pipes = char_positions(lines[1], '|');
-        assert!(
-            lines[lines.len() - 2].starts_with("total "),
-            "{daily_table}"
-        );
-        assert!(
-            lines[lines.len() - 1].starts_with("estimated "),
-            "{daily_table}"
-        );
-        assert_eq!(
-            lines[lines.len() - 1].rsplit('|').next().map(str::trim),
-            Some("--"),
-            "{daily_table}"
-        );
-        assert_eq!(
-            char_positions(lines[lines.len() - 1], '|'),
-            header_pipes,
-            "{daily_table}"
-        );
+        assert_estimate_footer(&daily_table, "estimated (2026-12-09)");
         let daily_json: serde_json::Value = serde_json::from_str(&daily.render_json()).unwrap();
         assert_eq!(daily_json["schema_version"], 1);
+        assert_eq!(daily_json["estimated"]["period"], "2026-12-09");
         assert_eq!(daily_json["estimated"]["rx_bytes"], 6_000);
         assert_eq!(daily_json["estimated"]["tx_bytes"], 12_000);
         assert_eq!(daily_json["estimated"]["total_bytes"], 18_000);
@@ -5384,13 +5405,14 @@ units = ["app.service"]
         let w_tx = (8_000_u128 * w_total as u128 / w_elapsed as u128) as u64;
         assert_eq!(
             weekly.estimated,
-            Some(ByteCount {
+            Some(HistoryEstimate {
+                period: "2026-W50".to_string(),
                 rx_bytes: w_rx,
                 tx_bytes: w_tx,
                 total_bytes: w_rx + w_tx,
             })
         );
-        assert!(weekly.render_table().contains("\nestimated "));
+        assert_estimate_footer(&weekly.render_table(), "estimated (2026-W50)");
 
         // 3. Monthly (reset_day = 1): 2026-12 has 4000/8000; elapsed = 8.5 days out of 31 days.
         let monthly = build_history(
@@ -5409,12 +5431,14 @@ units = ["app.service"]
         let m_tx = (8_000_u128 * m_total as u128 / m_elapsed as u128) as u64;
         assert_eq!(
             monthly.estimated,
-            Some(ByteCount {
+            Some(HistoryEstimate {
+                period: "2026-12".to_string(),
                 rx_bytes: m_rx,
                 tx_bytes: m_tx,
                 total_bytes: m_rx + m_tx,
             })
         );
+        assert_estimate_footer(&monthly.render_table(), "estimated (2026-12)");
 
         // 4. Monthly with custom reset_day = 15: cycle 2026-11-15..2026-12-14 (30 days)
         // includes Nov 20 (500/1000) + Dec 8 (1000/2000) + Dec 9 (3000/6000) = 4500/9000.
@@ -5451,12 +5475,17 @@ units = ["app.service"]
         let c_tx = (9_000_u128 * c_total as u128 / c_elapsed as u128) as u64;
         assert_eq!(
             custom_monthly.estimated,
-            Some(ByteCount {
+            Some(HistoryEstimate {
+                period: "2026-11-15..2026-12-14".to_string(),
                 rx_bytes: c_rx,
                 tx_bytes: c_tx,
                 total_bytes: c_rx + c_tx,
             })
         );
+        assert_estimate_footer(&custom_monthly.render_table(), "estimated (cycle)");
+        let custom_json: serde_json::Value =
+            serde_json::from_str(&custom_monthly.render_json()).unwrap();
+        assert_eq!(custom_json["estimated"]["period"], "2026-11-15..2026-12-14");
 
         // 5. Yearly: 2026 has 4500/9000; elapsed from 2026-01-01 00:00 to 2026-12-09 12:00 = 342.5 days of 365.
         let yearly = build_history(
@@ -5475,12 +5504,14 @@ units = ["app.service"]
         let y_tx = (9_000_u128 * y_total as u128 / y_elapsed as u128) as u64;
         assert_eq!(
             yearly.estimated,
-            Some(ByteCount {
+            Some(HistoryEstimate {
+                period: "2026".to_string(),
                 rx_bytes: y_rx,
                 tx_bytes: y_tx,
                 total_bytes: y_rx + y_tx,
             })
         );
+        assert_estimate_footer(&yearly.render_table(), "estimated (2026)");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5574,7 +5605,8 @@ units = ["app.service"]
         .unwrap();
         assert_eq!(
             merged.estimated,
-            Some(ByteCount {
+            Some(HistoryEstimate {
+                period: "2026-12-04".to_string(),
                 rx_bytes: 8_000,
                 tx_bytes: 16_000,
                 total_bytes: 24_000,
@@ -5587,18 +5619,38 @@ units = ["app.service"]
             build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, true).unwrap();
         assert_eq!(
             by_svc.estimated,
-            Some(ByteCount {
+            Some(HistoryEstimate {
+                period: "2026-12-04".to_string(),
                 rx_bytes: 4_000,
                 tx_bytes: 8_000,
                 total_bytes: 12_000,
             })
         );
         let by_svc_table = by_svc.render_table();
+        let by_svc_lines: Vec<&str> = by_svc_table.lines().collect();
+        let by_svc_pipes = char_positions(by_svc_lines[1], '|');
         assert!(
             by_svc_table.contains("edge-proxy.service"),
             "{by_svc_table}"
         );
-        assert!(by_svc_table.contains("\nestimated "), "{by_svc_table}");
+        assert!(
+            by_svc_lines[by_svc_lines.len() - 3].starts_with("total "),
+            "{by_svc_table}"
+        );
+        assert_eq!(
+            by_svc_lines[by_svc_lines.len() - 2],
+            by_svc_lines[2],
+            "{by_svc_table}"
+        );
+        assert!(
+            by_svc_lines[by_svc_lines.len() - 1].starts_with("estimated (2026-12-04) "),
+            "{by_svc_table}"
+        );
+        assert_eq!(
+            char_positions(by_svc_lines[by_svc_lines.len() - 1], '|'),
+            by_svc_pipes,
+            "{by_svc_table}"
+        );
 
         // 3. --begin without --end still computes estimated when today is present.
         let begin_only = build_history_with_query(
@@ -5618,14 +5670,16 @@ units = ["app.service"]
         .unwrap();
         assert_eq!(
             begin_only.estimated,
-            Some(ByteCount {
+            Some(HistoryEstimate {
+                period: "2026-12-04".to_string(),
                 rx_bytes: 4_000,
                 tx_bytes: 8_000,
                 total_bytes: 12_000,
             })
         );
 
-        // 4. --end (even equal to today) suppresses estimated in struct, table, and JSON.
+        // 4. --end (even equal to today) suppresses estimated in struct, table, and JSON,
+        // without adding an extra divider or widening the label column.
         let with_end = build_history_with_query(
             &cfg,
             Some("eth0"),
@@ -5642,7 +5696,21 @@ units = ["app.service"]
         )
         .unwrap();
         assert_eq!(with_end.estimated, None);
-        assert!(!with_end.render_table().contains("estimated"));
+        let with_end_table = with_end.render_table();
+        assert!(!with_end_table.contains("estimated"));
+        let with_end_lines: Vec<&str> = with_end_table.lines().collect();
+        assert!(
+            with_end_lines
+                .last()
+                .is_some_and(|l| l.starts_with("total ")),
+            "{with_end_table}"
+        );
+        // Label column should remain 10 chars ("YYYY-MM-DD"), not widened to 22 for estimated.
+        assert!(
+            char_positions(with_end_lines[1], '|')[0]
+                < char_positions(begin_only.render_table().lines().nth(1).unwrap(), '|')[0],
+            "expected suppressed estimate not to widen label column:\n{with_end_table}"
+        );
         let with_end_json: serde_json::Value =
             serde_json::from_str(&with_end.render_json()).unwrap();
         assert!(with_end_json.get("estimated").is_none());
@@ -5664,7 +5732,15 @@ units = ["app.service"]
         )
         .unwrap();
         assert_eq!(with_top.estimated, None);
-        assert!(!with_top.render_table().contains("estimated"));
+        let with_top_table = with_top.render_table();
+        assert!(!with_top_table.contains("estimated"));
+        assert!(
+            with_top_table
+                .lines()
+                .last()
+                .is_some_and(|l| l.starts_with("total ")),
+            "{with_top_table}"
+        );
         let with_top_json: serde_json::Value =
             serde_json::from_str(&with_top.render_json()).unwrap();
         assert!(with_top_json.get("estimated").is_none());
@@ -5695,7 +5771,8 @@ units = ["app.service"]
         .unwrap();
         assert_eq!(
             all_report.interfaces[0].estimated,
-            Some(ByteCount {
+            Some(HistoryEstimate {
+                period: "2026-12-04".to_string(),
                 rx_bytes: 4_000,
                 tx_bytes: 8_000,
                 total_bytes: 12_000,
@@ -5703,10 +5780,25 @@ units = ["app.service"]
         );
         assert_eq!(all_report.interfaces[1].estimated, None);
         let all_json: serde_json::Value = serde_json::from_str(&all_report.render_json()).unwrap();
-        assert!(all_json["interfaces"][0].get("estimated").is_some());
+        assert_eq!(
+            all_json["interfaces"][0]["estimated"]["period"],
+            "2026-12-04"
+        );
         assert!(all_json["interfaces"][1].get("estimated").is_none());
         let all_table = all_report.render_table();
-        assert_eq!(all_table.matches("\nestimated ").count(), 1, "{all_table}");
+        assert_eq!(
+            all_table.matches("\nestimated (2026-12-04) ").count(),
+            1,
+            "{all_table}"
+        );
+        let sections: Vec<&str> = all_table.split("\n\n").collect();
+        assert_eq!(sections.len(), 2, "{all_table}");
+        let eth0_lines: Vec<&str> = sections[0].lines().collect();
+        assert!(eth0_lines[eth0_lines.len() - 3].starts_with("total "));
+        assert_eq!(eth0_lines[eth0_lines.len() - 2], eth0_lines[2]);
+        assert!(eth0_lines[eth0_lines.len() - 1].starts_with("estimated (2026-12-04) "));
+        let wg0_lines: Vec<&str> = sections[1].lines().collect();
+        assert!(wg0_lines.last().is_some_and(|l| l.starts_with("total ")));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5751,7 +5843,8 @@ units = ["app.service"]
             build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
         assert_eq!(
             dst_daily.estimated,
-            Some(ByteCount {
+            Some(HistoryEstimate {
+                period: "2026-03-08".to_string(),
                 rx_bytes: 23_000,
                 tx_bytes: 46_000,
                 total_bytes: 69_000,
@@ -5808,7 +5901,8 @@ units = ["app.service"]
             build_history(&cfg, None, HistoryGranularity::Daily, 7, now, &store, false).unwrap();
         assert_eq!(
             huge_report.estimated,
-            Some(ByteCount {
+            Some(HistoryEstimate {
+                period: "2026-03-08".to_string(),
                 rx_bytes: u64::MAX,
                 tx_bytes: u64::MAX,
                 total_bytes: u64::MAX,
@@ -5818,11 +5912,101 @@ units = ["app.service"]
         let lines: Vec<&str> = huge_table.lines().collect();
         let header_pipes = char_positions(lines[1], '|');
         assert_eq!(char_positions(lines[2], '+'), header_pipes, "{huge_table}");
+        assert!(lines[lines.len() - 3].starts_with("total "), "{huge_table}");
+        assert_eq!(lines[lines.len() - 2], lines[2], "{huge_table}");
+        assert!(
+            lines[lines.len() - 1].starts_with("estimated (2026-03-08) "),
+            "{huge_table}"
+        );
         assert_eq!(
             char_positions(lines[lines.len() - 1], '|'),
             header_pipes,
             "{huge_table}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_estimate_table_stays_within_80_columns_for_large_values_and_custom_cycle() {
+        let dir = temp_dir("history-estimate-width");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+                [general]
+                data_dir = "{}"
+                timezone = "UTC"
+
+                [billing]
+                reset_day = 15
+
+                [[interfaces]]
+                name = "eth0"
+                primary = true
+            "#,
+            dir.display()
+        ))
+        .unwrap();
+        let store = LedgerStore::new(&dir);
+        let lock = store.lock_exclusive().unwrap();
+
+        // ~511.99 GiB each direction at 12h/24h -> estimated ~1023.99 GiB (4-digit GiB)
+        // and ~1023.99 MiB/s scale rates across daily, weekly, monthly (custom cycle), and yearly.
+        let half_tib = 511 * (1_u64 << 30) + 990 * (1_u64 << 20);
+        let d_prev = Date::constant(2026, 12, 8);
+        let d_today = Date::constant(2026, 12, 9);
+        let mut b_prev = DayBucket::new(d_prev);
+        b_prev.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(half_tib, half_tib),
+        );
+        let mut b_today = DayBucket::new(d_today);
+        b_today.add_traffic(
+            &EntityKey::Interface("eth0".to_string()),
+            TrafficBytes::new(half_tib, half_tib),
+        );
+
+        let mut state = CurrentState::empty();
+        state.seq = 1;
+        state.updated_at = Some("2026-12-09T12:00:00Z".to_string());
+        state.active_day = Some(b_today);
+        state.cursors.interfaces.insert(
+            "eth0".to_string(),
+            EntityCursor {
+                boot_id: "b1".to_string(),
+                generation_id: 1,
+                boot_time_ns: 100,
+                wall_time: "2026-12-09T12:00:00Z".to_string(),
+                rx_bytes: half_tib,
+                tx_bytes: half_tib,
+                missing: false,
+            },
+        );
+        store
+            .commit(&lock, &BTreeMap::from([(d_prev, b_prev)]), &state)
+            .unwrap();
+        drop(lock);
+
+        let now: Timestamp = "2026-12-09T12:00:00Z".parse().unwrap();
+        for (granularity, limit, expected_label) in [
+            (HistoryGranularity::Daily, 7, "estimated (2026-12-09)"),
+            (HistoryGranularity::Weekly, 4, "estimated (2026-W50)"),
+            (HistoryGranularity::Monthly, 3, "estimated (cycle)"),
+            (HistoryGranularity::Yearly, 2, "estimated (2026)"),
+        ] {
+            let report = build_history(&cfg, None, granularity, limit, now, &store, false).unwrap();
+            let table = report.render_table();
+            let lines: Vec<&str> = table.lines().collect();
+            let max_len = lines.iter().map(|line| line.len()).max().unwrap_or(0);
+            assert!(
+                max_len <= 80,
+                "granularity {granularity} exceeded 80 columns (max {max_len}):\n{table}"
+            );
+            assert!(
+                lines[lines.len() - 1].starts_with(&format!("{expected_label} ")),
+                "granularity {granularity} missing '{expected_label}':\n{table}"
+            );
+            assert_eq!(lines[lines.len() - 2], lines[2], "{table}");
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
