@@ -278,7 +278,10 @@ _netledger() {
     init)
       _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -c --config -i --interface --write --force --timezone --data-dir -h --help
       ;;
-    sample|collect)
+    sample)
+      _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -c --config --quiet -h --help
+      ;;
+    collect)
       _netledger_reply_filtered_opts "$cmd" "$seen_opts" "$cur" -c --config --quiet -h --help
       ;;
     status)
