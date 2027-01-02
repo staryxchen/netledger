@@ -14,6 +14,7 @@ use crate::ledger::AnomalyCounts;
 use crate::units::{format_bytes, format_rate_per_day, format_rate_per_sec, format_signed_bytes};
 
 const MIN_NUMERIC_COL_WIDTH: usize = 12;
+const STATUS_TABLE_MAX_WIDTH: usize = 80;
 const STATUS_COL_HEADERS: [&str; 5] = ["rx", "tx", "total", "avg rate", "estimated"];
 const HISTORY_COL_HEADERS: [&str; 4] = ["rx", "tx", "total", "avg rate"];
 const STATUS_CSV_HEADER: &str = "interface,timezone,updated_at,missing,stale,today_date,today_rx_bytes,today_tx_bytes,today_total_bytes,today_estimated_bytes,month_period,month_rx_bytes,month_tx_bytes,month_total_bytes,month_daily_avg_bytes,month_estimated_bytes\n";
@@ -606,6 +607,15 @@ fn format_quota_compact(quota: &QuotaStatus) -> String {
     out
 }
 
+fn status_summary_separator(label_width: usize, col_widths: [usize; 5]) -> &'static str {
+    let default_width = 15 + label_width + col_widths.iter().sum::<usize>();
+    if default_width <= STATUS_TABLE_MAX_WIDTH {
+        " / "
+    } else {
+        "  "
+    }
+}
+
 fn append_status_summary_row<S: AsRef<str>>(
     out: &mut String,
     label: &str,
@@ -613,10 +623,11 @@ fn append_status_summary_row<S: AsRef<str>>(
     col_widths: [usize; 5],
     cells: &[S; 5],
 ) {
+    let sep = status_summary_separator(label_width, col_widths);
     let [w0, w1, w2, w3, w4] = col_widths;
     let _ = writeln!(
         out,
-        "  {:<label_width$} {:>w0$} / {:>w1$} / {:>w2$} / {:>w3$} / {:>w4$}",
+        "  {:<label_width$} {:>w0$}{sep}{:>w1$}{sep}{:>w2$}{sep}{:>w3$}{sep}{:>w4$}",
         label,
         cells[0].as_ref(),
         cells[1].as_ref(),
@@ -1646,5 +1657,15 @@ mod tests {
             Some("prev cycle:")
         );
         assert_eq!(mixed.summary_label_width(), "prev cycle:".len());
+    }
+
+    #[test]
+    fn status_summary_separator_switches_at_80_col_budget() {
+        // 15 + 10 + (11 + 11 + 11 + 12 + 10) = 80 -> keeps " / ".
+        assert_eq!(status_summary_separator(10, [11, 11, 11, 12, 10]), " / ");
+        // 15 + 10 + (11 + 11 + 11 + 13 + 10) = 81 -> switches to "  ".
+        assert_eq!(status_summary_separator(10, [11, 11, 11, 13, 10]), "  ");
+        // Worst-case 4-digit IEC widths with "prev cycle:" (11 chars): 11 + 11 + 57 = 79 <= 80.
+        assert_eq!(status_summary_separator(11, [11, 11, 11, 13, 11]), "  ");
     }
 }

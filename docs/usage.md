@@ -299,7 +299,7 @@ netledger metrics --output /var/lib/node_exporter/textfile_collector/netledger.p
 
 - `-c, --config <PATH>` 指定配置文件路径（默认 `/etc/netledger/config.toml`）。
 - `-i, --interface <NAME>` 仅导出指定已配置网卡（支持 `iface1+iface2` 合并）；未指定时导出配置中的全部网卡。传入未配置网卡时以退出码 `1` 报错并列出已配置网卡。
-- `--output <PATH>` 通过同目录临时文件、`fsync`、原子 `rename` 和目录 `fsync` 写入目标 `.prom` 文件，避免 `node_exporter` 读到半写内容；写盘成功时标准输出为空，父目录不存在或目标不可写时以退出码 `1` 报错。
+- `--output <PATH>` 通过同目录临时文件、`fsync`、显式 `0644` 权限、原子 `rename` 和目录 `fsync` 写入目标 `.prom` 文件，既避免 `node_exporter` 读到半写内容，也在严格 `umask`（如 `0027`、`0077`）下保持跨用户可读。`<PATH>` 必须是文件路径（例如 `<textfile_dir>/netledger.prom`），不能是目录路径；写盘成功时标准输出为空，传入目录、父目录不存在或目标不可写时以退出码 `1` 报错并给出恢复提示。
 
 所有指标族均带 `# HELP` 与 `# TYPE` 声明，样本行不附带时间戳以兼容 `node_exporter` textfile collector，且仅使用低基数标签（已配置网卡名、已配置 `services.units` 与固定枚举状态）：
 
