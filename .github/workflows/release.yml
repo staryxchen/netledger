@@ -23,6 +23,5 @@ jobs:
       channel: release
       version: ${{ github.ref_name }}
       release_tag: ${{ github.ref_name }}
-      cache_key: release
       check_tag_version: true
       require_main_branch: false

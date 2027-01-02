@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Offline repository checks. No root and no network.
-# Syntax, shellcheck, actionlint, scripts/tests, verifier path resolution, and metadata.
+# Shell/Python syntax, shellcheck, actionlint, scripts/tests, verifier path resolution, and metadata.
 usage() {
   echo "usage: $0" >&2
 }
@@ -133,6 +133,47 @@ check_bash_syntax() {
   fi
   if ((completion_seen == 0)); then
     die "bash -n did not include completions/netledger.bash"
+  fi
+}
+
+check_python_syntax() {
+  local script embed_seen=0
+  local nullglob_was=0
+  local -a scripts=()
+  if shopt -q nullglob; then
+    nullglob_was=1
+  fi
+  shopt -s nullglob
+  scripts+=("$repo_root"/scripts/*.py)
+  if ((nullglob_was == 0)); then
+    shopt -u nullglob
+  fi
+  if ((${#scripts[@]} == 0)); then
+    die "no python scripts found under scripts/"
+  fi
+  for script in "${scripts[@]}"; do
+    if [[ "$script" == "$repo_root/scripts/verify-ebpf-embed.py" ]]; then
+      embed_seen=1
+    fi
+  done
+  if ((embed_seen == 0)); then
+    die "python syntax check did not include scripts/verify-ebpf-embed.py"
+  fi
+  if ! command -v python3 >/dev/null 2>&1; then
+    if [[ "${NETLEDGER_REQUIRE_LINTERS:-0}" == "1" ]]; then
+      die "python3 is not installed (required by NETLEDGER_REQUIRE_LINTERS=1)"
+    fi
+    return 0
+  fi
+  if ! python3 -B -c '
+import ast
+import sys
+
+for path in sys.argv[1:]:
+    with open(path, "r", encoding="utf-8") as fh:
+        ast.parse(fh.read(), filename=path)
+' "${scripts[@]}"; then
+    die "python syntax check failed"
   fi
 }
 
@@ -425,6 +466,7 @@ main() {
   stderr_file="${tmp_dir}/stderr"
 
   check_bash_syntax
+  check_python_syntax
   check_optional_shell_completions
   check_shellcheck
   check_actionlint

@@ -484,4 +484,29 @@ run_complete 4 netledger status -- --compact "--"
 assert_reply_contains "status -- --compact --" "--compact"
 assert_reply_contains "status -- --compact --" "--json"
 
+# 7. sample and collect subcommands share option set and filtering behavior
+for subcmd in sample collect; do
+  run_complete 2 netledger "$subcmd" "-"
+  assert_reply_contains "${subcmd} -" "-c"
+  assert_reply_contains "${subcmd} -" "--config"
+  assert_reply_contains "${subcmd} -" "--quiet"
+  assert_reply_contains "${subcmd} -" "-h"
+  assert_reply_contains "${subcmd} -" "--help"
+  assert_reply_not_contains "${subcmd} -" "--json"
+
+  run_complete 3 netledger "$subcmd" --quiet "-"
+  assert_reply_not_contains "${subcmd} --quiet -" "--quiet"
+  assert_reply_contains "${subcmd} --quiet -" "--config"
+  assert_reply_contains "${subcmd} --quiet -" "--help"
+
+  run_complete 4 netledger "$subcmd" -c "${tmp}/config.toml" "-"
+  assert_reply_not_contains "${subcmd} -c file -" "-c"
+  assert_reply_not_contains "${subcmd} -c file -" "--config"
+  assert_reply_contains "${subcmd} -c file -" "--quiet"
+
+  run_complete 4 netledger "$subcmd" --config --quiet "--"
+  assert_reply_not_contains "${subcmd} --config --quiet --" "--config"
+  assert_reply_contains "${subcmd} --config --quiet --" "--quiet"
+done
+
 echo "completions: self-test OK"

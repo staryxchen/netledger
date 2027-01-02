@@ -9,15 +9,21 @@ function __netledger_interfaces
   end
 end
 
+function __netledger_is_value_opt
+  contains -- "$argv[1]" -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --mode --output
+end
+
 function __netledger_subcommand
   set -l tokens (commandline -opc)
   set -l count (count $tokens)
   set -l i 2
   while test $i -le $count
     set -l tok $tokens[$i]
+    if __netledger_is_value_opt "$tok"
+      set i (math $i + 2)
+      continue
+    end
     switch $tok
-      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --mode --output
-        set i (math $i + 2)
       case '-*'
         set i (math $i + 1)
       case '*'
@@ -44,24 +50,26 @@ function __netledger_has_opt
   while test $i -le $count
     set -l tok $tokens[$i]
     set -l matched ""
-    switch $tok
-      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --mode --output
-        # Ignore a trailing value-taking option whose argument is currently being completed
-        # so its own -x/-a rule stays active for space-separated value completion.
-        if test $i -lt $count
-          set matched $tok
-        end
-        set i (math $i + 2)
-      case '--'
-        break
-      case '--*=*'
-        set matched (string replace -r '=.*$' '' -- $tok)
-        set i (math $i + 1)
-      case '-*'
+    if __netledger_is_value_opt "$tok"
+      # Ignore a trailing value-taking option whose argument is currently being completed
+      # so its own -x/-a rule stays active for space-separated value completion.
+      if test $i -lt $count
         set matched $tok
-        set i (math $i + 1)
-      case '*'
-        set i (math $i + 1)
+      end
+      set i (math $i + 2)
+    else
+      switch $tok
+        case '--'
+          break
+        case '--*=*'
+          set matched (string replace -r '=.*$' '' -- $tok)
+          set i (math $i + 1)
+        case '-*'
+          set matched $tok
+          set i (math $i + 1)
+        case '*'
+          set i (math $i + 1)
+      end
     end
     if test -n "$matched"; and contains -- $matched $argv
       return 0
@@ -77,9 +85,11 @@ function __netledger_help_needs_topic
   set -l seen_help 0
   while test $i -le $count
     set -l tok $tokens[$i]
+    if __netledger_is_value_opt "$tok"
+      set i (math $i + 2)
+      continue
+    end
     switch $tok
-      case -c --config -i --interface --timezone --data-dir --days --weeks --months --years --begin --end --top --interval --duration --mode --output
-        set i (math $i + 2)
       case '-*'
         set i (math $i + 1)
       case '*'

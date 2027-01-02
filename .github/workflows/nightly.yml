@@ -23,6 +23,5 @@ jobs:
       channel: nightly
       version: nightly
       release_tag: nightly
-      cache_key: nightly
       check_tag_version: false
       require_main_branch: true

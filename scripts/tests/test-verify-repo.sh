@@ -42,6 +42,119 @@ run_completion_check() {
   return "$rc"
 }
 
+run_python_check() {
+  local root_dir="$1"
+  local search_path="$2"
+  local strict="$3"
+  local err_file="$4"
+  local rc=0
+  set +e
+  (
+    repo_root="$root_dir"
+    PATH="$search_path" NETLEDGER_REQUIRE_LINTERS="$strict" check_python_syntax
+  ) 2>"$err_file"
+  rc=$?
+  set -e
+  return "$rc"
+}
+
+test_python_syntax() {
+  local tmp fake_repo bin_dir err_file
+  tmp="$(mktemp -d)"
+  (
+    trap 'rm -rf "$tmp"' EXIT
+    fake_repo="${tmp}/repo"
+    bin_dir="${tmp}/bin"
+    err_file="${tmp}/err"
+    mkdir -p "${fake_repo}/scripts" "$bin_dir"
+
+    expect_py_ok() {
+      local label="$1"
+      local search_path="$2"
+      local strict="$3"
+      if ! run_python_check "$fake_repo" "$search_path" "$strict" "$err_file"; then
+        echo "error: [${label}] expected success" >&2
+        cat "$err_file" >&2
+        exit 1
+      fi
+    }
+
+    expect_py_fail() {
+      local label="$1"
+      local search_path="$2"
+      local strict="$3"
+      local needle="$4"
+      if run_python_check "$fake_repo" "$search_path" "$strict" "$err_file"; then
+        echo "error: [${label}] expected failure" >&2
+        exit 1
+      fi
+      if ! grep -Fq -- "$needle" "$err_file"; then
+        echo "error: [${label}] expected stderr to contain '${needle}'" >&2
+        cat "$err_file" >&2
+        exit 1
+      fi
+    }
+
+    # 1. Missing scripts/*.py always fails (non-strict and strict).
+    expect_py_fail "missing python scripts (non-strict)" "$bin_dir" 0 "no python scripts found under scripts/"
+    expect_py_fail "missing python scripts (strict)" "$bin_dir" 1 "no python scripts found under scripts/"
+
+    # 2. Missing scripts/verify-ebpf-embed.py always fails (non-strict and strict).
+    printf 'x = 1\n' >"${fake_repo}/scripts/other.py"
+    expect_py_fail "missing verify-ebpf-embed.py (non-strict)" "$bin_dir" 0 "python syntax check did not include scripts/verify-ebpf-embed.py"
+    expect_py_fail "missing verify-ebpf-embed.py (strict)" "$bin_dir" 1 "python syntax check did not include scripts/verify-ebpf-embed.py"
+
+    # Populate valid scripts/verify-ebpf-embed.py.
+    printf 'def ok() -> int:\n    return 0\n' >"${fake_repo}/scripts/verify-ebpf-embed.py"
+
+    # 3. Missing python3: non-strict skips, strict fails.
+    expect_py_ok "missing python3 (non-strict)" "$bin_dir" 0
+    expect_py_fail "missing python3 (strict)" "$bin_dir" 1 "python3 is not installed (required by NETLEDGER_REQUIRE_LINTERS=1)"
+
+    # 4. Real python3 checks: valid scripts pass without creating __pycache__,
+    #    invalid syntax fails in both non-strict and strict modes.
+    if command -v python3 >/dev/null 2>&1; then
+      expect_py_ok "valid python scripts (strict)" "$PATH" 1
+      if [[ -e "${fake_repo}/scripts/__pycache__" ]]; then
+        echo "error: check_python_syntax created scripts/__pycache__" >&2
+        exit 1
+      fi
+
+      # Syntax error in an additional script under scripts/ fails in both modes.
+      printf 'def broken(:\n' >"${fake_repo}/scripts/other.py"
+      expect_py_fail "invalid extra python script (non-strict)" "$PATH" 0 "python syntax check failed"
+      expect_py_fail "invalid extra python script (strict)" "$PATH" 1 "python syntax check failed"
+
+      # Restore valid extra script and break verify-ebpf-embed.py.
+      printf 'x = 1\n' >"${fake_repo}/scripts/other.py"
+      printf 'def broken(:\n' >"${fake_repo}/scripts/verify-ebpf-embed.py"
+      expect_py_fail "invalid verify-ebpf-embed.py (non-strict)" "$PATH" 0 "python syntax check failed"
+      expect_py_fail "invalid verify-ebpf-embed.py (strict)" "$PATH" 1 "python syntax check failed"
+
+      # Restore valid script and verify nullglob state is preserved.
+      printf 'def ok() -> int:\n    return 0\n' >"${fake_repo}/scripts/verify-ebpf-embed.py"
+      (
+        repo_root="$fake_repo"
+        shopt -u nullglob
+        NETLEDGER_REQUIRE_LINTERS=1 check_python_syntax
+        if shopt -q nullglob; then
+          echo "error: check_python_syntax left nullglob enabled" >&2
+          exit 1
+        fi
+        shopt -s nullglob
+        NETLEDGER_REQUIRE_LINTERS=1 check_python_syntax
+        if ! shopt -q nullglob; then
+          echo "error: check_python_syntax disabled pre-existing nullglob" >&2
+          exit 1
+        fi
+      )
+    elif [[ "${NETLEDGER_REQUIRE_LINTERS:-0}" == "1" ]]; then
+      echo "error: python3 is required to run check_python_syntax tests in strict mode" >&2
+      exit 1
+    fi
+  )
+}
+
 self_test() {
   local tmp fake_repo bin_dir err_file log_file
   tmp="$(mktemp -d)"
@@ -155,5 +268,6 @@ self_test() {
 }
 
 self_test
+test_python_syntax
 
 echo "verify-repo: self-test OK"
