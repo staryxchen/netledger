@@ -624,7 +624,7 @@ pub struct ConfigSummary {
     pub cycle: Option<CycleSummary>,
 }
 
-pub(crate) fn format_missing_interface_warning(name: &str, available: &[String]) -> String {
+fn format_missing_interface_warning(name: &str, available: &[String]) -> String {
     if available.is_empty() {
         format!("interface '{name}' not found under /sys/class/net")
     } else {
@@ -633,6 +633,26 @@ pub(crate) fn format_missing_interface_warning(name: &str, available: &[String])
             available.join(", ")
         )
     }
+}
+
+pub(crate) fn missing_interface_warnings<'a>(
+    probe: &dyn EnvProbe,
+    interfaces: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut available_ifaces: Option<Vec<String>> = None;
+    let mut warnings = Vec::new();
+    for iface in interfaces {
+        if !probe.interface_exists(iface) {
+            let available = available_ifaces.get_or_insert_with(|| {
+                let mut names = probe.available_interfaces();
+                names.sort();
+                names.dedup();
+                names
+            });
+            warnings.push(format_missing_interface_warning(iface, available));
+        }
+    }
+    warnings
 }
 
 pub(crate) fn format_relative_data_dir_warning(data_dir: &Path) -> String {
@@ -735,18 +755,10 @@ pub fn run_check(path: &Path, probe: &dyn EnvProbe) -> CheckReport {
         errors.push(format!("/proc/net/dev is not readable: {err}"));
     }
 
-    let mut available_ifaces: Option<Vec<String>> = None;
-    for iface in &cfg.interfaces {
-        if !probe.interface_exists(&iface.name) {
-            let available = available_ifaces.get_or_insert_with(|| {
-                let mut names = probe.available_interfaces();
-                names.sort();
-                names.dedup();
-                names
-            });
-            warnings.push(format_missing_interface_warning(&iface.name, available));
-        }
-    }
+    warnings.extend(missing_interface_warnings(
+        probe,
+        cfg.interfaces.iter().map(|iface| iface.name.as_str()),
+    ));
 
     if cfg.general.data_dir.is_relative() {
         warnings.push(format_relative_data_dir_warning(&cfg.general.data_dir));

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use jiff::tz::TimeZone;
 
-use crate::check::{EnvProbe, format_missing_interface_warning, format_relative_data_dir_warning};
+use crate::check::{EnvProbe, format_relative_data_dir_warning, missing_interface_warnings};
 use crate::config::{Config, DEFAULT_CONFIG_PATH, DEFAULT_DATA_DIR, DEFAULT_TIMEZONE};
 
 const CONFIG_FILE_MODE: u32 = 0o644;
@@ -162,14 +162,10 @@ pub fn run_init(opts: &InitOptions, probe: &dyn EnvProbe) -> Result<InitOutcome,
     let validated = Config::from_toml_str(&toml_text).map_err(|err| err.to_string())?;
 
     let mut warnings = Vec::new();
-    let validated_iface = validated.primary_interface().name.as_str();
-    if opts.interface.is_some() && !probe.interface_exists(validated_iface) {
-        let mut available = probe.available_interfaces();
-        available.sort();
-        available.dedup();
-        warnings.push(format_missing_interface_warning(
-            validated_iface,
-            &available,
+    if opts.interface.is_some() {
+        warnings.extend(missing_interface_warnings(
+            probe,
+            [validated.primary_interface().name.as_str()],
         ));
     }
     if validated.general.data_dir.is_relative() {

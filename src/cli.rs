@@ -6,7 +6,7 @@ use jiff::tz::TimeZone;
 
 use crate::check::{
     DataDirStatus, EnvProbe, LinuxEnvProbe, format_check_config_cmd, format_install_data_dir_cmd,
-    format_missing_interface_warning, run_check,
+    missing_interface_warnings, run_check,
 };
 use crate::clock::{Clock, LinuxClock};
 use crate::collect;
@@ -1797,21 +1797,11 @@ where
                     return 1;
                 }
             };
-            let mut available_ifaces: Option<Vec<String>> = None;
-            for iface in &interfaces {
-                if !runtime.env_probe().interface_exists(iface) {
-                    let available = available_ifaces.get_or_insert_with(|| {
-                        let mut names = runtime.env_probe().available_interfaces();
-                        names.sort();
-                        names.dedup();
-                        names
-                    });
-                    let _ = writeln!(
-                        err,
-                        "warning: {}",
-                        format_missing_interface_warning(iface, available)
-                    );
-                }
+            for warning in missing_interface_warnings(
+                runtime.env_probe(),
+                interfaces.iter().map(String::as_str),
+            ) {
+                let _ = writeln!(err, "warning: {warning}");
             }
             let source = runtime.counter_source(&interfaces);
             let interactive_tty = !json
