@@ -1,4 +1,4 @@
-use std::io::{IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use jiff::civil::Date;
@@ -30,6 +30,7 @@ use crate::units::format_bytes;
 const VERSION: &str = env!("NETLEDGER_VERSION");
 const COMMIT: &str = env!("NETLEDGER_COMMIT");
 const BUILD_TIME: &str = env!("NETLEDGER_BUILD_TIME");
+const METRICS_FILE_MODE: u32 = 0o644;
 
 pub trait Runtime {
     fn env_probe(&self) -> &dyn EnvProbe;
@@ -1839,12 +1840,10 @@ where
                 }
             };
             if let Some(target) = output {
-                if let Err(e) = atomic_write_bytes(&target, payload.as_bytes(), None) {
-                    let _ = writeln!(
-                        err,
-                        "error: failed to write metrics to '{}': {e}",
-                        target.display()
-                    );
+                if let Err(e) =
+                    atomic_write_bytes(&target, payload.as_bytes(), Some(METRICS_FILE_MODE))
+                {
+                    let _ = writeln!(err, "error: {}", format_write_metrics_error(&target, &e));
                     return 1;
                 }
             } else {
@@ -1852,6 +1851,40 @@ where
             }
             0
         }
+    }
+}
+
+fn format_write_metrics_error(target: &Path, err: &io::Error) -> String {
+    let base = format!("failed to write metrics to '{}': {err}", target.display());
+    let is_dir_error = err.kind() == io::ErrorKind::IsADirectory
+        || (err.kind() == io::ErrorKind::InvalidInput
+            && std::fs::metadata(target).is_ok_and(|meta| meta.is_dir()));
+    if is_dir_error {
+        let example = target.join("netledger.prom");
+        format!(
+            "{base} (hint: '--output' expects a file path, not a directory; try '--output {}')",
+            example.display()
+        )
+    } else if err.kind() == io::ErrorKind::NotFound {
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        format!(
+            "{base} (hint: parent directory '{}' does not exist; create it first, or omit '--output' to write to stdout)",
+            parent.display()
+        )
+    } else if err.kind() == io::ErrorKind::PermissionDenied {
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        format!(
+            "{base} (hint: check write permissions on '{}' or run as a user with write access, or omit '--output' to write to stdout)",
+            parent.display()
+        )
+    } else {
+        base
     }
 }
 
@@ -6535,6 +6568,8 @@ warn_percent = 80
         assert_eq!(code, 1);
         assert!(out.is_empty());
         assert!(stderr.contains("failed to write metrics"), "{stderr}");
+        assert!(stderr.contains("does not exist"), "{stderr}");
+        assert!(stderr.contains("omit '--output'"), "{stderr}");
 
         // 6. --output pointing to an existing directory fails with exit code 1.
         let dir_str = prom_dir.to_string_lossy().to_string();
@@ -6550,7 +6585,234 @@ warn_percent = 80
         assert_eq!(code, 1);
         assert!(out.is_empty());
         assert!(stderr.contains("failed to write metrics"), "{stderr}");
+        assert!(stderr.contains("not a directory"), "{stderr}");
+        assert!(
+            stderr.contains(&prom_dir.join("netledger.prom").display().to_string()),
+            "{stderr}"
+        );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metrics_output_writes_0644_under_restrictive_umask() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD_CFG_ENV: &str = "NETLEDGER_TEST_METRICS_UMASK_CFG";
+        const CHILD_OUT_ENV: &str = "NETLEDGER_TEST_METRICS_UMASK_OUT";
+
+        if let (Some(cfg_str), Some(out_str)) = (
+            std::env::var_os(CHILD_CFG_ENV),
+            std::env::var_os(CHILD_OUT_ENV),
+        ) {
+            let rt = MockRuntime::new("2026-12-04T12:00:30Z", 100, Vec::new());
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(
+                [
+                    "metrics",
+                    "-c",
+                    cfg_str.to_str().unwrap(),
+                    "--output",
+                    out_str.to_str().unwrap(),
+                ],
+                &rt,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+            assert!(out.is_empty());
+            return;
+        }
+
+        let dir = temp_dir("cli-metrics-umask");
+        let data_dir = dir.join("data");
+        let prom_dir = dir.join("textfile");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&prom_dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\nprimary = true\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let prom_path = prom_dir.join("netledger.prom");
+        let exe = std::env::current_exe().unwrap();
+
+        for umask_val in ["0027", "0077"] {
+            let _ = fs::remove_file(&prom_path);
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!(
+                    "umask {umask_val} && exec \"$1\" --exact cli::tests::metrics_output_writes_0644_under_restrictive_umask"
+                ))
+                .arg("sh")
+                .arg(&exe)
+                .env(CHILD_CFG_ENV, &cfg_path)
+                .env(CHILD_OUT_ENV, &prom_path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "umask {umask_val} child failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mode = fs::metadata(&prom_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "umask {umask_val} produced mode {mode:04o}");
+            let entries: Vec<String> = fs::read_dir(&prom_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .collect();
+            assert_eq!(entries, vec!["netledger.prom".to_string()]);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn metrics_output_directory_and_permission_errors_provide_recovery_hints() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreModeOnDrop {
+            path: PathBuf,
+            mode: u32,
+        }
+        impl Drop for RestoreModeOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+            }
+        }
+
+        let dir = temp_dir("cli-metrics-errors");
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        fs::write(
+            &cfg_path,
+            format!(
+                "[general]\ndata_dir = \"{}\"\ntimezone = \"UTC\"\n\n[[interfaces]]\nname = \"eth0\"\nprimary = true\n",
+                data_dir.display()
+            ),
+        )
+        .unwrap();
+        let cfg_str = cfg_path.to_string_lossy().to_string();
+        let rt = MockRuntime::new("2026-12-04T12:00:30Z", 100, Vec::new());
+
+        // 1. Existing directory under writable parent (without and with trailing slash).
+        let writable_sub = dir.join("writable-sub");
+        fs::create_dir(&writable_sub).unwrap();
+        let expected_writable_example = writable_sub.join("netledger.prom").display().to_string();
+        for target_str in [
+            writable_sub.to_string_lossy().to_string(),
+            format!("{}/", writable_sub.display()),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(
+                ["metrics", "-c", &cfg_str, "--output", &target_str],
+                &rt,
+                &mut out,
+                &mut err,
+            );
+            let stderr = String::from_utf8(err).unwrap();
+            assert_eq!(code, 1, "target: {target_str}");
+            assert!(out.is_empty());
+            assert!(stderr.contains("not a directory"), "{stderr}");
+            assert!(stderr.contains(&expected_writable_example), "{stderr}");
+            assert!(!stderr.contains("Permission denied"), "{stderr}");
+            assert!(!stderr.contains("Not a directory"), "{stderr}");
+        }
+
+        // 2. Existing writable subdir (0755) under read-only parent (0555), without and with trailing slash.
+        let ro_parent = dir.join("ro-parent");
+        let ro_sub = ro_parent.join("textfile");
+        fs::create_dir_all(&ro_sub).unwrap();
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestoreModeOnDrop {
+            path: ro_parent.clone(),
+            mode: 0o755,
+        };
+        let expected_ro_example = ro_sub.join("netledger.prom").display().to_string();
+        for target_str in [
+            ro_sub.to_string_lossy().to_string(),
+            format!("{}/", ro_sub.display()),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run(
+                ["metrics", "-c", &cfg_str, "--output", &target_str],
+                &rt,
+                &mut out,
+                &mut err,
+            );
+            let stderr = String::from_utf8(err).unwrap();
+            assert_eq!(code, 1, "target: {target_str}");
+            assert!(out.is_empty());
+            assert!(stderr.contains("not a directory"), "{stderr}");
+            assert!(stderr.contains(&expected_ro_example), "{stderr}");
+            assert!(!stderr.contains("Permission denied"), "{stderr}");
+            assert!(!stderr.contains("Not a directory"), "{stderr}");
+        }
+
+        // 3. File inside read-only parent triggers PermissionDenied hint (when running non-root).
+        let ro_file = ro_parent.join("netledger.prom");
+        let ro_file_str = ro_file.to_string_lossy().to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            ["metrics", "-c", &cfg_str, "--output", &ro_file_str],
+            &rt,
+            &mut out,
+            &mut err,
+        );
+        if code == 1 {
+            let stderr = String::from_utf8(err).unwrap();
+            assert!(out.is_empty());
+            assert!(stderr.contains("failed to write metrics"), "{stderr}");
+            assert!(stderr.contains("check write permissions"), "{stderr}");
+            assert!(stderr.contains("omit '--output'"), "{stderr}");
+        }
+
+        // 4. Direct formatter checks for deterministic coverage of all error kinds.
+        let perm_msg = format_write_metrics_error(
+            Path::new("/var/lib/node_exporter/textfile_collector/netledger.prom"),
+            &io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
+        );
+        assert!(perm_msg.contains("check write permissions"), "{perm_msg}");
+        assert!(
+            perm_msg.contains("/var/lib/node_exporter/textfile_collector"),
+            "{perm_msg}"
+        );
+        assert!(perm_msg.contains("omit '--output'"), "{perm_msg}");
+
+        let not_found_msg = format_write_metrics_error(
+            Path::new("/var/lib/node_exporter/missing/netledger.prom"),
+            &io::Error::new(io::ErrorKind::NotFound, "no such file"),
+        );
+        assert!(not_found_msg.contains("does not exist"), "{not_found_msg}");
+        assert!(
+            not_found_msg.contains("/var/lib/node_exporter/missing"),
+            "{not_found_msg}"
+        );
+        assert!(not_found_msg.contains("omit '--output'"), "{not_found_msg}");
+
+        let dir_msg = format_write_metrics_error(
+            Path::new("/var/lib/node_exporter/textfile_collector/"),
+            &io::Error::new(io::ErrorKind::IsADirectory, "is a directory"),
+        );
+        assert!(dir_msg.contains("not a directory"), "{dir_msg}");
+        assert!(
+            dir_msg.contains("--output /var/lib/node_exporter/textfile_collector/netledger.prom"),
+            "{dir_msg}"
+        );
+
+        drop(_restore);
         let _ = fs::remove_dir_all(&dir);
     }
 

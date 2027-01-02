@@ -3,6 +3,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -810,6 +811,15 @@ pub(crate) fn atomic_write_bytes(
             format!("invalid target path '{}'", target.display()),
         )
     })?;
+
+    if target.as_os_str().as_bytes().ends_with(b"/")
+        || fs::metadata(target).is_ok_and(|meta| meta.is_dir())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            format!("target '{}' is a directory", target.display()),
+        ));
+    }
 
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -1790,6 +1800,66 @@ mod tests {
         let err = atomic_write_bytes(Path::new("/"), b"will fail", None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_bytes_rejects_directory_targets_before_touching_parent() {
+        struct RestoreModeOnDrop {
+            path: PathBuf,
+            mode: u32,
+        }
+        impl Drop for RestoreModeOnDrop {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+            }
+        }
+
+        let dir = temp_dir("atomic-bytes-dir-check");
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Existing directory under writable parent (without and with trailing slash).
+        let writable_sub = dir.join("textfile");
+        fs::create_dir(&writable_sub).unwrap();
+        let err = atomic_write_bytes(&writable_sub, b"metrics\n", Some(0o644)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::IsADirectory);
+        assert!(!has_tmp_files(&dir));
+        assert!(!has_tmp_files(&writable_sub));
+
+        let writable_sub_slash = PathBuf::from(format!("{}/", writable_sub.display()));
+        let err = atomic_write_bytes(&writable_sub_slash, b"metrics\n", Some(0o644)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::IsADirectory);
+        assert!(!has_tmp_files(&dir));
+        assert!(!has_tmp_files(&writable_sub));
+
+        // 2. Non-existent path ending with a trailing slash is also rejected as a directory.
+        let missing_slash = PathBuf::from(format!("{}/", dir.join("missing-dir").display()));
+        let err = atomic_write_bytes(&missing_slash, b"metrics\n", Some(0o644)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::IsADirectory);
+        assert!(!has_tmp_files(&dir));
+
+        // 3. Existing writable subdirectory (0755) under a read-only parent (0555)
+        //    must fail with IsADirectory rather than PermissionDenied or NotADirectory.
+        let ro_parent = dir.join("ro-parent");
+        let ro_sub = ro_parent.join("textfile");
+        fs::create_dir_all(&ro_sub).unwrap();
+        fs::set_permissions(&ro_sub, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestoreModeOnDrop {
+            path: ro_parent.clone(),
+            mode: 0o755,
+        };
+
+        let err = atomic_write_bytes(&ro_sub, b"metrics\n", Some(0o644)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::IsADirectory);
+        assert!(!has_tmp_files(&ro_sub));
+
+        let ro_sub_slash = PathBuf::from(format!("{}/", ro_sub.display()));
+        let err = atomic_write_bytes(&ro_sub_slash, b"metrics\n", Some(0o644)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::IsADirectory);
+        assert!(!has_tmp_files(&ro_sub));
+
+        drop(_restore);
         let _ = fs::remove_dir_all(&dir);
     }
 }
