@@ -51,9 +51,8 @@ pub struct LiveOptions {
     pub interactive_tty: bool,
     /// Fixed or fallback terminal width in columns used for interactive TTY truncation.
     ///
-    /// Used directly by [`run_live`], and used as a fallback by [`run_live_with_tty_width`]
-    /// when its `query_tty_width` callback returns `None` (before falling back to
-    /// [`DEFAULT_TTY_WIDTH`]).
+    /// Used as a fallback by [`run_live_with_tty_width`] when its `query_tty_width` callback
+    /// returns `None` (before falling back to [`DEFAULT_TTY_WIDTH`]).
     pub tty_width: Option<usize>,
     pub timezone: TimeZone,
 }
@@ -107,7 +106,7 @@ impl fmt::Display for LiveError {
 
 impl std::error::Error for LiveError {}
 
-/// Interruptible sleep abstraction used by [`run_live`].
+/// Interruptible sleep abstraction used by [`run_live_with_tty_width`].
 ///
 /// Production code uses [`LinuxLiveSleeper`] backed by Linux `signalfd` and `poll(2)`.
 /// Tests inject a deterministic mock sleeper that advances clock and counters without real sleeps.
@@ -340,10 +339,6 @@ pub struct LiveTracker {
 }
 
 impl LiveTracker {
-    pub fn new(interface: String) -> Self {
-        Self::new_multi(interface.clone(), vec![interface])
-    }
-
     pub fn new_multi(label: String, interfaces: Vec<String>) -> Self {
         let members = if interfaces.is_empty() {
             vec![MemberTracker {
@@ -389,7 +384,8 @@ impl LiveTracker {
     }
 
     /// Returns `true` if at least one tracked interface has an established counter baseline.
-    pub fn has_baseline(&self) -> bool {
+    #[cfg(test)]
+    fn has_baseline(&self) -> bool {
         self.members.iter().any(|member| member.baseline.is_some())
     }
 
@@ -826,10 +822,6 @@ fn render_sample_line_for_tty(
     }
 }
 
-pub fn render_sample_line(record: &LiveSampleRecord) -> String {
-    render_sample_line_for_mode(record, LiveMode::Rate)
-}
-
 pub fn render_sample_line_for_mode(record: &LiveSampleRecord, mode: LiveMode) -> String {
     match record.status {
         LiveSampleStatus::Ok => {
@@ -851,15 +843,6 @@ pub fn render_sample_line_for_mode(record: &LiveSampleRecord, mode: LiveMode) ->
                 .unwrap_or("counter baseline re-established")
         ),
     }
-}
-
-pub fn render_sample_output(
-    record: &LiveSampleRecord,
-    interactive_tty: bool,
-    tty_width: Option<usize>,
-    tz: &TimeZone,
-) -> String {
-    render_sample_output_for_mode(record, LiveMode::Rate, interactive_tty, tty_width, tz)
 }
 
 pub fn render_sample_output_for_mode(
@@ -1024,17 +1007,6 @@ where
     Ok(true)
 }
 
-/// Runs the live throughput monitor until `--duration` elapses or a shutdown signal arrives.
-pub fn run_live<W: Write>(
-    options: &LiveOptions,
-    source: &dyn CounterSource,
-    clock: &dyn Clock,
-    sleeper: &mut dyn LiveSleeper,
-    out: &mut W,
-) -> Result<LiveSummaryRecord, LiveError> {
-    run_live_with_tty_width(options, source, clock, sleeper, || options.tty_width, out)
-}
-
 /// Runs the live throughput monitor while querying the current terminal width before each
 /// interactive TTY frame (including the initial waiting line and each periodic sample).
 ///
@@ -1171,6 +1143,25 @@ mod tests {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
+    fn render_sample_output(
+        record: &LiveSampleRecord,
+        interactive_tty: bool,
+        tty_width: Option<usize>,
+        tz: &TimeZone,
+    ) -> String {
+        render_sample_output_for_mode(record, LiveMode::Rate, interactive_tty, tty_width, tz)
+    }
+
+    fn run_live<W: Write>(
+        options: &LiveOptions,
+        source: &dyn CounterSource,
+        clock: &dyn Clock,
+        sleeper: &mut dyn LiveSleeper,
+        out: &mut W,
+    ) -> Result<LiveSummaryRecord, LiveError> {
+        run_live_with_tty_width(options, source, clock, sleeper, || options.tty_width, out)
+    }
+
     struct ScriptedStep {
         snap: ClockSnapshot,
         samples: Vec<RawCounterSample>,
@@ -1249,7 +1240,7 @@ mod tests {
 
     #[test]
     fn tracker_computes_normal_wrap_reset_ifindex_and_missing() {
-        let mut tracker = LiveTracker::new("wg0".to_string());
+        let mut tracker = LiveTracker::new_multi("wg0".to_string(), vec!["wg0".to_string()]);
         tracker.seed(
             &snap("2026-12-04T04:00:00Z", 100),
             &[sample("wg0", 1_000, 2_000, 5)],
@@ -1302,7 +1293,7 @@ mod tests {
         assert!(r5.note.as_deref().unwrap().contains("ifindex changed"));
 
         // 6. Genuine 64-bit counter wrap
-        let mut wrap_tracker = LiveTracker::new("eth0".to_string());
+        let mut wrap_tracker = LiveTracker::new_multi("eth0".to_string(), vec!["eth0".to_string()]);
         wrap_tracker.seed(
             &snap("2026-12-04T04:00:00Z", 100),
             &[sample("eth0", u64::MAX - 999, 10_000, 2)],
@@ -1861,7 +1852,7 @@ mod tests {
             }
         }
 
-        let tracker = LiveTracker::new("eth0".to_string());
+        let tracker = LiveTracker::new_multi("eth0".to_string(), vec!["eth0".to_string()]);
         let waiting = tracker
             .initial_waiting_record(&snap("2026-12-04T04:00:00Z", 100))
             .unwrap();
@@ -2146,7 +2137,10 @@ mod tests {
 
         let wait_100 = render_sample_output(&waiting_record, true, Some(100), &TimeZone::UTC);
         let wait_body_100 = wait_100.strip_prefix("\r\x1b[2K").unwrap();
-        assert_eq!(wait_body_100, render_sample_line(&waiting_record));
+        assert_eq!(
+            wait_body_100,
+            render_sample_line_for_mode(&waiting_record, LiveMode::Rate)
+        );
         assert!(wait_body_100.chars().count() <= 99);
 
         let reset_100 = render_sample_output(&reset_record, true, Some(100), &TimeZone::UTC);
@@ -2164,7 +2158,10 @@ mod tests {
 
         let reset_140 = render_sample_output(&reset_record, true, Some(140), &TimeZone::UTC);
         let reset_body_140 = reset_140.strip_prefix("\r\x1b[2K").unwrap();
-        assert_eq!(reset_body_140, render_sample_line(&reset_record));
+        assert_eq!(
+            reset_body_140,
+            render_sample_line_for_mode(&reset_record, LiveMode::Rate)
+        );
         assert!(reset_body_140.chars().count() <= 139);
 
         // 4. Very narrow terminal (40 cols -> max 39 chars) truncates entire line with ellipsis.
@@ -2642,7 +2639,7 @@ mod tests {
     #[test]
     fn tracker_handles_packet_wrap_and_packet_only_reset() {
         // 1. Genuine u64 packet counter wrap produces accurate packet delta and p/s.
-        let mut wrap_tracker = LiveTracker::new("eth0".to_string());
+        let mut wrap_tracker = LiveTracker::new_multi("eth0".to_string(), vec!["eth0".to_string()]);
         wrap_tracker.seed(
             &snap("2026-12-04T04:00:00Z", 100),
             &[sample_with_packets(
@@ -2677,7 +2674,8 @@ mod tests {
 
         // 2. Packet-only implausible drop (while byte counters keep advancing) triggers Reset
         // and re-establishes baseline for both bytes and packets without spikes.
-        let mut reset_tracker = LiveTracker::new("eth0".to_string());
+        let mut reset_tracker =
+            LiveTracker::new_multi("eth0".to_string(), vec!["eth0".to_string()]);
         reset_tracker.seed(
             &snap("2026-12-04T04:00:00Z", 100),
             &[sample_with_packets(
